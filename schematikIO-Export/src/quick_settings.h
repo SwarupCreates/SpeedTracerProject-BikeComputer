@@ -1148,24 +1148,24 @@ static void drawLevelApp() {
   static float s_bubbleY = 133.0f;
   static bool s_bubbleInit = false;
 
-  float targetBx = cx + targetDx;
-  float targetBy = cy + targetDy;
+  float targetBx = isLevel ? (float)cx : ((float)cx + targetDx);
+  float targetBy = isLevel ? (float)cy : ((float)cy + targetDy);
 
   if (!s_bubbleInit) {
     s_bubbleX = targetBx;
     s_bubbleY = targetBy;
     s_bubbleInit = true;
   } else {
-    // Viscous fluid bubble smoothing
-    s_bubbleX += 0.25f * (targetBx - s_bubbleX);
-    s_bubbleY += 0.25f * (targetBy - s_bubbleY);
+    // Highly responsive fluid bubble smoothing (zero perceived lag)
+    s_bubbleX += 0.55f * (targetBx - s_bubbleX);
+    s_bubbleY += 0.55f * (targetBy - s_bubbleY);
   }
 
   int bx = (int)lroundf(s_bubbleX);
   int by = (int)lroundf(s_bubbleY);
 
   // Render floating bubble
-  if (isLevel) {
+  if (isLevel && abs(bx - cx) <= 2 && abs(by - cy) <= 2) {
     // Reaches center and turns RED
     display.fillCircle(cx, cy, (int)rBubble, 0xF800);
     display.drawCircle(cx, cy, (int)rBubble, 0xFFFF);
@@ -2871,10 +2871,6 @@ static void quickTap(int x, int y) {
       return;
     }
     if(homePage==HOME_COMPASS){
-      if(compassSubpage == 1){
-        imu.zeroLevel();
-        uiRevision++;
-      }
       return;
     }
     if(homePage==HOME_MAPS){

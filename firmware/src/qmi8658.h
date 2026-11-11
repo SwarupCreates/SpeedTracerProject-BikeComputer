@@ -26,7 +26,7 @@ private:
   float pitchOffset = 0.0f;  // Handlebar mounting angle offset
   float rollOffset  = 0.0f;  // Level zero offset
   float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
-  float alpha = 0.96f;       // Complementary filter weighting (0.96 = ~0.5s time constant at 50Hz)
+  float alpha = 0.82f;       // Complementary filter weighting (0.82 = fast ~70ms response at 60Hz)
   bool initialized = false;
 
   // Timing & speed compensation
@@ -213,13 +213,13 @@ public:
     }
 
     // Orientation mapping on Waveshare ESP32-S3-Touch-LCD-2.8:
-    // Longitudinal axis (length of screen, head-to-tail): X-axis
-    // Lateral axis (width of screen, left-to-right): Y-axis
+    // Longitudinal axis (length of screen, head-to-tail): -X
+    // Lateral axis (width of screen, left-to-right): +Y
     // Normal axis (out of front display glass): -Z
-    // Head Up -> Positive Pitch -> Positive Road Gradient (%)
-    // Tail Up -> Negative Pitch -> Negative Road Gradient (%)
-    float compAx = ax;
-    if (speedValid) compAx -= filteredAccelFwdG;
+    // Head Up -> Positive Pitch -> Positive Road Gradient (%) -> Ball moves UP to Top
+    // Head Down -> Negative Pitch -> Negative Road Gradient (%) -> Ball moves DOWN to Bottom
+    float compAx = -ax;
+    // if (speedValid) compAx += filteredAccelFwdG; (GPS speed jitter removed)
 
     float accelPitch = atan2f(compAx, sqrtf(ay * ay + az * az)) * (180.0f / PI);
     float accelRoll  = atan2f(ay, -az) * (180.0f / PI);
@@ -227,7 +227,7 @@ public:
     // Gyro angular rates (degrees/sec):
     // Pitching head up/down is rotation about lateral axis (Y)
     // Rolling left/right is rotation about longitudinal axis (X)
-    float gyroPitchRate = gy;
+    float gyroPitchRate = -gy;
     float gyroRollRate  = -gx;
 
     if (!initialized) {

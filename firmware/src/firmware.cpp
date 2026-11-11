@@ -1048,23 +1048,11 @@ static void drawDashScreen() {
   centeredLabel(80, 156, 80, durationText(), 2, TEAL);
   centeredLabel(80, 175, 80, "TIME", 0, TEAL);
 
-  // Col 3: Gradient
-  String gradStr;
-  if (imu.isReady() || (ride.gpsFixed && trackLen > 1)) {
-    float g = ride.gradePercent;
-    if (fabsf(g) < 0.5f) {
-      gradStr = "0%";
-    } else if (g > 0.0f) {
-      gradStr = "+" + String(g, 0) + "%";
-    } else {
-      gradStr = String(g, 0) + "%";
-    }
-  } else {
-    gradStr = "--";
-  }
-  centeredLabel(162, 156, 72, gradStr, 2, TEAL);
-  drawCustomIcon(display, 177, 173, TEAL, CustomIcon::gradientIcon, 16, 16);
-  label(196, 175, "GRAD", 0, TEAL);
+  // Col 3: Elevation
+  String elevStr = (bmpOk || ride.gpsFixed) ? (String((int)lroundf(ride.altM)) + "M") : "--";
+  centeredLabel(162, 156, 72, elevStr, 2, TEAL);
+  drawCustomIcon(display, 176, 173, TEAL, CustomIcon::elevationIcon, 16, 16);
+  label(196, 175, "ELEV", 0, TEAL);
 
   // Heart Rate Row (Frame 27: y = 201..245)
   label(18, 205, "AVG", 1, mutedCol);

@@ -25,6 +25,7 @@ private:
   float fusedRoll  = 0.0f;
   float pitchOffset = 0.0f;  // Handlebar mounting angle offset
   float rollOffset  = 0.0f;  // Level zero offset
+  float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
   float alpha = 0.96f;       // Complementary filter weighting (0.96 = ~0.5s time constant at 50Hz)
   bool initialized = false;
 
@@ -105,6 +106,28 @@ public:
       prefs.end();
     }
 
+    // 9. Calibrate Gyro Zero-Rate Offset (average 20 samples)
+    float sumGx = 0, sumGy = 0, sumGz = 0;
+    int validSamples = 0;
+    for (int i = 0; i < 20; i++) {
+      uint8_t b[12];
+      if (readRegisters(0x35, b, 12)) {
+        int16_t rgx = (int16_t)(b[6]  | (b[7]  << 8));
+        int16_t rgy = (int16_t)(b[8]  | (b[9]  << 8));
+        int16_t rgz = (int16_t)(b[10] | (b[11] << 8));
+        sumGx += (float)rgx / 64.0f;
+        sumGy += (float)rgy / 64.0f;
+        sumGz += (float)rgz / 64.0f;
+        validSamples++;
+      }
+      delay(4);
+    }
+    if (validSamples > 0) {
+      gyroBiasX = sumGx / (float)validSamples;
+      gyroBiasY = sumGy / (float)validSamples;
+      gyroBiasZ = sumGz / (float)validSamples;
+    }
+
     ready = true;
     lastUpdateMs = millis();
     return true;
@@ -170,10 +193,10 @@ public:
     ay = (float)rawAy / 4096.0f;
     az = (float)rawAz / 4096.0f;
 
-    // Gyro ±512 dps range: 64 LSB/(deg/s)
-    gx = (float)rawGx / 64.0f;
-    gy = (float)rawGy / 64.0f;
-    gz = (float)rawGz / 64.0f;
+    // Gyro ±512 dps range: 64 LSB/(deg/s) with calibrated zero-bias removed
+    gx = ((float)rawGx / 64.0f) - gyroBiasX;
+    gy = ((float)rawGy / 64.0f) - gyroBiasY;
+    gz = ((float)rawGz / 64.0f) - gyroBiasZ;
 
     // Forward Acceleration Compensation:
     // When bicycle accelerates or brakes, the forward accelerometer detects dv/dt.
@@ -190,19 +213,22 @@ public:
     }
 
     // Orientation mapping on Waveshare ESP32-S3-Touch-LCD-2.8:
-    // In portrait mode with USB-C pointing DOWN (rider side) and TOP pointing FORWARD (travel direction):
-    // Pitch axis is tilt along the longitudinal axis.
-    // Compensated longitudinal acceleration:
-    float compAy = ay; // ay is longitudinal along board length
-    // If forward is +Y: compAy -= filteredAccelFwdG;
-    // Calculate static accelerometer pitch (in degrees)
-    // Pitch = atan2(forward_accel, sqrt(lateral_accel^2 + vertical_accel^2))
-    float accelPitch = atan2f(-ay, sqrtf(ax * ax + az * az)) * (180.0f / PI);
-    float accelRoll  = atan2f(ax, -az) * (180.0f / PI);
+    // Longitudinal axis (length of screen, head-to-tail): X-axis
+    // Lateral axis (width of screen, left-to-right): Y-axis
+    // Normal axis (out of front display glass): -Z
+    // Head Up -> Positive Pitch -> Positive Road Gradient (%)
+    // Tail Up -> Negative Pitch -> Negative Road Gradient (%)
+    float compAx = ax;
+    if (speedValid) compAx -= filteredAccelFwdG;
+
+    float accelPitch = atan2f(compAx, sqrtf(ay * ay + az * az)) * (180.0f / PI);
+    float accelRoll  = atan2f(ay, -az) * (180.0f / PI);
 
     // Gyro angular rates (degrees/sec):
-    float gyroPitchRate = -gx;
-    float gyroRollRate  = -gy;
+    // Pitching head up/down is rotation about lateral axis (Y)
+    // Rolling left/right is rotation about longitudinal axis (X)
+    float gyroPitchRate = gy;
+    float gyroRollRate  = -gx;
 
     if (!initialized) {
       fusedPitch = accelPitch;

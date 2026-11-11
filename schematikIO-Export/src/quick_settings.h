@@ -3271,14 +3271,6 @@ static void quickTap(int x, int y) {
       }
       return;
     }
-    if (currentScreen == SCR_DASH) {
-      // Tap on Col 3 (Gradient: x >= 155, y >= 148 && y <= 195) to zero pitch (auto-level handlebar calibration)
-      if (x >= 155 && x <= 236 && y >= 148 && y <= 195) {
-        imu.zeroPitch();
-        uiRevision++;
-        return;
-      }
-    }
     if (currentScreen == SCR_MAP) {
       // Tap on Top-Right Compass Coin (cx = 202, cy = 54) to toggle North-Up vs Course-Up
       if (x >= 180 && x <= 226 && y >= 34 && y <= 76) {

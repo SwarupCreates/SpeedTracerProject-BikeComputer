@@ -721,12 +721,14 @@ static void libraryTap(int x,int y){
   }
 }
 // Shared tray reserves y=290..319 on every interactive page.
+static int compassSubpage = 0; // 0 = Compass, 1 = Level Mode (Clinometer)
 static bool globalHasNext(){
   if(gpsWaiting || gpsRadarInspector) return true;
   if(!welcomeOpen) return true;
   if(quickOpen || shutdownDialog || countdownStart || countdownGoStart)return false;
   if(homePage==HOME_FILES && fileDetailOpen)return false;
   if(homePage==HOME_MAP_SEARCH) return true;
+  if(homePage==HOME_COMPASS) return true;
   if(homePage==HOME_APPS) return false;
   if(isLibrary()){
     if(homePage==HOME_ROUTES && librarySelection.length()) return false;
@@ -736,6 +738,11 @@ static bool globalHasNext(){
 }
 static void globalNext(){
   if(!globalHasNext())return;
+  if(homePage == HOME_COMPASS) {
+    compassSubpage = (compassSubpage == 0) ? 1 : 0;
+    uiRevision++;
+    return;
+  }
   if(homePage == HOME_MAP_SEARCH) {
     if (mapSearchField == 0) {
       mapSearchField = 1;
@@ -813,6 +820,7 @@ static void globalHome(){
   shutdownDialog=false;gpsWaiting=false;gpsRadarInspector=false;countdownStart=0;countdownGoStart=0;
   quickOpen=false;quickDetail=0;welcomeOpen=true;homePage=HOME_MAIN;appsPage=0;appsScroll=0;
   settingsPage=SET_MAIN;settingsScroll=0;settingChangePin=false;settingFormatConfirm=false;pinInput="";
+  compassSubpage = 0;
   uiRevision++;
 }
 static void globalBack(){
@@ -826,7 +834,13 @@ static void globalBack(){
       homePage = HOME_APPS;
     }
     else if(homePage == HOME_COMPASS) {
+      if(compassSubpage == 1) {
+        compassSubpage = 0;
+        uiRevision++;
+        return;
+      }
       homePage = HOME_APPS;
+      return;
     }
     else if(homePage == HOME_MAPS) {
       if (mapSelfLocOpen) {
@@ -1080,7 +1094,139 @@ static const char* getCardinalDirection(float deg) {
   return "NW";
 }
 
+extern Qmi8658 imu;
+
+static void drawLevelApp() {
+  statusBar(true, false);
+  display.fillRect(0, 28, 240, 262, uiBg());
+
+  const int cx = 120, cy = 133;
+  const int rOuter = 89;
+
+  // Outer circular dial boundary (matching compass & radar dials)
+  display.drawCircle(cx, cy, rOuter, uiFg());
+
+  // Subtle concentric guide rings
+  display.drawCircle(cx, cy, 60, darkTheme ? 0x2945 : 0xD69A);
+  display.drawCircle(cx, cy, 32, darkTheme ? 0x2945 : 0xD69A);
+
+  // Live IMU tilt data
+  float pitch = imu.pitchDeg;
+  float roll = imu.rollDeg;
+  float totalTilt = sqrtf(pitch * pitch + roll * roll);
+  bool isLevel = (totalTilt <= 0.75f);
+
+  // Center target ring (r = 14) and crosshairs
+  uint16_t reticleColor = isLevel ? 0xF800 : (darkTheme ? 0x4A69 : 0xBDD7);
+  uint16_t targetDiscColor = isLevel ? (darkTheme ? 0x3800 : 0xFDB8) : (darkTheme ? 0x18C3 : 0xE71C);
+  display.fillCircle(cx, cy, 14, targetDiscColor);
+  display.drawCircle(cx, cy, 14, reticleColor);
+
+  display.drawFastHLine(cx - 20, cy, 41, reticleColor);
+  display.drawFastVLine(cx, cy - 20, 41, reticleColor);
+
+  // Floating bubble physics
+  const float maxTiltDeg = 14.0f;
+  const float rBubble = 10.0f;
+  const float maxDisp = (float)rOuter - rBubble - 3.0f;
+  const float pxPerDeg = maxDisp / maxTiltDeg;
+
+  float targetDx = 0.0f;
+  float targetDy = 0.0f;
+
+  if (!isLevel) {
+    targetDx = -roll * pxPerDeg;
+    targetDy = -pitch * pxPerDeg;
+    float dist = sqrtf(targetDx * targetDx + targetDy * targetDy);
+    if (dist > maxDisp) {
+      targetDx = (targetDx / dist) * maxDisp;
+      targetDy = (targetDy / dist) * maxDisp;
+    }
+  }
+
+  static float s_bubbleX = 120.0f;
+  static float s_bubbleY = 133.0f;
+  static bool s_bubbleInit = false;
+
+  float targetBx = cx + targetDx;
+  float targetBy = cy + targetDy;
+
+  if (!s_bubbleInit) {
+    s_bubbleX = targetBx;
+    s_bubbleY = targetBy;
+    s_bubbleInit = true;
+  } else {
+    // Viscous fluid bubble smoothing
+    s_bubbleX += 0.25f * (targetBx - s_bubbleX);
+    s_bubbleY += 0.25f * (targetBy - s_bubbleY);
+  }
+
+  int bx = (int)lroundf(s_bubbleX);
+  int by = (int)lroundf(s_bubbleY);
+
+  // Render floating bubble
+  if (isLevel) {
+    // Reaches center and turns RED
+    display.fillCircle(cx, cy, (int)rBubble, 0xF800);
+    display.drawCircle(cx, cy, (int)rBubble, 0xFFFF);
+    display.fillCircle(cx - 3, cy - 3, 2, 0xFFFF);
+  } else {
+    // Floats based on horizontal level data (white)
+    display.fillCircle(bx, by, (int)rBubble, 0xFFFF);
+    display.drawCircle(bx, by, (int)rBubble, 0xCE59);
+    display.fillCircle(bx - 3, by - 3, 2, 0x8410);
+  }
+
+  // Big numerics below the dial
+  String degValStr;
+  String pctValStr;
+  uint16_t numColor = isLevel ? 0xF800 : uiFg();
+
+  if (isLevel) {
+    degValStr = "0.0";
+    pctValStr = "0%";
+  } else {
+    String sign = (pitch >= 0.05f) ? "+" : ((pitch <= -0.05f) ? "-" : "");
+    degValStr = sign + String(fabsf(pitch), 1);
+    String pctSign = (imu.gradePercent >= 0.5f) ? "+" : ((imu.gradePercent <= -0.5f) ? "-" : "");
+    pctValStr = pctSign + String((int)lroundf(fabsf(imu.gradePercent))) + "%";
+  }
+
+  int wDeg = textWidth(degValStr, 4);
+  const int degCircleW = 12;
+  int wPct = textWidth(pctValStr, 4);
+  const int spacing = 24;
+  int totalW = wDeg + degCircleW + spacing + wPct;
+  int startX = (DISP_W - totalW) / 2;
+  int yText = 241;
+
+  // Subtitles
+  int degMidX = startX + (wDeg + degCircleW) / 2;
+  int pctMidX = startX + wDeg + degCircleW + spacing + wPct / 2;
+  label(degMidX - textWidth("PITCH", 1) / 2, 226, "PITCH", 1, uiMuted());
+  label(pctMidX - textWidth("GRADE", 1) / 2, 226, "GRADE", 1, uiMuted());
+
+  // Degree number
+  label(startX, yText, degValStr, 4, numColor);
+
+  // Degree symbol: 2-pixel hollow circle at top-right
+  int degSymX = startX + wDeg + 5;
+  int degSymY = yText + 6;
+  display.drawCircle(degSymX, degSymY, 3, numColor);
+  display.drawCircle(degSymX, degSymY, 4, numColor);
+
+  // Grade percent number
+  label(startX + wDeg + degCircleW + spacing, yText, pctValStr, 4, numColor);
+
+  // Global navigation bar
+  drawGlobalNav();
+}
+
 static void drawCompassApp() {
+  if (compassSubpage == 1) {
+    drawLevelApp();
+    return;
+  }
   statusBar(true, false);
   display.fillRect(0, 28, 240, 262, uiBg());
 
@@ -2725,6 +2871,10 @@ static void quickTap(int x, int y) {
       return;
     }
     if(homePage==HOME_COMPASS){
+      if(compassSubpage == 1){
+        imu.zeroLevel();
+        uiRevision++;
+      }
       return;
     }
     if(homePage==HOME_MAPS){
@@ -2963,6 +3113,7 @@ static void quickTap(int x, int y) {
         }
         else if(hitApp == 1){ // Compass
           homePage = HOME_COMPASS;
+          compassSubpage = 0;
           drawLoadingScreen("Loading Compass...", "Please wait!", HOME_COMPASS);
           uiRevision++;
         }
@@ -3026,6 +3177,7 @@ static void quickTap(int x, int y) {
     if (y >= 250 && y < 320) {
       if (x < 120) {
         homePage = HOME_COMPASS;
+        compassSubpage = 0;
         drawLoadingScreen("Loading Compass...", "Please wait!", HOME_COMPASS);
         uiRevision++;
       } else {

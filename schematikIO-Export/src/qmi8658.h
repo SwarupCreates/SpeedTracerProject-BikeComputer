@@ -24,6 +24,7 @@ private:
   float fusedPitch = 0.0f;
   float fusedRoll  = 0.0f;
   float pitchOffset = 0.0f;  // Handlebar mounting angle offset
+  float rollOffset  = 0.0f;  // Level zero offset
   float alpha = 0.96f;       // Complementary filter weighting (0.96 = ~0.5s time constant at 50Hz)
   bool initialized = false;
 
@@ -100,6 +101,7 @@ public:
     Preferences prefs;
     if (prefs.begin("imu", true)) {
       pitchOffset = prefs.getFloat("p_offset", 0.0f);
+      rollOffset  = prefs.getFloat("r_offset", 0.0f);
       prefs.end();
     }
 
@@ -108,26 +110,35 @@ public:
     return true;
   }
 
-  void zeroPitch() {
-    // Zero out the pitch so current angle is considered 0% grade (level road)
+  void zeroLevel() {
+    // Zero out pitch and roll so current orientation is calibrated to 0 degrees level
     pitchOffset = fusedPitch;
+    rollOffset  = fusedRoll;
     Preferences prefs;
     if (prefs.begin("imu", false)) {
       prefs.putFloat("p_offset", pitchOffset);
+      prefs.putFloat("r_offset", rollOffset);
       prefs.end();
     }
   }
 
+  void zeroPitch() {
+    zeroLevel();
+  }
+
   void resetZero() {
     pitchOffset = 0.0f;
+    rollOffset  = 0.0f;
     Preferences prefs;
     if (prefs.begin("imu", false)) {
       prefs.putFloat("p_offset", 0.0f);
+      prefs.putFloat("r_offset", 0.0f);
       prefs.end();
     }
   }
 
   float getPitchOffset() const { return pitchOffset; }
+  float getRollOffset() const { return rollOffset; }
 
   // Update loop: call at ~50-60 Hz from main loop
   void update(float currentSpeedMps = 0.0f, bool speedValid = false) {
@@ -187,10 +198,11 @@ public:
     // Calculate static accelerometer pitch (in degrees)
     // Pitch = atan2(forward_accel, sqrt(lateral_accel^2 + vertical_accel^2))
     float accelPitch = atan2f(-ay, sqrtf(ax * ax + az * az)) * (180.0f / PI);
-    float accelRoll  = atan2f(ax, az) * (180.0f / PI);
+    float accelRoll  = atan2f(ax, -az) * (180.0f / PI);
 
-    // Gyro pitch rate (degrees/sec): rotation around lateral axis (gx)
+    // Gyro angular rates (degrees/sec):
     float gyroPitchRate = -gx;
+    float gyroRollRate  = -gy;
 
     if (!initialized) {
       fusedPitch = accelPitch;
@@ -200,11 +212,11 @@ public:
       // Complementary filter:
       // fused = alpha * (fused + gyro * dt) + (1 - alpha) * accel
       fusedPitch = alpha * (fusedPitch + gyroPitchRate * dt) + (1.0f - alpha) * accelPitch;
-      fusedRoll  = alpha * (fusedRoll  + gy * dt)            + (1.0f - alpha) * accelRoll;
+      fusedRoll  = alpha * (fusedRoll  + gyroRollRate  * dt) + (1.0f - alpha) * accelRoll;
     }
 
     pitchDeg = fusedPitch - pitchOffset;
-    rollDeg  = fusedRoll;
+    rollDeg  = fusedRoll  - rollOffset;
 
     // Road Gradient Calculation:
     // Grade (%) = tan(pitch_in_radians) * 100%

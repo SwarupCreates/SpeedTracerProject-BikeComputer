@@ -2145,13 +2145,13 @@ static void handleSerialTransfer() {
     Serial.printf("IMU_GYRO_DPS:%.2f,%.2f,%.2f\n", gx, gy, gz);
     Serial.printf("IMU_PITCH:%.2f\n", imu.pitchDeg);
     Serial.printf("IMU_ROLL:%.2f\n", imu.rollDeg);
-    Serial.printf("IMU_OFFSET:%.2f\n", imu.getPitchOffset());
+    Serial.printf("IMU_OFFSET:%.2f,%.2f\n", imu.getPitchOffset(), imu.getRollOffset());
     Serial.printf("IMU_GRADE_PERCENT:%.1f\n", imu.gradePercent);
     return;
   }
   if (line == "CMD:IMU_ZERO") {
-    imu.zeroPitch();
-    Serial.printf("OK:IMU_ZERO PITCH_OFFSET:%.2f\n", imu.getPitchOffset());
+    imu.zeroLevel();
+    Serial.printf("OK:IMU_ZERO PITCH_OFFSET:%.2f ROLL_OFFSET:%.2f\n", imu.getPitchOffset(), imu.getRollOffset());
     return;
   }
   if (line == "CMD:IMU_RESET") {

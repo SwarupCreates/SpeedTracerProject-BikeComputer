@@ -1,6 +1,6 @@
 #pragma once
 #include <stdint.h>
-enum class CustomIcon { bikeIcon,bluetoothConnectedIcon,bluetoothDisconnectedIcon,caloriesIcon,configureIcon,elevationIcon,heartRateIcon,powerIcon,routeMapIcon,runIcon,satelliteIcon,systemIcon,themeSwitcherIcon,wifiConnectedIcon,wifiDisconnectedIcon,GoBackIcon,HomeIcon,allAppsIcon,brightnessIcon,downArrowIcon,folderIcon,goNextIcon,refreshIcon,sdCardIcon,bikeIconLarge,goNextIconLarge,runIconLarge,historyIcon,satelliteIconLarge, caloryGoalAchievedIcon, directionIcon, fontIcon, hotSpotIcon, languageIcon, locationPinIcon, lockIcon, uploadIcon, warningIcon, lockIconLarge, compassIcon, mapAppIcon, speedometerIcon, stravaIcon, mapAppIconLarge, compassIconLarge, activitiesIconLarge, routeMapIconLarge, systemIconLarge, configureIconLarge, folderIconLarge, switchIcon, batteryFullIcon, battery75Icon, battery50Icon, battery25Icon, batteryChargeIcon, batteryAlertIcon };
+enum class CustomIcon { bikeIcon,bluetoothConnectedIcon,bluetoothDisconnectedIcon,caloriesIcon,configureIcon,elevationIcon,heartRateIcon,powerIcon,routeMapIcon,runIcon,satelliteIcon,systemIcon,themeSwitcherIcon,wifiConnectedIcon,wifiDisconnectedIcon,GoBackIcon,HomeIcon,allAppsIcon,brightnessIcon,downArrowIcon,folderIcon,goNextIcon,refreshIcon,sdCardIcon,bikeIconLarge,goNextIconLarge,runIconLarge,historyIcon,satelliteIconLarge, caloryGoalAchievedIcon, directionIcon, fontIcon, hotSpotIcon, languageIcon, locationPinIcon, lockIcon, uploadIcon, warningIcon, lockIconLarge, compassIcon, mapAppIcon, speedometerIcon, stravaIcon, mapAppIconLarge, compassIconLarge, activitiesIconLarge, routeMapIconLarge, systemIconLarge, configureIconLarge, folderIconLarge, switchIcon, batteryFullIcon, battery75Icon, battery50Icon, battery25Icon, batteryChargeIcon, batteryAlertIcon, gradientIcon, gradientIconLarge };
 static const uint8_t bikeIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,100,163,16,0,0,0,0,0,0,0,0,0,0,0,0,0,239,255,88,0,0,0,0,0,0,0,0,0,0,0,84,100,92,143,12,0,0,0,0,0,0,0,0,0,0,112,255,255,143,0,0,0,0,0,0,0,0,0,0,0,112,255,255,120,195,163,24,0,0,0,0,0,0,0,0,12,255,255,112,0,12,155,243,112,0,0,0,0,0,0,0,0,139,255,143,0,0,0,8,16,0,0,0,0,36,163,191,151,32,96,247,88,0,32,151,191,163,36,0,32,235,116,64,124,227,20,131,128,20,227,124,64,116,235,32,139,131,0,0,0,155,120,128,128,120,155,0,0,0,131,139,159,96,0,0,0,104,151,128,128,151,104,0,0,0,96,159,108,183,0,0,4,195,92,64,64,92,195,4,0,0,183,108,8,191,199,139,207,171,4,0,0,4,171,207,139,199,191,8,0,4,76,124,72,0,0,0,0,0,0,72,124,76,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static const uint8_t bluetoothConnectedIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,215,24,0,0,0,0,0,0,0,0,0,4,44,0,0,128,215,215,24,0,0,0,0,0,0,0,0,44,231,60,0,128,128,112,215,24,0,0,0,0,0,0,0,0,60,231,60,128,128,60,235,56,0,0,0,0,0,0,0,0,0,60,231,183,183,231,60,0,0,0,0,0,0,0,40,187,28,0,60,243,243,60,0,28,187,40,0,0,0,0,40,187,28,0,60,243,243,60,0,28,187,40,0,0,0,0,0,0,0,60,231,183,183,231,60,0,0,0,0,0,0,0,0,0,60,231,60,128,128,60,235,56,0,0,0,0,0,0,0,44,231,60,0,128,128,112,215,24,0,0,0,0,0,0,0,4,44,0,0,128,215,215,24,0,0,0,0,0,0,0,0,0,0,0,0,128,215,24,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static const uint8_t bluetoothDisconnectedIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,68,167,4,0,0,0,128,215,24,0,0,0,0,0,0,0,12,195,171,4,0,0,128,215,215,24,0,0,0,0,0,0,0,12,195,171,4,0,128,128,112,215,24,0,0,0,0,0,0,0,12,195,171,4,104,128,60,235,56,0,0,0,0,0,0,0,0,12,195,171,4,76,231,60,0,0,0,0,0,0,0,0,0,0,12,195,171,4,36,0,0,0,0,0,0,0,0,0,0,0,0,72,255,171,4,0,0,0,0,0,0,0,0,0,0,0,60,231,183,251,171,4,0,0,0,0,0,0,0,0,0,60,231,60,128,139,195,171,4,0,0,0,0,0,0,0,44,231,60,0,128,128,120,251,171,4,0,0,0,0,0,0,4,44,0,0,128,215,215,36,195,171,4,0,0,0,0,0,0,0,0,0,128,215,24,0,12,195,171,4,0,0,0,0,0,0,0,0,48,24,0,0,0,12,171,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
@@ -888,6 +888,52 @@ static const uint8_t batteryAlertIconMask[288] = {
       0,  0,147,243,254,255,255,255,255,255,255,255,255,255,255,255,252,255,117,  0,  0,  0,  0,  0,
 };
 
-static const uint8_t *const customMasks[] = {bikeIconMask,bluetoothConnectedIconMask,bluetoothDisconnectedIconMask,caloriesIconMask,configureIconMask,elevationIconMask,heartRateIconMask,powerIconMask,routeMapIconMask,runIconMask,satelliteIconMask,systemIconMask,themeSwitcherIconMask,wifiConnectedIconMask,wifiDisconnectedIconMask,GoBackIconMask,HomeIconMask,allAppsIconMask,brightnessIconMask,downArrowIconMask,folderIconMask,goNextIconMask,refreshIconMask,sdCardIconMask,bikeIconLargeMask,goNextIconLargeMask,runIconLargeMask,historyIconMask,satelliteIconLargeMask, caloryGoalAchievedIconMask, directionIconMask, fontIconMask, hotSpotIconMask, languageIconMask, locationPinIconMask, lockIconMask, uploadIconMask, warningIconMask, lockIconLargeMask, compassIconMask, mapAppIconMask, speedometerIconMask, stravaIconMask, mapAppIconLargeMask, compassIconLargeMask, activitiesIconLargeMask, routeMapIconLargeMask, systemIconLargeMask, configureIconLargeMask, folderIconLargeMask, switchIconMask, batteryFullIconMask, battery75IconMask, battery50IconMask, battery25IconMask, batteryChargeIconMask, batteryAlertIconMask};
-static const uint8_t customWidths[] = {16,16,16,24,16,16,24,32,16,16,16,16,16,16,16,17,16,16,16,24,16,16,16,16,36,36,36,16,32, 16, 16, 16, 16, 16, 16, 16, 16, 16, 24, 16, 16, 30, 21, 40, 40, 40, 40, 40, 40, 40, 30, 24, 24, 24, 24, 24, 24};
-static const uint8_t customHeights[] = {16,16,16,24,16,16,24,32,16,16,16,16,16,16,16,17,16,16,16,8,16,16,16,16,36,36,36,16,32, 16, 16, 16, 16, 16, 16, 16, 16, 16, 24, 16, 16, 30, 31, 40, 40, 40, 40, 40, 40, 40, 30, 12, 12, 12, 12, 12, 12};
+static const uint8_t gradientIconMask[256] = {
+    0,   0,   0,   3,   3,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   1,   0,   0,   1,   0,   0,   2,   4,   4,   2,   0,   0,   0,   0,
+    1,   0,   0,  68,  69,   0,   0,   2,   0,   0,   0,   0,   1,   0,   0,   0,
+    3,   0, 142, 255, 255, 142,   1,   0,  47, 166, 168,  49,   0,   2,   0,   0,
+    0,   9, 255, 100, 100, 255,   3,  28, 243, 220, 217, 246,  35,   1,   2,   0,
+    2,   2, 204, 226, 227, 207,   0, 132, 244,   0,   0, 240, 144,   0,   4,   0,
+    2,   0,  27, 159, 156,  30,   0, 218, 167,   0,   0, 147, 233,   2,   1,   0,
+    0,   1,   0,   0,   0,   0,  29, 255,  81,   1,   0,  51, 255,  58,   0,   3,
+    0,   2,   2, 172, 236,  46,  89, 253,  15,   0,   2,   1, 228, 158,   0,   4,
+    4,   0,  85, 255, 228, 181, 180, 202,   0,   3,   4,   0, 135, 241,   5,   0,
+    2,   0, 223, 161,  51, 255, 255,  85,   1,   3,   2,   0,  41, 255,  68,   0,
+    0,  76, 255,  41,   0,  58,  66,   0,   1,   0,   0,   1,   0, 219, 164,   0,
+    9, 232, 180,   0,   4,   0,   0,   1,   0,   0,   0,   4,   0, 122, 255,  18,
+   14,  89,  24,   1,   1,   3,   3,   0,   0,   0,   0,   1,   0,  17,  86,  19,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    1,   4,   1,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   4,   1
+};
+
+static const uint8_t gradientIconLargeMask[576] = {
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   1,   3,   0,   0,   3,   1,   0,   0,   0,   0,   0,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   0,   0,   0,   0,   9,  10,   0,   0,   0,   0,   0,   2,   2,   0,   0,   2,   2,   0,   0,   0,   0,   0,   0,
+    0,   1,   2,   5, 140, 228, 228, 142,   6,   2,   1,   1,   0,   0,  13,  14,   0,   0,   1,   0,   0,   0,   0,   0,
+    0,   3,   0, 140, 255, 255, 255, 255, 142,   0,   4,   0,  30, 168, 232, 234, 170,  35,   0,   2,   0,   0,   0,   0,
+    1,   0,  10, 233, 249,  54,  53, 250, 234,  11,   1,  21, 221, 255, 255, 253, 255, 226,  25,   1,   2,   0,   0,   0,
+    1,   0,  10, 234, 249,  52,  53, 249, 234,  13,   0, 123, 255, 195,  40,  34, 192, 255, 131,   0,   4,   0,   0,   0,
+    0,   3,   0, 144, 255, 255, 255, 255, 145,   0,   2, 200, 255,  69,   0,   0,  61, 255, 216,   5,   1,   0,   0,   0,
+    0,   1,   1,   7, 145, 228, 228, 145,   8,   0,  34, 251, 237,  15,   2,   3,   7, 221, 255,  59,   0,   3,   0,   0,
+    0,   0,   0,   0,   0,  10,   6,   0,   3,   0, 100, 255, 171,   0,   3,   4,   0, 137, 254, 143,   0,   4,   0,   0,
+    0,   0,   0,   1,   0,   0,   7,   0,   3,   0, 175, 255,  97,   1,   4,   3,   0,  54, 255, 225,   8,   0,   1,   0,
+    0,   0,   1,   2,  19, 185, 228, 149,   1,  18, 239, 250,  31,   0,   2,   0,   1,   3, 211, 255,  69,   0,   3,   0,
+    0,   0,   3,   0, 152, 255, 255, 255,  57,  58, 255, 196,   0,   1,   0,   0,   4,   0, 126, 254, 154,   0,   3,   0,
+    0,   2,   1,  33, 248, 229, 149, 253, 165, 145, 253, 124,   0,   4,   0,   0,   2,   0,  44, 254, 233,  13,   0,   1,
+    0,   3,   0, 150, 255, 140,  11, 250, 255, 255, 255,  46,   0,   2,   0,   0,   0,   1,   1, 201, 255,  79,   1,   4,
+    2,   1,  34, 246, 245,  35,   0,  88, 217, 231, 112,   0,   2,   0,   0,   0,   0,   4,   0, 115, 255, 166,   0,   3,
+    3,   0, 151, 255, 150,   0,   4,   0,   4,  12,   0,   1,   0,   0,   0,   0,   0,   2,   0,  36, 251, 239,  17,   0,
+    0,  38, 252, 249,  35,   1,   2,   3,   0,   0,   3,   0,   0,   0,   0,   0,   0,   0,   2,   0, 193, 255,  92,   0,
+    0, 135, 238, 144,   0,   3,   0,   0,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,   4,   0,  97, 236, 158,   0,
+    0,  17,  16,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,  17,  15,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+    0,   1,   1,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   1,   1,   0,
+    0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+};
+
+static const uint8_t *const customMasks[] = {bikeIconMask,bluetoothConnectedIconMask,bluetoothDisconnectedIconMask,caloriesIconMask,configureIconMask,elevationIconMask,heartRateIconMask,powerIconMask,routeMapIconMask,runIconMask,satelliteIconMask,systemIconMask,themeSwitcherIconMask,wifiConnectedIconMask,wifiDisconnectedIconMask,GoBackIconMask,HomeIconMask,allAppsIconMask,brightnessIconMask,downArrowIconMask,folderIconMask,goNextIconMask,refreshIconMask,sdCardIconMask,bikeIconLargeMask,goNextIconLargeMask,runIconLargeMask,historyIconMask,satelliteIconLargeMask, caloryGoalAchievedIconMask, directionIconMask, fontIconMask, hotSpotIconMask, languageIconMask, locationPinIconMask, lockIconMask, uploadIconMask, warningIconMask, lockIconLargeMask, compassIconMask, mapAppIconMask, speedometerIconMask, stravaIconMask, mapAppIconLargeMask, compassIconLargeMask, activitiesIconLargeMask, routeMapIconLargeMask, systemIconLargeMask, configureIconLargeMask, folderIconLargeMask, switchIconMask, batteryFullIconMask, battery75IconMask, battery50IconMask, battery25IconMask, batteryChargeIconMask, batteryAlertIconMask, gradientIconMask, gradientIconLargeMask};
+static const uint8_t customWidths[] = {16,16,16,24,16,16,24,32,16,16,16,16,16,16,16,17,16,16,16,24,16,16,16,16,36,36,36,16,32, 16, 16, 16, 16, 16, 16, 16, 16, 16, 24, 16, 16, 30, 21, 40, 40, 40, 40, 40, 40, 40, 30, 24, 24, 24, 24, 24, 24, 16, 24};
+static const uint8_t customHeights[] = {16,16,16,24,16,16,24,32,16,16,16,16,16,16,16,17,16,16,16,8,16,16,16,16,36,36,36,16,32, 16, 16, 16, 16, 16, 16, 16, 16, 16, 24, 16, 16, 30, 31, 40, 40, 40, 40, 40, 40, 40, 30, 12, 12, 12, 12, 12, 12, 16, 24};

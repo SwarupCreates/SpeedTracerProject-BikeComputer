@@ -1063,8 +1063,8 @@ static void drawDashScreen() {
     gradStr = "--";
   }
   centeredLabel(162, 156, 72, gradStr, 2, TEAL);
-  drawCustomIcon(display, 175, 173, TEAL, CustomIcon::elevationIcon, 16, 16);
-  label(194, 175, "GRAD", 0, TEAL);
+  drawCustomIcon(display, 177, 173, TEAL, CustomIcon::gradientIcon, 16, 16);
+  label(196, 175, "GRAD", 0, TEAL);
 
   // Heart Rate Row (Frame 27: y = 201..245)
   label(18, 205, "AVG", 1, mutedCol);

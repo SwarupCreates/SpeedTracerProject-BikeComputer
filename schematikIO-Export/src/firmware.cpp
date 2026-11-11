@@ -17,6 +17,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include "geprc.h"
+#include "qmi8658.h"
 #include "boot_logo.h"
 #include "smooth_fonts.h"
 #include <esp_sleep.h>
@@ -367,11 +368,15 @@ static bool beginBarometer(){
 }
 
 extern RideData ride;
+extern Qmi8658 imu;
 float getSystemAltitude() {
   return ride.altM;
 }
 
 float calculateGradePercentage() {
+  if (imu.isReady()) {
+    return imu.gradePercent;
+  }
   if (!isBaroAvailable) {
     return 0.0f; // Return flat grade state on UI layout until hardware is active
   }
@@ -383,6 +388,8 @@ bool gpsDataReady=false;
 TinyGPSPlus       gps;
 GeprcGps geprcGps;
 GeprcCompass compass;
+Qmi8658           imu;
+bool              imuOk = false;
 HardwareSerial    gpsSerial(1);
 
 WebServer         server(80);
@@ -1042,9 +1049,22 @@ static void drawDashScreen() {
   centeredLabel(80, 175, 80, "TIME", 0, TEAL);
 
   // Col 3: Gradient
-  String gradStr = (ride.gpsFixed && trackLen > 1 ? String(ride.gradePercent, 0) + "%" : String("--"));
+  String gradStr;
+  if (imu.isReady() || (ride.gpsFixed && trackLen > 1)) {
+    float g = ride.gradePercent;
+    if (fabsf(g) < 0.5f) {
+      gradStr = "0%";
+    } else if (g > 0.0f) {
+      gradStr = "+" + String(g, 0) + "%";
+    } else {
+      gradStr = String(g, 0) + "%";
+    }
+  } else {
+    gradStr = "--";
+  }
   centeredLabel(162, 156, 72, gradStr, 2, TEAL);
-  centeredLabel(162, 175, 72, "GRAD", 0, TEAL);
+  drawCustomIcon(display, 175, 173, TEAL, CustomIcon::elevationIcon, 16, 16);
+  label(194, 175, "GRAD", 0, TEAL);
 
   // Heart Rate Row (Frame 27: y = 201..245)
   label(18, 205, "AVG", 1, mutedCol);
@@ -1715,7 +1735,7 @@ static void handleStatus() {
   if(ride.vo2est>0)doc["vo2maxEstimate"]=ride.vo2est;else doc["vo2maxEstimate"]=nullptr;
   if(calorieSeconds)doc["caloriesEstimate"]=calorieEstimate;else doc["caloriesEstimate"]=nullptr;
   doc["calorieCoverageSeconds"]=calorieSeconds;
-  doc["compassReady"]=compass.ready; doc["compassCalibrated"]=compass.calibrated; doc["compassCalibrating"]=compass.calibrating; doc["headingSource"]=compass.usable()?"magnetic-level-only":"GPS course"; doc["compassX"]=compass.raw[0]; doc["compassY"]=compass.raw[1]; doc["compassZ"]=compass.raw[2]; doc["touchReady"]=touchReady; doc["blePairingReady"]=bleReady; doc["bleConnected"]=bleCount(); doc["heartRate"]=bleHRReady?bleHR:0; doc["heartRateReady"]=bleHRReady; doc["powerMeasured"]=!runningMode && blePowerReady; doc["cadenceMeasured"]=!runningMode && bleCadReady; doc["speedMeasured"]=runningMode?ride.gpsFixed:bleSpeedReady; doc["barometerReady"]=isBaroAvailable; doc["barometerType"]=isBmp581 ? "BMP581" : (bmpOk ? "BMP390" : "none"); doc["gpsDataReady"]=gpsDataReady; doc["buttonsReady"]=buttonsOk; doc["imuReady"]=false;
+  doc["compassReady"]=compass.ready; doc["compassCalibrated"]=compass.calibrated; doc["compassCalibrating"]=compass.calibrating; doc["headingSource"]=compass.usable()?"magnetic-level-only":"GPS course"; doc["compassX"]=compass.raw[0]; doc["compassY"]=compass.raw[1]; doc["compassZ"]=compass.raw[2]; doc["touchReady"]=touchReady; doc["blePairingReady"]=bleReady; doc["bleConnected"]=bleCount(); doc["heartRate"]=bleHRReady?bleHR:0; doc["heartRateReady"]=bleHRReady; doc["powerMeasured"]=!runningMode && blePowerReady; doc["cadenceMeasured"]=!runningMode && bleCadReady; doc["speedMeasured"]=runningMode?ride.gpsFixed:bleSpeedReady; doc["barometerReady"]=isBaroAvailable; doc["barometerType"]=isBmp581 ? "BMP581" : (bmpOk ? "BMP390" : "none"); doc["gpsDataReady"]=gpsDataReady; doc["buttonsReady"]=buttonsOk; doc["imuReady"]=imu.isReady(); doc["imuPitch"]=imu.pitchDeg; doc["imuRoll"]=imu.rollDeg;
   doc["heading"]         = ride.heading;
   doc["lat"]             = ride.lat;
   doc["lon"]             = ride.lon;
@@ -1893,6 +1913,10 @@ void setup() {
   if(buttonsOk) for(int i = 0; i < 4; i++) buttons.pinMode(i, INPUT_PULLUP);
   bmpOk = isBaroAvailable = beginBarometer();
   if(externalPresent(0x0D)) compass.begin();
+  if(externalPresent(0x6B) || externalPresent(0x6A)) {
+    imuOk = imu.begin();
+    Serial.printf("QMI8658 IMU init: %d\n", (int)imuOk);
+  }
   gpsSerial.setRxBufferSize(2048);
   gpsSerial.begin(115200, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
@@ -2100,10 +2124,39 @@ static void handleSerialTransfer() {
     Serial.printf("COMPASS_HEADING:%.1f\n", compass.heading);
     Serial.printf("COMPASS_SAMPLE_AGE_MS:%lu\n", (unsigned long)(compass.lastSample ? (millis() - compass.lastSample) : 999999));
     Serial.printf("COMPASS_RAW:%d,%d,%d\n", compass.raw[0], compass.raw[1], compass.raw[2]);
+    Serial.printf("IMU_READY:%d\n", (int)imu.isReady());
+    Serial.printf("IMU_PITCH:%.2f\n", imu.pitchDeg);
+    Serial.printf("IMU_GRADE_PERCENT:%.1f\n", imu.gradePercent);
     Serial.printf("BUTTONS_OK:%d\n", (int)buttonsOk);
     Serial.printf("CURRENT_SCREEN:%d\n", (int)currentScreen);
     Serial.printf("FREE_HEAP:%lu\n", (unsigned long)ESP.getFreeHeap());
     Serial.printf("FREE_PSRAM:%lu\n", (unsigned long)ESP.getFreePsram());
+    return;
+  }
+  if (line == "CMD:IMU") {
+    float ax, ay, az, gx, gy, gz;
+    int16_t rax, ray, raz, rgx, rgy, rgz;
+    imu.getPhysical(ax, ay, az, gx, gy, gz);
+    imu.getRaw(rax, ray, raz, rgx, rgy, rgz);
+    Serial.printf("IMU_READY:%d\n", (int)imu.isReady());
+    Serial.printf("IMU_RAW_ACCEL:%d,%d,%d\n", rax, ray, raz);
+    Serial.printf("IMU_RAW_GYRO:%d,%d,%d\n", rgx, rgy, rgz);
+    Serial.printf("IMU_ACCEL_G:%.3f,%.3f,%.3f\n", ax, ay, az);
+    Serial.printf("IMU_GYRO_DPS:%.2f,%.2f,%.2f\n", gx, gy, gz);
+    Serial.printf("IMU_PITCH:%.2f\n", imu.pitchDeg);
+    Serial.printf("IMU_ROLL:%.2f\n", imu.rollDeg);
+    Serial.printf("IMU_OFFSET:%.2f\n", imu.getPitchOffset());
+    Serial.printf("IMU_GRADE_PERCENT:%.1f\n", imu.gradePercent);
+    return;
+  }
+  if (line == "CMD:IMU_ZERO") {
+    imu.zeroPitch();
+    Serial.printf("OK:IMU_ZERO PITCH_OFFSET:%.2f\n", imu.getPitchOffset());
+    return;
+  }
+  if (line == "CMD:IMU_RESET") {
+    imu.resetZero();
+    Serial.printf("OK:IMU_RESET\n");
     return;
   }
   if (line == "CMD:I2C_SCAN") {
@@ -2340,6 +2393,12 @@ void loop() {
   geprcGps.poll(gpsSerial);
   bool compassScreenActive = (welcomeOpen || quickOpen) && (homePage == HOME_COMPASS);
   compass.update(compassScreenActive);
+  float curSpeedMps = (speedAvailable() ? ride.speedKmh : 0.0f) * (1000.0f / 3600.0f);
+  bool curSpeedValid = speedAvailable();
+  imu.update(curSpeedMps, curSpeedValid);
+  if (imu.isReady()) {
+    ride.gradePercent = imu.gradePercent;
+  }
 
   if (gps.location.isValid() && gps.location.isUpdated()) {
     float nLat = (float)gps.location.lat(), nLon = (float)gps.location.lng();
@@ -2658,11 +2717,16 @@ void loop() {
     }
   }
 
-  // Zero out slope jitter when stationary or moving under 2.0 km/h
-  if (ride.speedKmh < 2.0f) {
-    ride.gradePercent = 0.0f;
+  // Zero out GPS-derived slope jitter when stationary or moving under 2.0 km/h and no IMU is present
+  if (!imu.isReady()) {
+    if (ride.speedKmh < 2.0f) {
+      ride.gradePercent = 0.0f;
+    }
+    if (!ride.gpsFixed) {
+      ride.gradePercent = 0.0f;
+    }
   }
-  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;ride.gradePercent=0;nav.remainDistKm=0;lastLat=0;lastLon=0;distAnchorLat=0;distAnchorLon=0;}
+  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;nav.remainDistKm=0;lastLat=0;lastLon=0;distAnchorLat=0;distAnchorLon=0;}
 
   // Speed source
   if (!runningMode && sensors.speedPhysical && millis()-externalSensorMs<5000)

@@ -13,11 +13,13 @@ static bool mapPanGesture = false;
 static double startPanLat = 0.0;
 static double startPanLon = 0.0;
 
-// Graph cache for HR and Speed so we never re-read SD CSV on every screen redraw:
+// Graph cache for HR, Speed, and Power so we never re-read SD CSV on every screen redraw:
 static float archiveHrValues[100];
 static float archiveSpeedValues[100];
+static float archivePowerValues[100];
 static float archiveHrTop = 0;
 static float archiveSpeedTop = 0;
+static float archivePowerTop = 0;
 static bool archiveCsvLoaded = false;
 
 static uint32_t parseIsoEpoch(const char* s){
@@ -30,14 +32,14 @@ static uint32_t parseIsoEpoch(const char* s){
   int h=(s[11]-'0')*10+(s[12]-'0');
   int mn=(s[14]-'0')*10+(s[15]-'0');
   int sc=(s[17]-'0')*10+(s[18]-'0');
-  struct tm tm{};
-  tm.tm_year=y-1900;
-  tm.tm_mon=m-1;
-  tm.tm_mday=d;
-  tm.tm_hour=h;
-  tm.tm_min=mn;
-  tm.tm_sec=sc;
-  return (uint32_t)mktime(&tm);
+  // Civil calendar algorithm to calculate true UTC seconds since 1970-01-01
+  y -= (m <= 2);
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m <= 2 ? 9 : -3)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long long days = (long long)era * 146097LL + doe - 719468LL;
+  return (uint32_t)(days * 86400LL + h * 3600 + mn * 60 + sc);
 }
 
 // Fast stream-buffered GPX parser (4096-byte blocks, zero heap thrashing, ~50-80ms total)
@@ -47,7 +49,8 @@ static bool readGPX(String path){
   uint32_t t0Sec=0,tEndSec=0;
   uint32_t gpxHrSum=0,gpxHrCount=0;float gpxHrMax=0;
   double gpxSpeedSum=0;uint32_t gpxSpeedCount=0;float gpxSpeedMax=0;
-  uint32_t totalDuration=0;
+  uint32_t totalDuration=0, movingDuration=0;
+  float lastSpd=0;
   const int CHUNK_SIZE=4096;
   static char buf[CHUNK_SIZE+256];
 
@@ -150,10 +153,16 @@ static bool readGPX(String path){
                 if(lastTSec>0 && tSec>lastTSec){
                   uint32_t dt=tSec-lastTSec;
                   if(dt>0 && dt<=120){
-                    float spd=(d/dt)*3600.0f;
-                    if(spd>=0 && spd<120.0f){
+                    float rawSpd=(d/dt)*3600.0f;
+                    if(rawSpd>=1.2f && rawSpd<100.0f){
+                      float maxDelta = 2.0f * 3.6f * dt;
+                      float spd = (lastSpd > 0 && fabs(rawSpd - lastSpd) > maxDelta)
+                                  ? (rawSpd > lastSpd ? lastSpd + maxDelta : lastSpd - maxDelta)
+                                  : rawSpd;
+                      movingDuration += dt;
                       gpxSpeedSum+=spd; gpxSpeedCount++;
-                      if(spd>gpxSpeedMax) gpxSpeedMax=spd;
+                      if(spd > gpxSpeedMax && spd < 80.0f) gpxSpeedMax=spd;
+                      lastSpd = spd;
                     }
                   }
                 }
@@ -182,9 +191,22 @@ static bool readGPX(String path){
                 if(lastTSec>0 && tSec>lastTSec){
                   uint32_t dt=tSec-lastTSec;
                   if(dt>0 && dt<=120){
-                    float spd=(haversineKm(lastA,lastB,a,b)/dt)*3600.0f;
-                    if(spd>=0 && spd<120.0f){
+                    float rawSpd=(haversineKm(lastA,lastB,a,b)/dt)*3600.0f;
+                    float maxDelta = 2.0f * 3.6f * dt;
+                    float spd = (lastSpd > 0 && fabs(rawSpd - lastSpd) > maxDelta)
+                                ? (rawSpd > lastSpd ? lastSpd + maxDelta : lastSpd - maxDelta)
+                                : rawSpd;
+                    if(spd>=0 && spd<80.0f){
                       archiveSpeedValues[bucket]=spd;
+                      // Estimated cycling power curve from speed physics
+                      float vMps = spd * (1.0f / 3.6f);
+                      float pRoll = 3.7f * vMps;
+                      float pAero = 0.20f * (vMps * vMps * vMps);
+                      float pwr = (pRoll + pAero) / 0.97f;
+                      if(pwr > 0){
+                        archivePowerValues[bucket] = pwr;
+                        if(pwr > archivePowerTop) archivePowerTop = pwr;
+                      }
                     }
                   }
                 }
@@ -219,40 +241,51 @@ static bool readGPX(String path){
       if(gpxHrCount>0 || gpxSpeedCount>0){
         archiveHrTop=gpxHrMax;
         archiveSpeedTop=gpxSpeedMax;
-        for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;}
+        archivePowerTop=0;
+        for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;archivePowerValues[i]=NAN;}
       }
     }
   }
 
   if(gpxHrCount>0 || gpxSpeedCount>0){
     archiveCsvLoaded=true;
-    if(!archiveSummary["seconds"].is<uint32_t>() || archiveSummary["seconds"].as<uint32_t>()==0){
-      archiveSummary["seconds"]=totalDuration;
-      if(!archiveSummary["distanceKm"].is<float>() || archiveSummary["distanceKm"].as<float>() <= 0.001f){
-        archiveSummary["distanceKm"]=previewKm;
-      }
-      if(!archiveSummary["elevationGainM"].is<float>() || archiveSummary["elevationGainM"].as<float>() <= 0.001f){
-        archiveSummary["elevationGainM"]=previewGain;
-      }
-      if(gpxHrCount>0){
+    // Refresh metrics from parsed GPX track only if summary not already present
+    uint32_t activeSec = (movingDuration > 0) ? movingDuration : totalDuration;
+    if (!archiveSummary["distanceKm"].is<float>() || archiveSummary["distanceKm"].as<float>() <= 0.01f) {
+      archiveSummary["seconds"]=activeSec;
+      archiveSummary["movingSeconds"]=activeSec;
+      archiveSummary["elapsedSeconds"]=totalDuration;
+      archiveSummary["distanceKm"]=previewKm;
+      archiveSummary["elevationGainM"]=previewGain;
+      if(gpxHrCount>0 && cfg.massConfirmed && cfg.ageYears>=18 && cfg.ageYears<=80 && cfg.calorieSex){
         float avgHr=(float)gpxHrSum/gpxHrCount;
         archiveSummary["avgHeartRate"]=avgHr;
         archiveSummary["maxHeartRate"]=gpxHrMax;
-        int cal=(int)(((-55.0969f+0.6309f*avgHr+0.1988f*75.0f+0.2017f*30.0f)/4.184f)*(totalDuration/60.0f));
-        if(cal<50 && totalDuration>300) cal=(int)(previewKm*32.0f);
-        archiveSummary["caloriesEstimate"]=cal;
+        float kj = (cfg.calorieSex == 1)
+                 ? (-55.0969f + 0.6309f * avgHr + 0.1988f * cfg.riderMassKg + 0.2017f * cfg.ageYears)
+                 : (-20.4022f + 0.4472f * avgHr - 0.1263f * cfg.riderMassKg + 0.074f * cfg.ageYears);
+        int cal=(int)(max(0.0f, kj / 4.184f) * (activeSec / 60.0f));
+        if(cal>0) archiveSummary["caloriesEstimate"]=cal;
+      } else if(gpxHrCount>0){
+        float avgHr=(float)gpxHrSum/gpxHrCount;
+        archiveSummary["avgHeartRate"]=avgHr;
+        archiveSummary["maxHeartRate"]=gpxHrMax;
       }
       if(gpxSpeedCount>0){
-        float avgSpd=(totalDuration>0)?(previewKm/(totalDuration/3600.0f)):((float)gpxSpeedSum/gpxSpeedCount);
+        float avgSpd=(activeSec>0)?(previewKm/(activeSec/3600.0f)):((float)gpxSpeedSum/gpxSpeedCount);
         archiveSummary["avgSpeedKmh"]=avgSpd;
         archiveSummary["maxSpeedKmh"]=gpxSpeedMax;
       }
-      if(tEndSec>0){
-        archiveSummary["completedEpoch"]=tEndSec;
-        time_t tt=(time_t)tEndSec; struct tm local; localtime_r(&tt,&local);
-        char b[40]; strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);
-        completedText=b;
+    }
+    uint32_t startEpoch = (t0Sec > 0) ? t0Sec : tEndSec;
+    if(startEpoch>0){
+      if (!archiveSummary["startEpoch"].is<uint32_t>() || archiveSummary["startEpoch"].as<uint32_t>() == 0) {
+        archiveSummary["startEpoch"]=startEpoch;
+        archiveSummary["completedEpoch"]=(tEndSec > 0) ? tEndSec : startEpoch;
       }
+      time_t tt=(time_t)archiveSummary["startEpoch"].as<uint32_t>(); struct tm local; localtime_r(&tt,&local);
+      char b[40]; strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);
+      completedText=b;
     }
   }
 
@@ -266,9 +299,36 @@ static void loadArchiveCsv(String csvPath){
   archiveCsvLoaded=false;
   archiveHrTop=0;
   archiveSpeedTop=0;
-  for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;}
+  archivePowerTop=0;
+  for(int i=0;i<100;i++){
+    archiveHrValues[i]=NAN;
+    archiveSpeedValues[i]=NAN;
+    archivePowerValues[i]=NAN;
+  }
 
-  uint32_t duration=archiveSummary["seconds"]|0;
+  uint32_t duration = archiveSummary["elapsedSeconds"].is<uint32_t>() && archiveSummary["elapsedSeconds"].as<uint32_t>() > 0
+                    ? archiveSummary["elapsedSeconds"].as<uint32_t>()
+                    : (archiveSummary["seconds"] | 0);
+
+  // Fast seek to CSV tail to find true total elapsed seconds if not in summary
+  size_t fsz = f.size();
+  if (fsz > 64) {
+    f.seek(fsz - 64);
+    String tail = f.readString();
+    int lastNl = tail.lastIndexOf('\n');
+    if (lastNl > 0) {
+      int prevNl = tail.lastIndexOf('\n', lastNl - 1);
+      String lastLine = tail.substring(prevNl >= 0 ? prevNl + 1 : 0, lastNl);
+      lastLine.trim();
+      long endSec = strtol(lastLine.c_str(), nullptr, 10);
+      if (endSec > (long)duration) {
+        duration = (uint32_t)endSec;
+        archiveSummary["elapsedSeconds"] = duration;
+      }
+    }
+    f.seek(0);
+  }
+
   const int CHUNK_SIZE=2048;
   static char buf[CHUNK_SIZE+128];
   int carry=0;
@@ -310,12 +370,33 @@ static void loadArchiveCsv(String csvPath){
           if(hr>archiveHrTop)archiveHrTop=hr;
         }
       }
+      float spd = -1.0f;
       if(*(c2+1)!='\0'){
-        float spd=strtof(c2+1,nullptr);
+        spd=strtof(c2+1,nullptr);
         if(spd>=0){
           archiveSpeedValues[bucket]=spd;
           if(spd>archiveSpeedTop)archiveSpeedTop=spd;
         }
+      }
+
+      // Check for explicit 4th column (power) in CSV
+      float pwr = -1.0f;
+      char *c3 = strchr(c2 + 1, ',');
+      if(c3 && *(c3 + 1) != '\0'){
+        pwr = strtof(c3 + 1, nullptr);
+      }
+      // If no explicit power in CSV, estimate power from speed physics
+      if(pwr <= 0.0f && spd > 1.0f){
+        float vMps = spd * (1.0f / 3.6f);
+        // Standard cycling physics: rolling resistance (3.7 * v) + aero drag (0.20 * v^3)
+        // normalized through ~97% drivetrain efficiency
+        float pRoll = 3.7f * vMps;
+        float pAero = 0.20f * (vMps * vMps * vMps);
+        pwr = (pRoll + pAero) / 0.97f;
+      }
+      if(pwr > 0.0f){
+        archivePowerValues[bucket] = pwr;
+        if(pwr > archivePowerTop) archivePowerTop = pwr;
       }
     }
 
@@ -344,8 +425,27 @@ static void loadArchive(String path){
     else if(SD_MMC.exists("/routes/"+fn)) summary="/routes/"+fn;
     else if(SD_MMC.exists("/"+fn)) summary="/"+fn;
   }
+  bool hadSummary = false;
   File f=SD_MMC.open(summary,FILE_READ);
-  if(f){deserializeJson(archiveSummary,f);f.close();time_t t=archiveSummary["completedEpoch"]|0;if(t){struct tm local;localtime_r(&t,&local);char b[40];strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);completedText=b;}}
+  if(f){
+    deserializeJson(archiveSummary,f);
+    f.close();
+    hadSummary = (archiveSummary.size() > 0 && archiveSummary["distanceKm"].as<float>() > 0.01f);
+    time_t t=0;
+    if(archiveSummary["startEpoch"].is<uint32_t>() && archiveSummary["startEpoch"].as<uint32_t>() > 0){
+      t = archiveSummary["startEpoch"].as<uint32_t>();
+    } else if(archiveSummary["completedEpoch"].is<uint32_t>()){
+      t = archiveSummary["completedEpoch"].as<uint32_t>();
+    }
+    if(t){
+      struct tm local;
+      localtime_r(&t,&local);
+      char b[40];
+      strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);
+      if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);
+      completedText=b;
+    }
+  }
   
   String gpxP=companion(path,".gpx");
   if(!SD_MMC.exists(gpxP)){
@@ -370,59 +470,13 @@ static void loadArchive(String path){
   if(completedText=="Completion unavailable" && previewLen>=2){
     completedText=String(previewKm,2)+" km completed";
   }
-}
 
-static void fillPolygon(const int* polyX, const int* polyY, int n, uint16_t color,
-                        int clipX1, int clipY1, int clipX2, int clipY2) {
-  if (n < 3) return;
-  int minY = polyY[0], maxY = polyY[0];
-  for (int i = 1; i < n; i++) {
-    if (polyY[i] < minY) minY = polyY[i];
-    if (polyY[i] > maxY) maxY = polyY[i];
-  }
-  minY = max(clipX1 < 0 ? 0 : clipY1, minY);
-  maxY = min(clipY2, maxY);
-  if (minY > maxY) return;
-
-  const int MAX_INTERSECTIONS = 32;
-  int xInt[MAX_INTERSECTIONS];
-
-  for (int y = minY; y <= maxY; y++) {
-    int intCount = 0;
-    for (int i = 0; i < n; i++) {
-      int j = (i + 1 == n) ? 0 : (i + 1);
-      int y0 = polyY[i], x0 = polyX[i];
-      int y1 = polyY[j], x1 = polyX[j];
-      if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
-        if (intCount < MAX_INTERSECTIONS) {
-          int x = x0 + (int)((int64_t)(y - y0) * (x1 - x0) / (y1 - y0));
-          xInt[intCount++] = x;
-        }
-      }
-    }
-    // Insertion sort xInt
-    for (int a = 1; a < intCount; a++) {
-      int tmp = xInt[a];
-      int b = a - 1;
-      while (b >= 0 && xInt[b] > tmp) {
-        xInt[b + 1] = xInt[b];
-        b--;
-      }
-      xInt[b + 1] = tmp;
-    }
-    uint16_t* fb = display.getBuffer();
-    for (int k = 0; k + 1 < intCount; k += 2) {
-      int xa = max(clipX1, min(clipX2, xInt[k]));
-      int xb = max(clipX1, min(clipX2, xInt[k + 1]));
-      if (xb >= xa) {
-        if (fb) {
-          uint16_t* row = fb + y * 240 + xa;
-          int count = xb - xa + 1;
-          while (count--) *row++ = color;
-        } else {
-          display.drawFastHLine(xa, y, xb - xa + 1, color);
-        }
-      }
+  // Auto-cache / refresh updated summary on SD card only if newly calculated
+  if(!hadSummary && archiveSummary.size() > 0){
+    File sf = SD_MMC.open(summary, FILE_WRITE);
+    if(sf){
+      serializeJson(archiveSummary, sf);
+      sf.close();
     }
   }
 }
@@ -495,84 +549,14 @@ static void previewDraw(int y, int h, bool showControls = true) {
   int cardCenterX = cardX + cardW / 2;
   int cardCenterY = y + h / 2;
 
-  auto projectCoord = [&](double pLat, double pLon, int &outX, int &outY) {
+  auto projectCoordF = [&](double pLat, double pLon, float &outX, float &outY) {
     double dxM = (pLon - centerLon) * co * 111320.0;
     double dyM = (pLat - centerLat) * 111320.0;
-    outX = cardCenterX + (int)lround(dxM * scale);
-    outY = cardCenterY - (int)lround(dyM * scale);
+    outX = (float)cardCenterX + (float)(dxM * scale);
+    outY = (float)cardCenterY - (float)(dyM * scale);
   };
 
-  auto clipAndDrawLine = [&](int x0, int y0, int x1, int y1, uint16_t color, int width) {
-    if ((x0 < clipX1 && x1 < clipX1) || (x0 > clipX2 && x1 > clipX2) ||
-        (y0 < clipY1 && y1 < clipY1) || (y0 > clipY2 && y1 > clipY2)) return;
-
-    auto getCode = [&](int x, int y) -> uint8_t {
-      uint8_t code = 0;
-      if (x < clipX1) code |= 1;
-      else if (x > clipX2) code |= 2;
-      if (y < clipY1) code |= 4;
-      else if (y > clipY2) code |= 8;
-      return code;
-    };
-    uint8_t c0 = getCode(x0, y0), c1 = getCode(x1, y1);
-    while (true) {
-      if (!(c0 | c1)) {
-        x0 = constrain(x0, clipX1, clipX2);
-        x1 = constrain(x1, clipX1, clipX2);
-        y0 = constrain(y0, clipY1, clipY2);
-        y1 = constrain(y1, clipY1, clipY2);
-        if (width <= 1) {
-          display.drawLine(x0, y0, x1, y1, color);
-        } else {
-          int dx = abs(x1 - x0);
-          int dy = abs(y1 - y0);
-          int h = width / 2;
-          if (dx >= dy) {
-            for (int k = -h; k <= width - 1 - h; k++) {
-              int ly0 = constrain(y0 + k, clipY1, clipY2);
-              int ly1 = constrain(y1 + k, clipY1, clipY2);
-              display.drawLine(x0, ly0, x1, ly1, color);
-            }
-          } else {
-            for (int k = -h; k <= width - 1 - h; k++) {
-              int lx0 = constrain(x0 + k, clipX1, clipX2);
-              int lx1 = constrain(x1 + k, clipX1, clipX2);
-              display.drawLine(lx0, y0, lx1, y1, color);
-            }
-          }
-          if (width >= 3) {
-            if (x0 >= clipX1 + h && x0 <= clipX2 - h && y0 >= clipY1 + h && y0 <= clipY2 - h) {
-              display.fillCircle(x0, y0, h, color);
-            }
-            if (x1 >= clipX1 + h && x1 <= clipX2 - h && y1 >= clipY1 + h && y1 <= clipY2 - h) {
-              display.fillCircle(x1, y1, h, color);
-            }
-          }
-        }
-        return;
-      } else if (c0 & c1) {
-        return;
-      } else {
-        int x, y;
-        uint8_t cOut = c0 ? c0 : c1;
-        if (cOut & 8) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY2 - y0) / (y1 - y0))) : x0;
-          y = clipY2;
-        } else if (cOut & 4) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY1 - y0) / (y1 - y0))) : x0;
-          y = clipY1;
-        } else if (cOut & 2) {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX2 - x0) / (x1 - x0))) : y0;
-          x = clipX2;
-        } else {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX1 - x0) / (x1 - x0))) : y0;
-          x = clipX1;
-        }
-        if (cOut == c0) { x0 = x; y0 = y; c0 = getCode(x0, y0); }
-        else { x1 = x; y1 = y; c1 = getCode(x1, y1); }
-      }
-    }
-  };
+  uint16_t* fb = display.getBuffer();
 
   // --- DRAW BASEMAP ONLY WHEN ZOOMED IN (Ultra-Fast Slippy Integer Projection) ---
   if (showControls && previewZoomLevel > 0) {
@@ -590,8 +574,8 @@ static void previewDraw(int y, int h, bool showControls = true) {
     int maxDxU = (int)(120.0f / pxPerUnit) + 120;
     int maxDyU = (int)(100.0f / pxPerUnit) + 120;
 
-    static int s_polyX[256];
-    static int s_polyY[256];
+    static float s_polyX[256];
+    static float s_polyY[256];
 
     // Colors matching Strava (#F2F1EE base, #D1D3D6 casings, #FFFFFF fills)
     const uint16_t parkFill    = darkTheme ? 0x1A44 : 0xC673;
@@ -644,21 +628,21 @@ static void previewDraw(int y, int h, bool showControls = true) {
                                      abs(pts[off].v - pts[off + cnt - 1].v) <= 35);
 
         for (uint8_t k = 0; k < cnt; k++) {
-          s_polyX[k] = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-          s_polyY[k] = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+          s_polyX[k] = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+          s_polyY[k] = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
         }
 
         if (ft == FEAT_PARK || isClosed) {
           uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
           uint16_t bCol = (ft == FEAT_PARK) ? parkBorder : waterBorder;
-          fillPolygon(s_polyX, s_polyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2);
+          mapFillPolygonAA(s_polyX, s_polyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb);
           for (uint8_t k = 1; k < cnt; k++) {
-            clipAndDrawLine(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], bCol, 1);
+            mapRenderLineAA(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], bCol, 1, clipX1, clipY1, clipX2, clipY2, fb);
           }
         } else {
           // Open linear waterway (canal, stream)
           for (uint8_t k = 1; k < cnt; k++) {
-            clipAndDrawLine(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], waterFill, 3);
+            mapRenderLineAA(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], waterFill, 3, clipX1, clipY1, clipX2, clipY2, fb);
           }
         }
       }
@@ -704,19 +688,19 @@ static void previewDraw(int y, int h, bool showControls = true) {
         bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
         int w = isMajor ? majorCasingW : minorCasingW;
 
-        int sx0 = cardCenterX + (int)(p0X * pxPerUnit);
-        int sy0 = cardCenterY + (int)(p0Y * pxPerUnit);
+        float sx0 = (float)cardCenterX + (float)p0X * pxPerUnit;
+        float sy0 = (float)cardCenterY + (float)p0Y * pxPerUnit;
         for (uint8_t k = 1; k < cnt; k++) {
           if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-            sx0 = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-            sy0 = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+            sx0 = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+            sy0 = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
             continue;
           }
           int pkX = tileDeltaX + pts[off + k].u;
           int pkY = tileDeltaY + pts[off + k].v;
-          int sx1 = cardCenterX + (int)(pkX * pxPerUnit);
-          int sy1 = cardCenterY + (int)(pkY * pxPerUnit);
-          clipAndDrawLine(sx0, sy0, sx1, sy1, roadCasing, w);
+          float sx1 = (float)cardCenterX + (float)pkX * pxPerUnit;
+          float sy1 = (float)cardCenterY + (float)pkY * pxPerUnit;
+          mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, w, clipX1, clipY1, clipX2, clipY2, fb);
           sx0 = sx1;
           sy0 = sy1;
         }
@@ -755,19 +739,19 @@ static void previewDraw(int y, int h, bool showControls = true) {
         bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
         int w = isMajor ? majorFillW : minorFillW;
 
-        int sx0 = cardCenterX + (int)(p0X * pxPerUnit);
-        int sy0 = cardCenterY + (int)(p0Y * pxPerUnit);
+        float sx0 = (float)cardCenterX + (float)p0X * pxPerUnit;
+        float sy0 = (float)cardCenterY + (float)p0Y * pxPerUnit;
         for (uint8_t k = 1; k < cnt; k++) {
           if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-            sx0 = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-            sy0 = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+            sx0 = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+            sy0 = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
             continue;
           }
           int pkX = tileDeltaX + pts[off + k].u;
           int pkY = tileDeltaY + pts[off + k].v;
-          int sx1 = cardCenterX + (int)(pkX * pxPerUnit);
-          int sy1 = cardCenterY + (int)(pkY * pxPerUnit);
-          clipAndDrawLine(sx0, sy0, sx1, sy1, roadFill, w);
+          float sx1 = (float)cardCenterX + (float)pkX * pxPerUnit;
+          float sy1 = (float)cardCenterY + (float)pkY * pxPerUnit;
+          mapRenderLineAA(sx0, sy0, sx1, sy1, roadFill, w, clipX1, clipY1, clipX2, clipY2, fb);
           sx0 = sx1;
           sy0 = sy1;
         }
@@ -775,20 +759,22 @@ static void previewDraw(int y, int h, bool showControls = true) {
     }
   }
 
-  // --- DRAW GPX ROUTE VECTOR// --- DRAW GPX ROUTE VECTOR// --- DRAW GPX ROUTE VECTOR (Vibrant Orange, 3px or 4px) ---
+  // --- DRAW GPX ROUTE VECTOR (Vibrant Orange, 3px or 4px) ---
   const uint16_t routeOrange = 0xFA40; // #FF7A00
   int routeW = (previewZoomLevel >= 2) ? 4 : 3;
   for (int i = 1; i < previewLen; i++) {
-    int sx0, sy0, sx1, sy1;
-    projectCoord(preview[i - 1].lat, preview[i - 1].lon, sx0, sy0);
-    projectCoord(preview[i].lat, preview[i].lon, sx1, sy1);
-    clipAndDrawLine(sx0, sy0, sx1, sy1, routeOrange, routeW);
+    float sx0, sy0, sx1, sy1;
+    projectCoordF(preview[i - 1].lat, preview[i - 1].lon, sx0, sy0);
+    projectCoordF(preview[i].lat, preview[i].lon, sx1, sy1);
+    mapRenderLineAA(sx0, sy0, sx1, sy1, routeOrange, routeW, clipX1, clipY1, clipX2, clipY2, fb);
   }
 
   // Start (Green SVG Marker) & End (Checkered Finish Marker) Badges
-  int sx, sy, ex, ey;
-  projectCoord(preview[0].lat, preview[0].lon, sx, sy);
-  projectCoord(preview[previewLen - 1].lat, preview[previewLen - 1].lon, ex, ey);
+  float sxF, syF, exF, eyF;
+  projectCoordF(preview[0].lat, preview[0].lon, sxF, syF);
+  projectCoordF(preview[previewLen - 1].lat, preview[previewLen - 1].lon, exF, eyF);
+  int sx = (int)lroundf(sxF), sy = (int)lroundf(syF);
+  int ex = (int)lroundf(exF), ey = (int)lroundf(eyF);
   if (sy >= clipY1 - 10 && sy <= clipY2 + 10 && sx >= clipX1 - 10 && sx <= clipX2 + 10) {
     drawStartNodeIcon(display, sx - 10, sy - 10);
   }
@@ -918,49 +904,14 @@ static void drawActivitySquareMap(int x, int y, int w, int h) {
   const int clipX2 = x + w - 4;
   const int clipY2 = min(289, y + h - 4);
 
-  auto clipLine = [&](int x0, int y0, int x1, int y1, uint16_t color, int width) {
-    if ((x0 < clipX1 && x1 < clipX1) || (x0 > clipX2 && x1 > clipX2) ||
-        (y0 < clipY1 && y1 < clipY1) || (y0 > clipY2 && y1 > clipY2)) return;
-    auto getCode = [&](int px, int py) -> uint8_t {
-      uint8_t c = 0;
-      if (px < clipX1) c |= 1; else if (px > clipX2) c |= 2;
-      if (py < clipY1) c |= 4; else if (py > clipY2) c |= 8;
-      return c;
-    };
-    uint8_t c0 = getCode(x0, y0), c1 = getCode(x1, y1);
-    while (true) {
-      if (!(c0 | c1)) {
-        if (width <= 1) display.drawLine(x0, y0, x1, y1, color);
-        else {
-          int dx = abs(x1 - x0), dy = abs(y1 - y0), hw = width / 2;
-          if (dx >= dy) {
-            for (int k = -hw; k <= width - 1 - hw; k++) display.drawLine(x0, y0 + k, x1, y1 + k, color);
-          } else {
-            for (int k = -hw; k <= width - 1 - hw; k++) display.drawLine(x0 + k, y0, x1 + k, y1, color);
-          }
-        }
-        return;
-      } else if (c0 & c1) return;
-      else {
-        int nx, ny;
-        uint8_t cOut = c0 ? c0 : c1;
-        if (cOut & 8) { nx = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY2 - y0) / (y1 - y0))) : x0; ny = clipY2; }
-        else if (cOut & 4) { nx = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY1 - y0) / (y1 - y0))) : x0; ny = clipY1; }
-        else if (cOut & 2) { ny = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX2 - x0) / (x1 - x0))) : y0; nx = clipX2; }
-        else { ny = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX1 - x0) / (x1 - x0))) : y0; nx = clipX1; }
-        if (cOut == c0) { x0 = nx; y0 = ny; c0 = getCode(x0, y0); }
-        else { x1 = nx; y1 = ny; c1 = getCode(x1, y1); }
-      }
-    }
-  };
-
+  uint16_t* fb = display.getBuffer();
   const uint16_t routeOrange = 0xFA40; // Vibrant Strava Orange
   for (int i = 1; i < previewLen; i++) {
-    int sx0 = cardCenterX + (int)lround((preview[i - 1].lon - centerLon) * co * 111320.0 * scale);
-    int sy0 = cardCenterY - (int)lround((preview[i - 1].lat - centerLat) * 111320.0 * scale);
-    int sx1 = cardCenterX + (int)lround((preview[i].lon - centerLon) * co * 111320.0 * scale);
-    int sy1 = cardCenterY - (int)lround((preview[i].lat - centerLat) * 111320.0 * scale);
-    clipLine(sx0, sy0, sx1, sy1, routeOrange, 3);
+    float sx0 = (float)cardCenterX + (float)((preview[i - 1].lon - centerLon) * co * 111320.0 * scale);
+    float sy0 = (float)cardCenterY - (float)((preview[i - 1].lat - centerLat) * 111320.0 * scale);
+    float sx1 = (float)cardCenterX + (float)((preview[i].lon - centerLon) * co * 111320.0 * scale);
+    float sy1 = (float)cardCenterY - (float)((preview[i].lat - centerLat) * 111320.0 * scale);
+    mapRenderLineAA(sx0, sy0, sx1, sy1, routeOrange, 3, clipX1, clipY1, clipX2, clipY2, fb);
   }
 
   // Floating map icon at top-left: square 20x20 with uiFg()
@@ -973,31 +924,37 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
   display.fillRoundRect(x, y, w, h, 10, uiCard());
   if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
 
-  float *vals = (col == 1 ? archiveHrValues : archiveSpeedValues);
-  float top = (col == 1 ? archiveHrTop : archiveSpeedTop);
+  float *vals = (col == 1 ? archiveHrValues : (col == 2 ? archiveSpeedValues : archivePowerValues));
+  float top = (col == 1 ? archiveHrTop : (col == 2 ? archiveSpeedTop : archivePowerTop));
 
-  // Header: Icon on left (square 20x20), max metric on right (size 2), center aligned vertically with each other
+  // Header: Icon on left (square 24x24), max metric on right (size 2), center aligned vertically with each other
   if (col == 1) {
     drawCustomIcon(display, x + 10, y + 8, 0xF800, CustomIcon::heartRateIcon, 24, 24);
     String metricStr = (top > 0) ? (String((int)top) + " BPM") : "-- BPM";
     int tw = textWidth(metricStr, 2);
     label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
-  } else {
+  } else if (col == 2) {
     const uint16_t speedCol = darkTheme ? 0x475F : 0x03D4; // High-contrast deep cyan in light theme, neon cyan in dark theme
     drawCustomIcon(display, x + 10, y + 8, speedCol, CustomIcon::speedometerIcon, 24, 24);
     String metricStr = (top > 0) ? (String(top, 1) + " KMPH") : "-- KMPH";
     int tw = textWidth(metricStr, 2);
     label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
+  } else {
+    const uint16_t powerCol = 0xFE20; // Vibrant Gold / Amber (#F5A623)
+    drawCustomIcon(display, x + 10, y + 8, powerCol, CustomIcon::powerIcon, 24, 24);
+    String metricStr = (top > 0) ? (String((int)top) + " W") : "-- W";
+    int tw = textWidth(metricStr, 2);
+    label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
   }
 
   if (!archiveCsvLoaded || top <= 0) {
-    centeredLabel(x, y + h / 2 + 6, w, col == 1 ? "No heart rate data" : "No speed data", 1, uiMuted());
+    centeredLabel(x, y + h / 2 + 6, w, col == 1 ? "No heart rate data" : (col == 2 ? "No speed data" : "No power data"), 1, uiMuted());
     return;
   }
 
-  const uint16_t fillColor   = (col == 1 ? (darkTheme ? 0x58E4 : 0xFCCF) : (darkTheme ? 0x1229 : 0xCFBF)); // HR burgundy / rose, Speed deep teal / soft sea
-  const uint16_t lineColor   = (col == 1 ? (darkTheme ? 0x8926 : 0xE8A6) : (darkTheme ? 0x1B2E : 0x2475));
-  const uint16_t peakDotCol  = (col == 1 ? 0xF800 : (darkTheme ? 0x475F : 0x03D4));
+  const uint16_t fillColor   = (col == 1 ? (darkTheme ? 0x58E4 : 0xFCCF) : (col == 2 ? (darkTheme ? 0x1229 : 0xCFBF) : (darkTheme ? 0x52E0 : 0xFEC0))); // HR rose, Speed teal, Power warm amber
+  const uint16_t lineColor   = (col == 1 ? (darkTheme ? 0x8926 : 0xE8A6) : (col == 2 ? (darkTheme ? 0x1B2E : 0x2475) : (darkTheme ? 0xFE20 : 0xD500)));
+  const uint16_t peakDotCol  = (col == 1 ? 0xF800 : (col == 2 ? (darkTheme ? 0x475F : 0x03D4) : (darkTheme ? 0xFE20 : 0xD500)));
 
   const int Y_base = y + h - 5;
   const int Y_top = y + 32;

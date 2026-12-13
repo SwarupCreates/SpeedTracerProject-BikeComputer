@@ -47,11 +47,13 @@ enum SettingsSubpage {
   SET_MAIN,
   SET_THEME,
   SET_FONT,
+  SET_APPS_LAYOUT,
   SET_LANGUAGE,
   SET_TIME_REGION,
   SET_SECURITY,
   SET_RESET,
-  SET_POWER
+  SET_POWER,
+  SET_BATTERY
 };
 
 static SettingsSubpage settingsPage = SET_MAIN;
@@ -91,7 +93,9 @@ static void enterPowerOff();
 static uint16_t blendText(uint16_t fg, uint16_t bg, int a);
 static void setDarkTheme(bool value);
 static void setAppsListView(bool value);
+static void setAppsLayoutMode(uint8_t mode);
 extern bool appsListView;
+extern uint8_t appsLayoutMode;
 static void setActiveFont(uint8_t id);
 extern uint8_t activeFontId;
 
@@ -165,56 +169,64 @@ static void executeSoftReset() {
   ESP.restart();
 }
 
-static void drawKeypad(int startY) {
-  const char* labels[4][3] = {
+static void drawCircularPinKeypad(uint16_t fg, uint16_t muted, uint16_t cardBg) {
+  const char* digits[3][3] = {
     {"1", "2", "3"},
     {"4", "5", "6"},
-    {"7", "8", "9"},
-    {"CLR", "0", "<"}
+    {"7", "8", "9"}
   };
-  for (int r = 0; r < 4; r++) {
-    int ky = startY + r * 30;
+  const int rowY[4] = {89, 144, 199, 254};
+  const int colX[3] = {60, 120, 180};
+  const int btnRadius = 25;
+  const int btnDiameter = 50;
+  const int btnGap = 10;
+
+  for (int r = 0; r < 3; r++) {
     for (int c = 0; c < 3; c++) {
-      int kx = 31 + c * 62;
-      display.fillRoundRect(kx, ky, 54, 25, 6, uiCard());
-      display.drawRoundRect(kx, ky, 54, 25, 6, darkTheme ? 0x2945 : 0xD6BA);
-      uint16_t col = (r == 3 && c == 0) ? 0xF800 : (r == 3 && c == 2) ? (darkTheme ? 0x07FF : 0x0419) : uiFg();
-      centeredLabel(kx, ky + 8, 54, labels[r][c], 1, col);
+      int cx = colX[c];
+      int cy = rowY[r];
+      display.fillCircle(cx, cy, btnRadius, cardBg);
+      display.drawCircle(cx, cy, btnRadius, darkTheme ? 0x2945 : 0xD6BA);
+      centeredLabel(cx - btnRadius, cy - 7, btnDiameter, digits[r][c], 2, fg);
     }
   }
+
+  int capsuleX = colX[0] - btnRadius;
+  int capsuleY = rowY[3] - btnRadius;
+  int capsuleW = btnDiameter * 2 + btnGap;
+  int capsuleH = btnDiameter;
+  display.fillRoundRect(capsuleX, capsuleY, capsuleW, capsuleH, btnRadius, cardBg);
+  display.drawRoundRect(capsuleX, capsuleY, capsuleW, capsuleH, btnRadius, darkTheme ? 0x2945 : 0xD6BA);
+  drawCustomIcon(display, 90 - 8, rowY[3] - 8, fg, CustomIcon::GoBackIcon);
+
+  display.fillCircle(colX[2], rowY[3], btnRadius, cardBg);
+  display.drawCircle(colX[2], rowY[3], btnRadius, darkTheme ? 0x2945 : 0xD6BA);
+  centeredLabel(colX[2] - btnRadius, rowY[3] - 7, btnDiameter, "0", 2, fg);
 }
 
-static void tapKeypad(int x, int y, int startY, bool isSettingNewPin) {
-  if (x < 15 || x >= 225 || y < startY || y >= startY + 120) return;
-  int c = (x < 93) ? 0 : (x < 147 ? 1 : 2);
-  int r = (y - startY) / 30;
-  if (r < 0 || r > 3) return;
-
-  if (r < 3) {
+static void handleCircularPinKeypadTap(int x, int y, bool isSettingNewPin) {
+  if (y >= 60 && y < 227) {
+    int r = (y < 117) ? 0 : (y < 172 ? 1 : 2);
+    int c = (x < 90) ? 0 : (x < 150 ? 1 : 2);
     char digit = '1' + (r * 3 + c);
     if (pinInput.length() < 4) {
       pinInput += digit;
       pinError = false;
       uiRevision++;
     }
-  } else if (r == 3) {
-    if (c == 0) { // CLR
-      pinInput = "";
-      pinError = false;
-      uiRevision++;
-      return;
-    } else if (c == 1) { // '0'
-      if (pinInput.length() < 4) {
-        pinInput += '0';
-        pinError = false;
-        uiRevision++;
-      }
-    } else if (c == 2) { // Backspace '<'
+  } else if (y >= 227 && y < 282) {
+    if (x < 150) {
       if (pinInput.length() > 0) {
         pinInput.remove(pinInput.length() - 1);
         pinError = false;
         uiRevision++;
         return;
+      }
+    } else {
+      if (pinInput.length() < 4) {
+        pinInput += '0';
+        pinError = false;
+        uiRevision++;
       }
     }
   }
@@ -225,11 +237,12 @@ static void tapKeypad(int x, int y, int startY, bool isSettingNewPin) {
       saveSecuritySettings();
       settingChangePin = false;
       pinInput = "";
-      secMessage = "New PIN saved: " + screenLockPin;
+      secMessage = "PIN: " + screenLockPin;
       uiRevision++;
     } else {
       if (pinInput == screenLockPin) {
         screenLocked = false;
+        lockScreenMode = LOCK_HERO;
         pinInput = "";
         pinError = false;
         uiRevision++;
@@ -364,8 +377,12 @@ static void drawLockHeroScreen() {
     dateStr = "Waiting for time sync";
   }
 
-  // Large 56px smooth digital clock centered at Y = 60
-  drawSmoothClock56(60, h12, local.tm_min, fg);
+  // Large 56px smooth digital clock centered at Y = 60 (or "--:--" until synced)
+  if (timeValid) {
+    drawSmoothClock56(60, h12, local.tm_min, fg);
+  } else {
+    centeredLabel(0, 66, 240, "--:--", 4, muted);
+  }
 
   // Date subtitle centered at Y = 112 (size 0 = 12px smooth font, 8px below clock)
   centeredLabel(0, 112, 240, dateStr.c_str(), 0, fg);
@@ -406,42 +423,7 @@ static void drawLockKeypadScreen() {
   }
 
   // 3x3 Keypad buttons (radius = 25, diameter = 50, gap = 10)
-  const char* digits[3][3] = {
-    {"1", "2", "3"},
-    {"4", "5", "6"},
-    {"7", "8", "9"}
-  };
-  const int rowY[4] = {89, 144, 199, 254};
-  const int colX[3] = {60, 120, 180};
-  const int btnRadius = 25;
-  const int btnDiameter = 50;
-  const int btnGap = 10;
-
-  for (int r = 0; r < 3; r++) {
-    for (int c = 0; c < 3; c++) {
-      int cx = colX[c];
-      int cy = rowY[r];
-      display.fillCircle(cx, cy, btnRadius, cardBg);
-      display.drawCircle(cx, cy, btnRadius, darkTheme ? 0x2945 : 0xD6BA);
-      centeredLabel(cx - btnRadius, cy - 7, btnDiameter, digits[r][c], 2, fg);
-    }
-  }
-
-  // Row 3: Backspace Capsule (width = btnDiameter * 2 + btnGap = 110, height = 50, radius = 25)
-  // Spans precisely from left of Col 0 (35) to right of Col 1 (145)
-  int capsuleX = colX[0] - btnRadius; // 35
-  int capsuleY = rowY[3] - btnRadius; // 229
-  int capsuleW = btnDiameter * 2 + btnGap; // 110
-  int capsuleH = btnDiameter; // 50
-  display.fillRoundRect(capsuleX, capsuleY, capsuleW, capsuleH, btnRadius, cardBg);
-  display.drawRoundRect(capsuleX, capsuleY, capsuleW, capsuleH, btnRadius, darkTheme ? 0x2945 : 0xD6BA);
-  // Center our back icon (CustomIcon::GoBackIcon) inside the backspace capsule
-  drawCustomIcon(display, 90 - 8, rowY[3] - 8, fg, CustomIcon::GoBackIcon);
-
-  // '0' circular button at (180, 254), radius 25
-  display.fillCircle(colX[2], rowY[3], btnRadius, cardBg);
-  display.drawCircle(colX[2], rowY[3], btnRadius, darkTheme ? 0x2945 : 0xD6BA);
-  centeredLabel(colX[2] - btnRadius, rowY[3] - 7, btnDiameter, "0", 2, fg);
+  drawCircularPinKeypad(fg, muted, cardBg);
 
   // Universal Bottom Navigation Bar (y = 286..319)
   display.fillRect(0, 286, 240, 34, uiBg());
@@ -491,75 +473,127 @@ static void tapLockScreen(int x, int y) {
     return;
   }
 
-  // LOCK_KEYPAD mode
-  // Rows 0, 1, 2: digits '1' through '9' (y: 60 to 227)
-  if (y >= 60 && y < 227) {
-    int r = (y < 117) ? 0 : (y < 172 ? 1 : 2);
-    int c = (x < 90) ? 0 : (x < 150 ? 1 : 2);
-    char digit = '1' + (r * 3 + c);
-    if (pinInput.length() < 4) {
-      pinInput += digit;
-      pinError = false;
-      uiRevision++;
+  handleCircularPinKeypadTap(x, y, false);
+}
+
+static float getEstimatedBatteryCurrentMa() {
+  if (!batteryConnected) return 0.0f;
+  if (batteryCharging) {
+    if (batteryPercent >= 99) return 50.0f;
+    if (batteryPercent >= 95) return 140.0f;
+    if (batteryPercent >= 90) return 220.0f;
+    return 340.0f;
+  } else {
+    return -s_batEstimatedLoadMa;
+  }
+}
+
+static void getEstimatedBatteryTimeStr(char* buf, size_t bufLen) {
+  if (!batteryConnected) {
+    snprintf(buf, bufLen, "No battery detected");
+    return;
+  }
+  const float kCapMah = 3000.0f;
+  if (batteryCharging) {
+    if (batteryPercent >= 100) {
+      snprintf(buf, bufLen, "Fully Charged");
+    } else {
+      int remainPct = 100 - batteryPercent;
+      int mins = (int)((remainPct / 100.0f) * kCapMah / 280.0f * 60.0f);
+      if (mins < 3) mins = 3;
+      if (mins >= 60) {
+        snprintf(buf, bufLen, "%dh %02dm to full", mins / 60, mins % 60);
+      } else {
+        snprintf(buf, bufLen, "%d min to full", mins);
+      }
+    }
+  } else {
+    float draw = fabsf(getEstimatedBatteryCurrentMa());
+    if (draw < 20.0f) draw = 150.0f;
+    float remainMah = (batteryPercent / 100.0f) * kCapMah;
+    int mins = (int)((remainMah / draw) * 60.0f);
+    if (mins >= 60) {
+      snprintf(buf, bufLen, "%dh %02dm left", mins / 60, mins % 60);
+    } else {
+      snprintf(buf, bufLen, "%d min left", mins);
     }
   }
-  // Row 3: Backspace capsule (x < 150) and '0' circle (x >= 150) (y: 227 to 282)
-  else if (y >= 227 && y < 282) {
-    if (x < 150) {
-      // Backspace
-      if (pinInput.length() > 0) {
-        pinInput.remove(pinInput.length() - 1);
-        pinError = false;
-        uiRevision++;
-        return;
-      }
-    } else {
-      // '0'
-      if (pinInput.length() < 4) {
-        pinInput += '0';
-        pinError = false;
-        uiRevision++;
-      }
-    }
+}
+
+// Minimal Top Battery Status Header & 18-Segment Bar (Figma Frames 402338 / 402341)
+static void drawMinimalBatteryHeaderAndBar() {
+  String pctStr = batteryConnected ? (String(batteryPercent) + "%") : "--%";
+  if (batteryCharging) {
+    int pctW = textWidth(pctStr, 4);
+    int boltW = 20;
+    int gap = 8;
+    int totalW = boltW + gap + pctW;
+    int startX = (DISP_W - totalW) / 2;
+    drawLightningBolt(display, startX, 40, 0x3CE0);
+    label(startX + boltW + gap, 39, pctStr, 4, uiFg());
+  } else {
+    uint16_t pctCol = batteryConnected ? (batteryPercent <= 15 ? 0xF800 : (batteryPercent <= 30 ? 0xFA60 : uiFg())) : uiMuted();
+    centeredLabel(0, 39, DISP_W, pctStr, 4, pctCol);
   }
 
-  // Check PIN when 4 digits have been entered
-  if (pinInput.length() == 4) {
-    if (pinInput == screenLockPin) {
-      screenLocked = false;
-      lockScreenMode = LOCK_HERO;
-      pinInput = "";
-      pinError = false;
-      uiRevision++;
-    } else {
-      pinError = true;
-      pinErrorMs = millis();
-      pinInput = "";
-      uiRevision++;
-    }
+  // 18 vertical rounded pill segments (X=14..226, Y=81, W=8, H=44, R=4)
+  int activeCount = batteryConnected ? constrain((batteryPercent * 18 + 50) / 100, (batteryPercent > 0 ? 1 : 0), 18) : 0;
+  uint16_t activeCol = batteryCharging ? 0x3CE0 : (batteryPercent <= 15 ? 0xF800 : (batteryPercent <= 30 ? 0xFA60 : 0x3CE0));
+  uint16_t inactiveCol = darkTheme ? 0x3186 : 0xD6BA;
+
+  for (int i = 0; i < 18; i++) {
+    int sx = 14 + i * 12;
+    uint16_t col = (i < activeCount) ? activeCol : inactiveCol;
+    display.fillRoundRect(sx, 81, 8, 44, 4, col);
   }
+}
+
+// Minimal Power / Shutdown Screen (Figma Frame 402341)
+static void drawPowerMenuScreen(bool isSettingsView = false) {
+  display.fillRect(0, 26, 240, 260, uiBg());
+
+  // 1. Top Header & 18-segment bar (identical to Battery page)
+  drawMinimalBatteryHeaderAndBar();
+
+  // 2. Shut Down Button (Red pill: X=14..226, Y=142..206, H=64, R=32)
+  display.fillRoundRect(14, 142, 212, 64, 32, 0xA800);
+  centeredLabel(14, 162, 212, "Shut Down", 3, 0xFFFF);
+
+  // 3. Restart Button (Dark grey pill: X=14..226, Y=214..278, H=64, R=32)
+  display.fillRoundRect(14, 214, 212, 64, 32, uiCard());
+  centeredLabel(14, 234, 212, "Restart", 3, uiFg());
+
+  // Status bar & nav bar
+  statusBar(true, false);
+  display.fillRect(0, 286, 240, 34, uiBg());
+  drawGlobalNav();
 }
 
 static void drawSettingsApp() {
   initSecuritySettings();
 
   if (settingsPage == SET_MAIN) {
-    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Reset", "Power"};
+    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Battery", "Power", "Reset"};
     CustomIcon icons[] = {
       CustomIcon::themeSwitcherIcon,
       CustomIcon::languageIcon,
       CustomIcon::historyIcon,
       CustomIcon::lockIcon,
-      CustomIcon::refreshIcon,
-      CustomIcon::powerIcon
+      CustomIcon::batteryFullIcon,
+      CustomIcon::powerIcon,
+      CustomIcon::refreshIcon
     };
 
     display.fillRect(0, 26, 240, 264, uiBg());
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
       int y = 38 - settingsScroll + i * 64;
       if (y + 54 <= 26 || y >= 286) continue;
       display.fillRoundRect(8, y, 224, 54, 27, uiCard());
-      drawCustomIcon(display, 22, y + 15, uiFg(), icons[i], 24, 24);
+      if (icons[i] == CustomIcon::batteryFullIcon) {
+        drawCustomIcon(display, 22, y + 21, uiFg(), icons[i], 24, 12);
+      } else {
+        drawCustomIcon(display, 22, y + 15, uiFg(), icons[i], 24, 24);
+      }
       label(62, y + 19, titles[i], 2, uiFg());
       drawCustomIcon(display, 206, y + 19, uiMuted(), CustomIcon::goNextIcon, 16, 16);
     }
@@ -571,12 +605,7 @@ static void drawSettingsApp() {
     label(62, 38 + 19, "Dark Mode", 2, uiFg());
 
     // Toggle pill
-    int tx = 166, ty = 38 + 13, tw = 54, th = 28;
-    uint16_t toggleBg = darkTheme ? 0x34C2 : 0xBDD7;
-    display.fillRoundRect(tx, ty, tw, th, 14, toggleBg);
-    int circleX = darkTheme ? (tx + tw - 14) : (tx + 14);
-    display.fillCircle(circleX, ty + 14, 11, 0xFFFF);
-    label(darkTheme ? (tx + 7) : (tx + 26), ty + 9, darkTheme ? "ON" : "OFF", 0, 0xFFFF);
+    drawToggleSwitch(168, 38 + 27, darkTheme);
 
     // 2. System Font Card (y = 102, h = 54, R = 27)
     display.fillRoundRect(8, 102, 224, 54, 27, uiCard());
@@ -587,15 +616,10 @@ static void drawSettingsApp() {
     // 3. Apps Screen Layout Card (y = 166, h = 54, R = 27)
     display.fillRoundRect(8, 166, 224, 54, 27, uiCard());
     drawCustomIcon(display, 22, 166 + 15, uiFg(), CustomIcon::allAppsIcon, 24, 24);
-    label(62, 166 + 19, "Apps Layout", 2, uiFg());
-
-    // Toggle pill for Apps Layout (Grid / List)
-    int tx2 = 166, ty2 = 166 + 13, tw2 = 54, th2 = 28;
-    uint16_t toggleBg2 = appsListView ? 0x34C2 : 0xBDD7;
-    display.fillRoundRect(tx2, ty2, tw2, th2, 14, toggleBg2);
-    int circleX2 = appsListView ? (tx2 + tw2 - 14) : (tx2 + 14);
-    display.fillCircle(circleX2, ty2 + 14, 11, 0xFFFF);
-    label(appsListView ? (tx2 + 6) : (tx2 + 24), ty2 + 9, appsListView ? "LIST" : "GRID", 0, 0xFFFF);
+    label(62, 166 + 12, "Apps Layout", 2, uiFg());
+    const char* curLayoutStr = (appsLayoutMode == 2) ? "Honeycomb" : (appsLayoutMode == 1 ? "List" : "Grid");
+    label(62, 166 + 32, curLayoutStr, 0, 0x34C2);
+    drawCustomIcon(display, 206, 166 + 19, uiMuted(), CustomIcon::goNextIcon, 16, 16);
 
     // 4. Info Card (y = 230, h = 54, R = 27)
     display.fillRoundRect(8, 230, 224, 54, 27, uiCard());
@@ -603,49 +627,67 @@ static void drawSettingsApp() {
     label(62, 230 + 14, "Active Font", 1, uiFg());
     label(62, 230 + 30, SYSTEM_FONT_NAMES[activeFontId], 0, 0x34C2);
   }
-  else if (settingsPage == SET_FONT) {
-    const char* fontDescs[] = {
-      "Modern Geometric Sans",
-      "Clean Balanced Sans",
-      "Semi Bold Grotesque",
-      "Semi Bold Dynamic Italic",
-      "Modern Monospace Style",
-      "Futuristic Tech Modular"
+  else if (settingsPage == SET_APPS_LAYOUT) {
+    const char* titles[] = {"Grid", "List", "Honeycomb"};
+    const char* descs[] = {
+      "Classic 2-column icon grid",
+      "Single column list with labels",
+      "Hexagonal Apple Watch style"
     };
 
+    for (int i = 0; i < 3; i++) {
+      int y = 42 + i * 76;
+      bool sel = (appsLayoutMode == i);
+      display.fillRoundRect(8, y, 224, 64, 18, uiCard());
+      if (sel) {
+        display.drawRoundRect(8, y, 224, 64, 18, 0x34C2);
+        display.drawRoundRect(9, y + 1, 222, 62, 17, 0x34C2);
+      }
+
+      // Radio circle (cx = 32, cy = y + 32)
+      display.drawCircle(32, y + 32, 8, sel ? 0x34C2 : uiMuted());
+      if (sel) display.fillCircle(32, y + 32, 4, 0x34C2);
+
+      label(52, y + 14, titles[i], 2, sel ? 0x34C2 : uiFg());
+      label(52, y + 38, descs[i], 0, uiMuted());
+    }
+  }
+  else if (settingsPage == SET_FONT) {
+    display.fillRect(0, 26, 240, 264, uiBg());
     for (int i = 0; i < 6; i++) {
-      int y = 34 + i * 38;
+      int y = 38 - settingsScroll + i * 64;
+      if (y + 54 <= 26 || y >= 286) continue;
       bool sel = (activeFontId == i);
-      display.fillRoundRect(6, y, 228, 34, 10, uiCard());
-      if (sel) display.drawRoundRect(6, y, 228, 34, 10, 0x34C2);
+      uint16_t pillBg = sel ? (darkTheme ? 0x0940 : 0xD753) : uiCard();
+      uint16_t pillFg = sel ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+      display.fillRoundRect(8, y, 224, 54, 27, pillBg);
+      if (sel) display.drawRoundRect(8, y, 224, 54, 27, pillFg);
 
-      // Radio circle
-      display.drawCircle(22, y + 17, 7, sel ? 0x34C2 : uiMuted());
-      if (sel) display.fillCircle(22, y + 17, 3, 0x34C2);
+      display.drawCircle(28, y + 27, 8, sel ? pillFg : uiMuted());
+      if (sel) display.fillCircle(28, y + 27, 4, pillFg);
 
-      label(38, y + 4, SYSTEM_FONT_NAMES[i], 1, sel ? 0x34C2 : uiFg());
-      label(38, y + 19, fontDescs[i], 0, uiMuted());
+      label(48, y + 19, SYSTEM_FONT_NAMES[i], 2, pillFg);
     }
   }
   else if (settingsPage == SET_LANGUAGE) {
-    display.fillRoundRect(6, 34, 228, 54, 12, uiCard());
+    display.fillRect(0, 26, 240, 264, uiBg());
+    uint16_t actBg = darkTheme ? 0x0940 : 0xD753;
+    uint16_t actFg = darkTheme ? 0x7FE0 : 0x2400;
 
-    // Selected radio circle
-    display.drawCircle(24, 61, 8, 0x34C2);
-    display.fillCircle(24, 61, 4, 0x34C2);
+    // Active language capsule (R = 27)
+    display.fillRoundRect(8, 38, 224, 54, 27, actBg);
+    display.drawRoundRect(8, 38, 224, 54, 27, actFg);
+    display.drawCircle(28, 65, 8, actFg);
+    display.fillCircle(28, 65, 4, actFg);
+    label(48, 57, "English (US)", 2, actFg);
 
-    label(44, 46, "English (United States)", 1, uiFg());
-    label(44, 64, "Active system language", 1, uiMuted());
-
-    display.fillRoundRect(6, 96, 228, 64, 12, uiCard());
-    label(16, 144, "System Language", 1, uiFg());
-    label(16, 160, "English (US) is the sole active", 1, uiMuted());
-    label(16, 174, "language supported by firmware.", 1, uiMuted());
+    // Region / Default indicator capsule (R = 27)
+    display.fillRoundRect(8, 102, 224, 54, 27, uiCard());
+    drawCustomIcon(display, 22, 117, uiMuted(), CustomIcon::languageIcon, 24, 24);
+    label(58, 121, "System Default", 2, uiFg());
   }
   else if (settingsPage == SET_TIME_REGION) {
-    // Live Clock Hero Card
-    display.fillRoundRect(6, 34, 228, 66, 12, uiCard());
-
+    display.fillRect(0, 26, 240, 264, uiBg());
     time_t now = time(nullptr);
     char timeBuf[16] = "--:-- --";
     if (now >= 1704067200) {
@@ -654,143 +696,136 @@ static void drawSettingsApp() {
       int h12 = local.tm_hour % 12 == 0 ? 12 : local.tm_hour % 12;
       snprintf(timeBuf, sizeof(timeBuf), "%d:%02d %s", h12, local.tm_min, local.tm_hour < 12 ? "AM" : "PM");
     }
-    label(18, 44, timeBuf, 3, darkTheme ? 0x07FF : 0x0419);
-    label(18, 76, "India Standard Time (IST)", 1, uiMuted());
 
-    // Details Card
-    display.fillRoundRect(6, 108, 228, 80, 12, uiCard());
-    label(16, 118, "Region: Asia / Kolkata", 1, uiFg());
-    label(16, 134, "Timezone: UTC+05:30 (No DST)", 1, uiFg());
-    label(16, 150, "Auto-Sync: Phone BLE (CTS) / GPS", 1, uiMuted());
-    label(16, 166, now >= 1704067200 ? "Sync Status: Locked" : "Sync Status: Searching for fix", 1, now >= 1704067200 ? 0x2564 : 0xFA08);
+    // Minimal Hero Clock (centered at top)
+    centeredLabel(0, 44, DISP_W, timeBuf, 3, darkTheme ? 0x07FF : 0x0419);
+    centeredLabel(0, 78, DISP_W, "IST  \xE2\x80\xA2  UTC+05:30", 1, uiMuted());
 
-    // Info Note
-    display.fillRoundRect(6, 196, 228, 48, 12, uiCard());
-    label(16, 236, "Clock syncs automatically via", 1, uiMuted());
-    label(16, 250, "BLE phone link or GPS satellite.", 1, uiMuted());
+    // Capsule 1: Region (224x54, R = 27)
+    display.fillRoundRect(8, 108, 224, 54, 27, uiCard());
+    drawCustomIcon(display, 22, 123, 0x3DF7, CustomIcon::locationPinIcon, 24, 24);
+    label(58, 127, "Asia / Kolkata", 2, uiFg());
+
+    // Capsule 2: Auto-Sync Status (224x54, R = 27)
+    bool synced = (now >= 1704067200);
+    uint16_t sBg = synced ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x2800 : 0xFDE7);
+    uint16_t sFg = synced ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xF800 : 0xC800);
+    display.fillRoundRect(8, 172, 224, 54, 27, sBg);
+    if (!darkTheme) display.drawRoundRect(8, 172, 224, 54, 27, sFg);
+    drawCustomIcon(display, 22, 187, sFg, CustomIcon::historyIcon, 24, 24);
+    label(58, 191, "AUTO SYNC", 2, sFg);
+    const char* st = synced ? "OK" : "WAIT";
+    label(216 - textWidth(st, 1), 195, st, 1, sFg);
   }
   else if (settingsPage == SET_SECURITY) {
+    display.fillRect(0, 26, 240, 264, uiBg());
     if (settingChangePin) {
-      display.fillRoundRect(6, 34, 228, 66, 12, uiCard());
-      label(16, 44, "SET NEW 4-DIGIT PIN", 1, uiFg());
-      label(16, 58, "Enter 4 numbers below:", 1, uiMuted());
-
-      int dotStartX = 87;
+      centeredLabel(0, 32, DISP_W, "NEW PIN", 1, uiMuted());
       for (int i = 0; i < 4; i++) {
-        int dx = dotStartX + i * 22;
-        if (i < (int)pinInput.length()) display.fillCircle(dx, 82, 5, uiFg());
-        else display.drawCircle(dx, 82, 5, uiMuted());
+        int dx = 87 + i * 22;
+        if (i < (int)pinInput.length()) display.fillCircle(dx, 54, 5, uiFg());
+        else display.drawCircle(dx, 54, 5, uiMuted());
       }
-      drawKeypad(112);
+      drawCircularPinKeypad(uiFg(), uiMuted(), uiCard());
     } else {
-      // 1. Screen Lock Toggle Card (y = 34, h = 40)
-      display.fillRoundRect(6, 34, 228, 40, 10, uiCard());
-      label(16, 41, "Screen Lock", 1, uiFg());
-      label(16, 56, screenLockEnabled ? "PIN required on wake" : "Direct access (no PIN)", 1, uiMuted());
-      // Toggle Pill
-      int tx = 168, ty = 41, tw = 54, th = 26;
-      uint16_t toggleBg = screenLockEnabled ? 0x34C2 : (darkTheme ? 0x3A4B : 0xBDD7);
-      display.fillRoundRect(tx, ty, tw, th, 13, toggleBg);
-      int circleX = screenLockEnabled ? (tx + tw - 13) : (tx + 13);
-      display.fillCircle(circleX, ty + 13, 10, 0xFFFF);
-      label(screenLockEnabled ? (tx + 7) : (tx + 27), ty + 8, screenLockEnabled ? "ON" : "OFF", 1, 0xFFFF);
+      // Row 1 (y = 38, two 108x54, R = 27 pills): PIN Lock Toggle & Screen Timeout
+      uint16_t pinBg = screenLockEnabled ? (darkTheme ? 0x0940 : 0xD753) : uiCard();
+      uint16_t pinFg = screenLockEnabled ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+      display.fillRoundRect(8, 38, 108, 54, 27, pinBg);
+      if (!darkTheme && screenLockEnabled) display.drawRoundRect(8, 38, 108, 54, 27, pinFg);
+      drawCustomIcon(display, 20, 53, pinFg, CustomIcon::lockIcon, 24, 24);
+      drawToggleSwitch(54, 38 + 27, screenLockEnabled);
 
-      // 2. Change PIN Card (y = 80, h = 40)
-      display.fillRoundRect(6, 80, 228, 40, 10, uiCard());
-      label(16, 87, "Change Password / PIN", 1, uiFg());
-      label(16, 102, String("Current PIN: ") + (screenLockPin.length() ? "****" : "None"), 1, uiMuted());
-      drawCustomIcon(display, 212, 92, uiMuted(), CustomIcon::goNextIcon, 16, 16);
-
-      // 3. Screen Timeout Card (y = 126, h = 40)
-      display.fillRoundRect(6, 126, 228, 40, 10, uiCard());
-      label(16, 133, "Screen Timeout", 1, uiFg());
-      const char* tLabel = "1 min";
+      // Right Pill: Screen Timeout Preset
+      display.fillRoundRect(124, 38, 108, 54, 27, uiCard());
+      static const char* kShortTimeouts[] = {"10S", "30S", "1M", "3M", "5M", "INF"};
+      const char* tShort = "1M";
       for (int i = 0; i < NUM_TIMEOUT_PRESETS; i++) {
-        if (TIMEOUT_PRESETS[i] == screenTimeoutSec) { tLabel = TIMEOUT_LABELS[i]; break; }
+        if (TIMEOUT_PRESETS[i] == screenTimeoutSec) { tShort = kShortTimeouts[i]; break; }
       }
-      label(16, 148, String("Auto-off: ") + tLabel + " (tap to cycle)", 1, uiMuted());
-      label(170, 140, tLabel, 1, 0x34C2);
+      drawCustomIcon(display, 140, 54, 0xFA40, CustomIcon::brightnessIcon, 22, 22);
+      label(170, 57, tShort, 2, uiFg());
 
-      // 4. Lockscreen Dark Mode Toggle (y = 172, h = 40)
-      display.fillRoundRect(6, 172, 228, 40, 10, uiCard());
-      label(16, 179, "Lockscreen Dark Mode", 1, uiFg());
-      label(16, 194, lockscreenDarkOnly ? "Always AMOLED black" : "Follows active theme", 1, uiMuted());
-      // Toggle Pill
-      int tx2 = 168, ty2 = 179, tw2 = 54, th2 = 26;
-      uint16_t toggleBg2 = lockscreenDarkOnly ? 0x34C2 : (darkTheme ? 0x3A4B : 0xBDD7);
-      display.fillRoundRect(tx2, ty2, tw2, th2, 13, toggleBg2);
-      int circleX2 = lockscreenDarkOnly ? (tx2 + tw2 - 13) : (tx2 + 13);
-      display.fillCircle(circleX2, ty2 + 13, 10, 0xFFFF);
-      label(lockscreenDarkOnly ? (tx2 + 7) : (tx2 + 27), ty2 + 8, lockscreenDarkOnly ? "ON" : "OFF", 1, 0xFFFF);
+      // Row 2 (y = 102, 224x54, R = 27): Dark Lockscreen Toggle
+      display.fillRoundRect(8, 102, 224, 54, 27, uiCard());
+      drawCustomIcon(display, 22, 117, uiFg(), CustomIcon::themeSwitcherIcon, 24, 24);
+      label(58, 121, "Dark Lock", 2, uiFg());
+      drawToggleSwitch(168, 102 + 27, lockscreenDarkOnly);
 
-      // 5. Lock Device Now Button (y = 218, h = 38)
-      display.fillRoundRect(6, 218, 228, 38, 12, uiCard());
-      drawCustomIcon(display, 16, 226, uiFg(), CustomIcon::lockIcon, 22, 22);
-      label(46, 230, "Lock Device Now", 1, uiFg());
-      drawCustomIcon(display, 212, 229, uiFg(), CustomIcon::goNextIcon, 16, 16);
+      // Row 3 (y = 166, 224x54, R = 27): Change PIN
+      display.fillRoundRect(8, 166, 224, 54, 27, uiCard());
+      drawCustomIcon(display, 22, 181, uiFg(), CustomIcon::configureIcon, 24, 24);
+      label(58, 185, "Change PIN", 2, uiFg());
+      drawCustomIcon(display, 206, 185, uiMuted(), CustomIcon::goNextIcon, 16, 16);
 
-      // Status Note
-      label(12, 264, secMessage.length() ? secMessage : "Protects settings & device with PIN lock.", 1, uiMuted());
+      // Row 4 (y = 230, 224x54, R = 27): Lock Now
+      uint16_t lkBg = darkTheme ? 0x3800 : 0xFDD0;
+      display.fillRoundRect(8, 230, 224, 54, 27, lkBg);
+      if (!darkTheme) display.drawRoundRect(8, 230, 224, 54, 27, 0xF800);
+      int lw = 24 + 8 + textWidth("Lock Now", 2);
+      int lx = 8 + (224 - lw) / 2;
+      drawCustomIcon(display, lx, 245, 0xF800, CustomIcon::lockIcon, 24, 24);
+      label(lx + 32, 249, "Lock Now", 2, 0xF800);
     }
   }
   else if (settingsPage == SET_RESET) {
+    display.fillRect(0, 26, 240, 264, uiBg());
     if (settingFormatConfirm) {
-      display.fillRoundRect(6, 38, 228, 178, 12, uiCard());
-      display.drawRoundRect(6, 38, 228, 178, 12, 0xF800);
+      drawCustomIcon(display, 104, 56, 0xF800, CustomIcon::warningIcon, 32, 32);
+      centeredLabel(0, 104, DISP_W, "FORMAT SD?", 3, 0xF800);
+      centeredLabel(0, 138, DISP_W, "Erases all SD files", 1, uiMuted());
 
-      drawCustomIcon(display, 110, 46, 0xF800, CustomIcon::warningIcon, 20, 20);
-      centeredLabel(6, 70, 228, "FORMAT SD CARD?", 2, 0xF800);
-      label(18, 94, "All saved GPX routes, FIT", 1, uiFg());
-      label(18, 110, "activities, and offline map tiles", 1, uiFg());
-      label(18, 126, "will be permanently erased!", 1, 0xF800);
+      // Cancel (Left) & Erase (Right) circular pills (y = 196, h = 54, R = 27)
+      display.fillRoundRect(8, 196, 108, 54, 27, uiCard());
+      centeredLabel(8, 215, 108, "Cancel", 2, uiFg());
 
-      // Cancel button
-      display.fillRoundRect(16, 152, 96, 42, 21, uiCard());
-      centeredLabel(16, 168, 96, "CANCEL", 1, uiFg());
-
-      // Confirm button
-      display.fillRoundRect(124, 152, 96, 42, 21, 0xF800);
-      centeredLabel(124, 168, 96, "WIPE SD", 1, 0xFFFF);
+      display.fillRoundRect(124, 196, 108, 54, 27, 0xA800);
+      centeredLabel(124, 215, 108, "Erase", 2, 0xFFFF);
     } else {
-      // 1. Soft Reset Card
-      display.fillRoundRect(6, 34, 228, 76, 12, uiCard());
-      label(16, 44, "Soft Reset", 2, uiFg());
-      label(16, 64, "Reboot system (same as reset button)", 1, uiMuted());
+      // 1. Restart Pill (y = 42, h = 64, R = 32 matching Power menu)
+      display.fillRoundRect(8, 42, 224, 64, 32, uiCard());
+      centeredLabel(8, 62, 224, "Restart", 3, uiFg());
 
-      display.fillRoundRect(16, 80, 204, 24, 12, 0x2564);
-      centeredLabel(16, 87, 204, "RESTART DEVICE", 1, 0xFFFF);
+      // 2. Format SD Pill (y = 118, h = 64, R = 32 matching Shut Down style)
+      display.fillRoundRect(8, 118, 224, 64, 32, 0xA800);
+      centeredLabel(8, 138, 224, "Format SD", 3, 0xFFFF);
 
-      // 2. Format SD Card
-      display.fillRoundRect(6, 118, 228, 76, 12, uiCard());
-      label(16, 128, "Format MicroSD", 2, uiFg());
-      label(16, 148, "Wipes tracks, maps & resets folders", 1, uiMuted());
-
-      display.fillRoundRect(16, 164, 204, 24, 12, 0xF800);
-      centeredLabel(16, 171, 204, "FORMAT SD CARD", 1, 0xFFFF);
-
-      // Status Note
-      label(12, 206, resetMessage.length() ? resetMessage : (sdOk ? ("SD: " + sdStatus) : "SD Card unavailable"), 1, uiMuted());
+      // 3. Minimal SD Status Capsule (y = 202, h = 54, R = 27)
+      display.fillRoundRect(8, 202, 224, 54, 27, uiCard());
+      drawCustomIcon(display, 22, 217, sdOk ? 0x2564 : 0xF800, CustomIcon::sdCardIcon, 24, 24);
+      String sdLbl = resetMessage.length() ? resetMessage : (sdOk ? sdStatus : "No SD Card");
+      label(58, 223, sdLbl, 1, uiMuted());
     }
   }
+  else if (settingsPage == SET_BATTERY) {
+    display.fillRect(0, 26, 240, 260, uiBg());
+
+    // 1. Top Header & 18-segment bar (Figma Frame 402338)
+    drawMinimalBatteryHeaderAndBar();
+
+    // 2. Dual-column electrical metrics (Y=142..198)
+    // Left column: VOLTAGE
+    centeredLabel(8, 142, 112, "VOLTAGE", 1, uiMuted());
+    String voltStr = batteryConnected ? (String(batteryVoltage, 2) + "V") : "--V";
+    centeredLabel(8, 160, 112, voltStr, 3, uiFg());
+    centeredLabel(8, 188, 112, "3.7-4.2V", 1, uiMuted());
+
+    // Right column: CURRENT
+    centeredLabel(120, 142, 112, "CURRENT", 1, uiMuted());
+    float curMa = getEstimatedBatteryCurrentMa();
+    String curStr = !batteryConnected ? "0mA" : (curMa > 0 ? ("+" + String((int)curMa) + "mA") : (String((int)curMa) + "mA"));
+    centeredLabel(120, 160, 112, curStr, 3, uiFg());
+    const char* curDesc = batteryCharging ? (batteryPercent >= 100 ? "FULL CHARGE" : "CHARGING") : "SYS LOAD";
+    centeredLabel(120, 188, 112, curDesc, 1, uiMuted());
+
+    // 3. Bottom Pill Card: Battery Life / Charge status (X=14..226, Y=214..278, H=64, R=32)
+    display.fillRoundRect(14, 214, 212, 64, 32, uiCard());
+    char estBuf[32];
+    getEstimatedBatteryTimeStr(estBuf, sizeof(estBuf));
+    centeredLabel(14, 234, 212, estBuf, 3, uiFg());
+  }
   else if (settingsPage == SET_POWER) {
-    // Battery / Hardware Details Card
-    display.fillRoundRect(8, 38, 224, 82, 14, uiCard());
-    label(18, 46, "Power System Details", 2, uiFg());
-    label(18, 68, "Power Source: USB 5V / LiPo Battery", 1, uiFg());
-    label(18, 84, "Power Latch: GPIO 7 (SYS_EN Active)", 1, 0x34C2);
-    label(18, 98, "PMIC: ETA6003 | Key: GPIO 6", 0, uiMuted());
-
-    // Restart Button (224x54, R=27)
-    display.fillRoundRect(8, 130, 224, 54, 27, uiCard());
-    drawCustomIcon(display, 22, 130 + 15, uiFg(), CustomIcon::refreshIcon, 24, 24);
-    label(62, 130 + 19, "Restart Device", 2, uiFg());
-
-    // Shut Down Button (224x54, R=27, Red)
-    display.fillRoundRect(8, 194, 224, 54, 27, 0xF800);
-    drawCustomIcon(display, 22, 194 + 15, 0xFFFF, CustomIcon::powerIcon, 24, 24);
-    label(62, 194 + 19, "Shut Down", 2, 0xFFFF);
-
-    label(12, 256, "Turn on: press power key or plug USB.", 0, uiMuted());
+    drawPowerMenuScreen(true);
   }
 
   // Redraw fixed status bar and navigation bar for all settings pages
@@ -804,13 +839,14 @@ static void tapSettings(int x, int y) {
     if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
       int yScrolled = y - 38 + settingsScroll;
       int item = yScrolled / 64;
-      if (item >= 0 && item < 6 && (yScrolled % 64) < 54) {
+      if (item >= 0 && item < 7 && (yScrolled % 64) < 54) {
         if (item == 0) { settingsPage = SET_THEME; uiRevision++; }
         else if (item == 1) { settingsPage = SET_LANGUAGE; uiRevision++; }
         else if (item == 2) { settingsPage = SET_TIME_REGION; uiRevision++; }
         else if (item == 3) { settingsPage = SET_SECURITY; secMessage = ""; uiRevision++; }
-        else if (item == 4) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
+        else if (item == 4) { settingsPage = SET_BATTERY; uiRevision++; }
         else if (item == 5) { settingsPage = SET_POWER; uiRevision++; }
+        else if (item == 6) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
       }
     }
   }
@@ -819,67 +855,76 @@ static void tapSettings(int x, int y) {
       setDarkTheme(!darkTheme);
       uiRevision++;
     } else if (x >= 8 && x <= 232 && y >= 102 && y < 156) {
+      settingsScroll = 0;
       settingsPage = SET_FONT;
       uiRevision++;
     } else if (x >= 8 && x <= 232 && y >= 166 && y < 220) {
-      setAppsListView(!appsListView);
+      settingsPage = SET_APPS_LAYOUT;
       uiRevision++;
     } else if (x >= 8 && x <= 232 && y >= 230 && y < 284) {
+      settingsScroll = 0;
       settingsPage = SET_FONT;
       uiRevision++;
     }
   }
-  else if (settingsPage == SET_FONT) {
-    if (x >= 6 && x < 234) {
-      for (int i = 0; i < 6; i++) {
-        int iy = 34 + i * 38;
-        if (y >= iy && y < iy + 34) {
-          setActiveFont(i);
+  else if (settingsPage == SET_APPS_LAYOUT) {
+    if (x >= 8 && x <= 232) {
+      for (int i = 0; i < 3; i++) {
+        int iy = 42 + i * 76;
+        if (y >= iy && y < iy + 64) {
+          setAppsLayoutMode(i);
           uiRevision++;
           break;
         }
       }
     }
   }
-  else if (settingsPage == SET_SECURITY) {
-    if (settingChangePin) {
-      tapKeypad(x, y, 112, true);
-    } else {
-      // 1. Toggle Screen Lock (y: 34 to 74)
-      if (x >= 6 && x < 234 && y >= 34 && y < 74) {
-        screenLockEnabled = !screenLockEnabled;
-        saveSecuritySettings();
-        secMessage = screenLockEnabled ? "Screen Lock enabled!" : "Screen Lock disabled.";
+  else if (settingsPage == SET_FONT) {
+    if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
+      int yScrolled = y - 38 + settingsScroll;
+      int item = yScrolled / 64;
+      if (item >= 0 && item < 6 && (yScrolled % 64) < 54) {
+        setActiveFont(item);
         uiRevision++;
       }
-      // 2. Change PIN (y: 80 to 120)
-      else if (x >= 6 && x < 234 && y >= 80 && y < 120) {
+    }
+  }
+  else if (settingsPage == SET_SECURITY) {
+    if (settingChangePin) {
+      handleCircularPinKeypadTap(x, y, true);
+    } else {
+      // Row 1 (y = 38..94): Screen Lock (Left) | Screen Timeout (Right)
+      if (y >= 38 && y < 94) {
+        if (x >= 8 && x < 118) {
+          screenLockEnabled = !screenLockEnabled;
+          saveSecuritySettings();
+          uiRevision++;
+        } else if (x >= 122 && x <= 232) {
+          int curIdx = 2;
+          for (int i = 0; i < NUM_TIMEOUT_PRESETS; i++) {
+            if (TIMEOUT_PRESETS[i] == screenTimeoutSec) { curIdx = i; break; }
+          }
+          curIdx = (curIdx + 1) % NUM_TIMEOUT_PRESETS;
+          screenTimeoutSec = TIMEOUT_PRESETS[curIdx];
+          saveSecuritySettings();
+          uiRevision++;
+        }
+      }
+      // Row 2 (y = 102..156): Dark Lock Toggle
+      else if (x >= 8 && x <= 232 && y >= 102 && y < 156) {
+        lockscreenDarkOnly = !lockscreenDarkOnly;
+        saveSecuritySettings();
+        uiRevision++;
+      }
+      // Row 3 (y = 166..220): Change PIN
+      else if (x >= 8 && x <= 232 && y >= 166 && y < 220) {
         settingChangePin = true;
         pinInput = "";
         secMessage = "";
         uiRevision++;
       }
-      // 3. Screen Timeout cycle (y: 126 to 166)
-      else if (x >= 6 && x < 234 && y >= 126 && y < 166) {
-        int curIdx = 2;
-        for (int i = 0; i < NUM_TIMEOUT_PRESETS; i++) {
-          if (TIMEOUT_PRESETS[i] == screenTimeoutSec) { curIdx = i; break; }
-        }
-        curIdx = (curIdx + 1) % NUM_TIMEOUT_PRESETS;
-        screenTimeoutSec = TIMEOUT_PRESETS[curIdx];
-        saveSecuritySettings();
-        secMessage = String("Timeout set: ") + TIMEOUT_LABELS[curIdx];
-        uiRevision++;
-      }
-      // 4. Lockscreen Dark Mode toggle (y: 172 to 212)
-      else if (x >= 6 && x < 234 && y >= 172 && y < 212) {
-        lockscreenDarkOnly = !lockscreenDarkOnly;
-        saveSecuritySettings();
-        secMessage = lockscreenDarkOnly ? "Lockscreen: Dark Mode ON" : "Lockscreen: Follows theme";
-        uiRevision++;
-      }
-      // 5. Lock Now (y: 218 to 256)
-      else if (x >= 6 && x < 234 && y >= 218 && y < 256) {
+      // Row 4 (y = 230..284): Lock Now
+      else if (x >= 8 && x <= 232 && y >= 230 && y < 284) {
         screenLocked = true;
         lockScreenMode = LOCK_HERO;
         pinInput = "";
@@ -890,38 +935,45 @@ static void tapSettings(int x, int y) {
   }
   else if (settingsPage == SET_RESET) {
     if (settingFormatConfirm) {
-      if (y >= 152 && y < 194) {
-        if (x >= 16 && x < 112) { // Cancel
+      if (y >= 196 && y < 252) {
+        if (x >= 8 && x < 118) { // Cancel
           settingFormatConfirm = false;
           uiRevision++;
-        } else if (x >= 124 && x < 220) { // Wipe SD
+        } else if (x >= 122 && x <= 232) { // Erase
           settingFormatConfirm = false;
           executeSdFormat();
           uiRevision++;
         }
       }
     } else {
-      // Soft reset
-      if (x >= 16 && x < 220 && y >= 80 && y < 104) {
+      // Restart pill (y = 42..106)
+      if (x >= 8 && x <= 232 && y >= 42 && y < 106) {
         executeSoftReset();
       }
-      // Format SD button
-      else if (x >= 16 && x < 220 && y >= 164 && y < 188) {
+      // Format SD pill (y = 118..182)
+      else if (x >= 8 && x <= 232 && y >= 118 && y < 182) {
         settingFormatConfirm = true;
         uiRevision++;
       }
     }
   }
   else if (settingsPage == SET_POWER) {
-    // Restart
-    if (x >= 8 && x <= 232 && y >= 130 && y < 184) {
+    // Shut Down (Red pill: X=14..226, Y=142..206)
+    if (x >= 14 && x <= 226 && y >= 142 && y <= 206) {
+      drawLoadingScreen("Shutting down...", "Saving data", HOME_SETTINGS);
+      delay(300);
+      enterPowerOff();
+    }
+    // Restart (Dark grey pill: X=14..226, Y=214..278)
+    else if (x >= 14 && x <= 226 && y >= 214 && y <= 278) {
       executeSoftReset();
     }
-    // Shut Down
-    else if (x >= 8 && x <= 232 && y >= 194 && y < 248) {
-      drawLoadingScreen("Shutting down...", "Saving data", HOME_SETTINGS);
-      delay(400);
-      enterPowerOff();
+  }
+  else if (settingsPage == SET_BATTERY) {
+    // Tapping forces immediate ADC read & refresh
+    if (x >= 8 && x <= 232 && y >= 36 && y <= 276) {
+      updateBattery(true);
+      uiRevision++;
     }
   }
 }

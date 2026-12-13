@@ -8,27 +8,30 @@
 static inline void drawBikeIcon(Adafruit_GFX &gfx,int x,int y,uint16_t color) {
   drawCustomIcon(gfx,x,y,color,CustomIcon::bikeIcon);
 }
+static inline void drawWalkIcon(Adafruit_GFX &gfx,int x,int y,uint16_t color) {
+  drawCustomIcon(gfx,x,y,color,CustomIcon::walkIcon);
+}
 static inline void drawHeartIcon(Adafruit_GFX &gfx,int x,int y,uint16_t color,bool pulseLine=true) {
   drawCustomIcon(gfx,x,y,color,CustomIcon::heartRateIcon);
 }
 static inline void drawSatelliteIcon(Adafruit_GFX &gfx,int x,int y,uint16_t color, int targetW = 0, int targetH = 0) {
   drawCustomIcon(gfx,x,y,color,CustomIcon::satelliteIcon, targetW, targetH);
 }
-static inline void drawBatteryIcon(Adafruit_GFX &gfx, int x, int y, int pct, bool isCharging, bool alert = false, uint16_t overrideColor = 0, bool connected = true) {
+static inline void drawBatteryIcon(Adafruit_GFX &gfx, int x, int y, int pct, bool isCharging, bool alert = false, uint16_t overrideColor = 0, bool connected = true, int targetW = 20, int targetH = 10) {
   uint16_t col;
   CustomIcon icon;
 
   if (!connected) {
     icon = CustomIcon::batteryAlertIcon; // alert.svg (NO BATTERY)
     col = overrideColor ? overrideColor : 0x8410; // uiMuted()
-    drawCustomIcon(gfx, x, y, col, icon, 24, 12);
+    drawCustomIcon(gfx, x, y, col, icon, targetW, targetH);
     return;
   }
 
   if (isCharging) {
     col = overrideColor ? overrideColor : 0x3CE0; // Bright charging green
     // Smooth 5-phase animation: 25% -> 50% -> 75% -> 100% -> Bolt
-    int phase = (millis() / 350) % 5;
+    int phase = (millis() / 300) % 5;
     if (phase == 0) icon = CustomIcon::battery25Icon;
     else if (phase == 1) icon = CustomIcon::battery50Icon;
     else if (phase == 2) icon = CustomIcon::battery75Icon;
@@ -59,15 +62,15 @@ static inline void drawBatteryIcon(Adafruit_GFX &gfx, int x, int y, int pct, boo
     }
   }
 
-  drawCustomIcon(gfx, x, y, col, icon, 24, 12);
+  drawCustomIcon(gfx, x, y, col, icon, targetW, targetH);
 }
 
 static inline void drawBatteryIcon(Adafruit_GFX &gfx, int x, int y, int pct, uint16_t fgColor) {
-  drawBatteryIcon(gfx, x, y, pct, false, (pct <= 10), fgColor, true);
+  drawBatteryIcon(gfx, x, y, pct, false, (pct <= 10), fgColor, true, 20, 10);
 }
 
 static inline void drawBatteryIcon(Adafruit_GFX &gfx, int x, int y, int pct = 76) {
-  drawBatteryIcon(gfx, x, y, pct, false, (pct <= 10), 0, true);
+  drawBatteryIcon(gfx, x, y, pct, false, (pct <= 10), 0, true, 20, 10);
 }
 static inline void drawFlameIcon(Adafruit_GFX &gfx,int x,int y,uint16_t color) {
   drawCustomIcon(gfx,x,y,color,CustomIcon::caloriesIcon);
@@ -105,13 +108,28 @@ static inline void drawHRZoneBar(Adafruit_GFX &gfx,int x,int y,int totalW,int ac
     if(z+1==activeZone) { int tx=bx+barW/2; gfx.fillTriangle(tx-4,y-5,tx+4,y-5,tx,y-1,HR_ZONE_PALETTES[z].barColor); }
   }
 }
-static inline void drawCompassCoin(Adafruit_GFX &gfx,int cx,int cy,float headingDeg) {
-  gfx.fillCircle(cx,cy,14,0xFFFF); gfx.drawCircle(cx,cy,14,0xCE79); gfx.drawCircle(cx,cy,13,0xEF7D);
+static inline void drawCompassCoin(Adafruit_GFX &gfx,int cx,int cy,float headingDeg, int r = 14) {
+  uint16_t* fb = (&gfx == &display) ? display.getBuffer() : nullptr;
   float rad=radians(headingDeg),cosA=cosf(rad),sinA=sinf(rad);
-  int ntx=cx+(int)(10*sinA),nty=cy-(int)(10*cosA);
-  int bx1=cx-(int)(3*cosA),by1=cy-(int)(3*sinA),bx2=cx+(int)(3*cosA),by2=cy+(int)(3*sinA);
-  int stx=cx-(int)(10*sinA),sty=cy+(int)(10*cosA);
-  gfx.fillTriangle(ntx,nty,bx1,by1,bx2,by2,0xF9A7); gfx.fillTriangle(stx,sty,bx1,by1,bx2,by2,0xCE79); gfx.fillCircle(cx,cy,2,0x3186);
+  float tipLen = (float)(r - 4);
+  float ntx=cx+tipLen*sinA,nty=cy-tipLen*cosA;
+  float bx1=cx-3.0f*cosA,by1=cy-3.0f*sinA,bx2=cx+3.0f*cosA,by2=cy+3.0f*sinA;
+  float stx=cx-tipLen*sinA,sty=cy+tipLen*cosA;
+  if (fb) {
+    mapFillCircleAA(fb, (float)cx, (float)cy, (float)r, 0xCE79);
+    mapFillCircleAA(fb, (float)cx, (float)cy, (float)(r - 1), 0xEF7D);
+    mapFillCircleAA(fb, (float)cx, (float)cy, (float)(r - 2), 0xFFFF);
+    float nx[3] = {ntx, bx1, bx2}, ny[3] = {nty, by1, by2};
+    float sx[3] = {stx, bx1, bx2}, sy[3] = {sty, by1, by2};
+    mapFillPolygonAA(nx, ny, 3, 0xF9A7, 0, 0, DISP_W - 1, DISP_H - 1, fb);
+    mapFillPolygonAA(sx, sy, 3, 0xCE79, 0, 0, DISP_W - 1, DISP_H - 1, fb);
+    mapFillCircleAA(fb, (float)cx, (float)cy, 2.0f, 0x3186);
+  } else {
+    gfx.fillCircle(cx,cy,r,0xFFFF); gfx.drawCircle(cx,cy,r,0xCE79); gfx.drawCircle(cx,cy,r-1,0xEF7D);
+    gfx.fillTriangle((int)lroundf(ntx),(int)lroundf(nty),(int)lroundf(bx1),(int)lroundf(by1),(int)lroundf(bx2),(int)lroundf(by2),0xF9A7);
+    gfx.fillTriangle((int)lroundf(stx),(int)lroundf(sty),(int)lroundf(bx1),(int)lroundf(by1),(int)lroundf(bx2),(int)lroundf(by2),0xCE79);
+    gfx.fillCircle(cx,cy,2,0x3186);
+  }
 }
 
 // 28x35 Destination Pin Mask from destPinIcon.svg
@@ -175,23 +193,25 @@ static inline void drawMapHeadingMarker(Adafruit_GFX &gfx, int cx, int cy, float
   float baseDist = 6.0f * scale;
   float baseW = 10.0f * scale;
 
-  int tipX = cx + (int)lroundf(tipDist * fx);
-  int tipY = cy + (int)lroundf(tipDist * fy);
-  int leftX = cx + (int)lroundf(baseDist * fx - baseW * rx);
-  int leftY = cy + (int)lroundf(baseDist * fy - baseW * ry);
-  int rightX = cx + (int)lroundf(baseDist * fx + baseW * rx);
-  int rightY = cy + (int)lroundf(baseDist * fy + baseW * ry);
+  float tipX = cx + tipDist * fx;
+  float tipY = cy + tipDist * fy;
+  float leftX = cx + baseDist * fx - baseW * rx;
+  float leftY = cy + baseDist * fy - baseW * ry;
+  float rightX = cx + baseDist * fx + baseW * rx;
+  float rightY = cy + baseDist * fy + baseW * ry;
 
-  // 1. Blue arrowhead triangle pointing along heading
-  gfx.fillTriangle(tipX, tipY, leftX, leftY, rightX, rightY, 0x335F);
-
-  // 2. Pure white outer ring
-  int rOuter = (int)lroundf(13.0f * scale);
-  gfx.fillCircle(cx, cy, rOuter, 0xFFFF);
-
-  // 3. Royal blue inner disc
-  int rInner = (int)lroundf(9.0f * scale);
-  gfx.fillCircle(cx, cy, rInner, 0x335F);
+  uint16_t* fb = (&gfx == &display) ? display.getBuffer() : nullptr;
+  if (fb) {
+    float triX[3] = {tipX, leftX, rightX};
+    float triY[3] = {tipY, leftY, rightY};
+    mapFillPolygonAA(triX, triY, 3, 0x335F, 0, 0, DISP_W - 1, DISP_H - 1, fb);
+    mapFillCircleAA(fb, (float)cx, (float)cy, 13.0f * scale, 0xFFFF);
+    mapFillCircleAA(fb, (float)cx, (float)cy, 9.0f * scale, 0x335F);
+  } else {
+    gfx.fillTriangle((int)lroundf(tipX), (int)lroundf(tipY), (int)lroundf(leftX), (int)lroundf(leftY), (int)lroundf(rightX), (int)lroundf(rightY), 0x335F);
+    gfx.fillCircle(cx, cy, (int)lroundf(13.0f * scale), 0xFFFF);
+    gfx.fillCircle(cx, cy, (int)lroundf(9.0f * scale), 0x335F);
+  }
 }
 
 static inline void drawSelfLocPuck(Adafruit_GFX &gfx, int cx, int cy, float headingDeg, float scale = 0.75f) {

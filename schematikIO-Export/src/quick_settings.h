@@ -1,5 +1,6 @@
 #pragma once
 #include "smooth_digits48.h"
+#include "ant_sensors.h"
 // CST3530 protocol follows Waveshare's esp_lcd_touch_cst3530 driver.
 // https://github.com/waveshareteam/Waveshare-ESP32-components
 TwoWire touchBus(1);
@@ -29,7 +30,7 @@ bool gpsRadarInspector=false;
 int gpsScroll=0;
 int settingsScroll=0;
 // Home subpages stay independent of dashboard navigation and touch calibration.
-enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS };
+enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS, HOME_WEATHER, HOME_GPS_ASSIST };
 HomePage homePage=HOME_MAIN;
 bool homeHeroClock = false;
 static int homeSliderOffset = 0;
@@ -37,23 +38,39 @@ static bool homeSliderDragging = false;
 static int homeSliderStartX = 0;
 bool activityMapNorthUp = false;
 extern bool appsListView;
+extern uint8_t appsLayoutMode;
 extern float distAnchorLat, distAnchorLon;
 int appsScroll = 0;
 const int MAX_APPS_SCROLL = 200;
+int weatherScroll = 0;
+int weatherSubpage = 0;
+const int WEATHER_MAX_SCROLL = 245;
+enum AssistUiView { ASSIST_VIEW_FORM = 0, ASSIST_VIEW_KEYBOARD, ASSIST_VIEW_GUIDE };
+static AssistUiView assistView = ASSIST_VIEW_FORM;
+static int assistFieldIndex = 0; // 0 = ZTP Token, 1 = Chipcode
+static String assistEditBuf = "";
+static int assistScroll = 0;
+static int assistGuideScroll = 0;
+const int ASSIST_FORM_MAX_SCROLL = 210;
+const int ASSIST_GUIDE_MAX_SCROLL = 260;
+
 static inline int getAppsMaxScroll() {
-  return appsListView ? 320 : 250;
+  if (appsLayoutMode == 1) return 410;       // List (10 apps)
+  if (appsLayoutMode == 2) return 100;       // Honeycomb (10 apps)
+  return 310;                                // Grid (10 apps)
 }
 static int appsPage = 0;
-static double mapViewerLat = 22.594637;
-static double mapViewerLon = 88.425853;
+static double mapViewerLat = 0.0;
+static double mapViewerLon = 0.0;
 static int mapViewerZoom = 2; // 1..4
-static String mapSearchLat = "22.5726";
-static String mapSearchLon = "22.5726";
+static String mapSearchLat = "";
+static String mapSearchLon = "";
 static int mapSearchField = 0; // 0 for LAT, 1 for LON
 static bool mapHasDest = false;
-static double mapDestLat = 22.5726;
-static double mapDestLon = 22.5726;
+static double mapDestLat = 0.0;
+static double mapDestLon = 0.0;
 static bool mapSelfLocOpen = false;
+static bool mapOptionsOpen = false;
 static int mapDetailsTarget = 0; // 0 = Self Loc Details, 1 = Dropped Pin Details
 String browserPath="/", browserError, selectedFile;
 String browserNames[4];
@@ -79,6 +96,8 @@ static void getAppLoadingMeta(HomePage page, CustomIcon &icon, uint16_t &color) 
       icon = CustomIcon::mapAppIconLarge; color = 0x33FB; break;
     case HOME_COMPASS:
       icon = CustomIcon::compassIconLarge; color = 0xE800; break;
+    case HOME_WEATHER:
+      icon = CustomIcon::weatherIconLarge; color = 0x04FF; break;
     case HOME_SENSORS:
       icon = CustomIcon::heartRateIcon; color = 0x051F; break;
     case HOME_ACTIVITY:
@@ -92,6 +111,8 @@ static void getAppLoadingMeta(HomePage page, CustomIcon &icon, uint16_t &color) 
       icon = CustomIcon::configureIconLarge; color = 0xDBC0; break;
     case HOME_FILES:
       icon = CustomIcon::folderIconLarge; color = 0x0CA1; break;
+    case HOME_GPS_ASSIST:
+      icon = CustomIcon::satelliteIconLarge; color = 0x05EB; break;
     default:
       icon = CustomIcon::activitiesIconLarge; color = 0xFA61; break;
   }
@@ -292,36 +313,61 @@ static void drawFileDetail(){
   }
 
   // Metadata Card: Date and Size
-  display.fillRoundRect(8, 144, 224, 56, 14, uiCard());
+  display.fillRoundRect(8, 144, 224, 54, 14, uiCard());
   label(16, 150, "DATE:", 0, uiMuted());
   label(58, 150, fileDetailDate, 0, uiFg());
 
-  label(16, 166, "SIZE:", 0, uiMuted());
-  label(58, 166, storageSize(fileDetailSize) + " (" + String((unsigned long)fileDetailSize) + " B)", 0, uiFg());
+  label(16, 164, "SIZE:", 0, uiMuted());
+  label(58, 164, storageSize(fileDetailSize) + " (" + String((unsigned long)fileDetailSize) + " B)", 0, uiFg());
 
-  label(16, 182, "PATH:", 0, uiMuted());
-  label(58, 182, fitBrowserText(fileDetailPath, 160), 0, uiMuted());
+  label(16, 178, "PATH:", 0, uiMuted());
+  label(58, 178, fitBrowserText(fileDetailPath, 160), 0, uiMuted());
 
-  // Delete Action / Confirmation
-  if(!fileDeleteConfirm){
-    display.fillRoundRect(8, 206, 224, 40, 20, 0xF800);
-    centeredLabel(8, 218, 224, "DELETE FILE", 2, WHITE);
+  // Action Buttons
+  if (fileDetailIsGpx) {
+    // 1. Primary Action: LOAD INTO MAP (y=204..242, h=38, r=19)
+    display.fillRoundRect(8, 204, 224, 38, 19, 0x335F);
+    display.drawRoundRect(8, 204, 224, 38, 19, 0x5C1F);
+    int totalW = 16 + 8 + textWidth("LOAD INTO MAP", 2);
+    int startX = 8 + (224 - totalW) / 2;
+    drawCustomIcon(display, startX, 215, 0xFFFF, CustomIcon::directionIcon);
+    label(startX + 24, 216, "LOAD INTO MAP", 2, 0xFFFF);
+
+    // 2. Secondary Action: DELETE FILE (y=246..284, h=38, r=19)
+    if (!fileDeleteConfirm) {
+      display.fillRoundRect(8, 246, 224, 38, 19, darkTheme ? 0x2840 : uiCard());
+      display.drawRoundRect(8, 246, 224, 38, 19, darkTheme ? 0x6182 : 0xF9A4);
+      centeredLabel(8, 258, 224, "DELETE FILE", 2, 0xF9A4);
+    } else {
+      display.fillRoundRect(8, 246, 108, 38, 19, 0x4208);
+      centeredLabel(8, 258, 108, "CANCEL", 1, WHITE);
+
+      display.fillRoundRect(124, 246, 108, 38, 19, 0xF800);
+      centeredLabel(124, 258, 108, "CONFIRM", 1, WHITE);
+    }
   } else {
-    display.fillRoundRect(8, 206, 108, 40, 20, 0x4208);
-    centeredLabel(8, 218, 108, "CANCEL", 1, WHITE);
+    // Non-GPX file
+    if(!fileDeleteConfirm){
+      display.fillRoundRect(8, 216, 224, 44, 22, 0xF800);
+      centeredLabel(8, 230, 224, "DELETE FILE", 2, WHITE);
+    } else {
+      display.fillRoundRect(8, 216, 108, 44, 22, 0x4208);
+      centeredLabel(8, 230, 108, "CANCEL", 1, WHITE);
 
-    display.fillRoundRect(124, 206, 108, 40, 20, 0xF800);
-    centeredLabel(124, 218, 108, "CONFIRM", 1, WHITE);
+      display.fillRoundRect(124, 216, 108, 44, 22, 0xF800);
+      centeredLabel(124, 230, 108, "CONFIRM", 1, WHITE);
 
-    centeredLabel(8, 252, 224, "Delete permanently from SD?", 0, 0xFA08);
+      centeredLabel(8, 268, 224, "Delete permanently from SD?", 0, 0xFA08);
+    }
   }
 }
 
 static void requestRideStart();
 static void drawGlobalNav();
 #include "route_archive.h"
+#include "weather_service.h"
 int archiveScroll=0;
-const int ARCHIVE_MAX_SCROLL=280;
+const int ARCHIVE_MAX_SCROLL=370;
 // Dedicated activity/route library, independent of the general file browser.
 String libraryNames[4],libraryPaths[4],librarySelection,libraryMessage;
 static HomePage prevActivityPage = HOME_APPS;
@@ -330,6 +376,69 @@ uint64_t librarySizes[4];
 int libraryCount=0,libraryPage=0;
 bool libraryMore=false;
 uint64_t librarySelectedSize=0;
+
+static void loadAndStitchSelectedRoute() {
+  if (previewLen < 2) return;
+  bool hasGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0f);
+  float curLat = hasGps ? (float)ride.lat : (float)preview[0].lat;
+  float curLon = hasGps ? (float)ride.lon : (float)preview[0].lon;
+  float startLat = (float)preview[0].lat;
+  float startLon = (float)preview[0].lon;
+  float distM = hasGps ? (haversineKm(curLat, curLon, startLat, startLon) * 1000.0f) : 0.0f;
+
+  drawLoadingScreen("Preparing Route...", hasGps ? "Stitching to your location" : "Loading saved route", HOME_MAPS);
+
+  if (distM >= 40.0f) {
+    const int maxLeadIn = 64;
+    RoutePoint leadIn[maxLeadIn];
+    int leadInLen = AsyncNavRouting::fetchOnlineLeadIn(curLat, curLon, startLat, startLon, leadIn, maxLeadIn);
+
+    int count = 0;
+    for (int i = 0; i < leadInLen - 1 && count < MAX_ROUTE; i++) {
+      route[count++] = leadIn[i];
+    }
+    int availableForGpx = MAX_ROUTE - count;
+    int gpxStride = 1;
+    if (previewLen > availableForGpx) {
+      gpxStride = (previewLen + availableForGpx - 1) / availableForGpx;
+      if (gpxStride < 1) gpxStride = 1;
+    }
+    for (int i = 0; i < previewLen && count < MAX_ROUTE; i += gpxStride) {
+      if (i == 0 && count > 0) {
+        float d = haversineKm(route[count - 1].lat, route[count - 1].lon, (float)preview[i].lat, (float)preview[i].lon) * 1000.0f;
+        if (d < 15.0f) continue;
+      }
+      route[count++] = { (float)preview[i].lat, (float)preview[i].lon };
+    }
+    routeLen = count;
+  } else {
+    routeLen = min(previewLen, MAX_ROUTE);
+    for (int i = 0; i < routeLen; i++) {
+      route[i] = { (float)preview[i].lat, (float)preview[i].lon };
+    }
+  }
+
+  mapDestLat = route[routeLen - 1].lat;
+  mapDestLon = route[routeLen - 1].lon;
+  mapHasDest = true;
+  mapViewerLat = curLat;
+  mapViewerLon = curLon;
+  mapViewerZoom = 3;
+  g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+
+  nav.routeIndex = 0;
+  nav.hasDestination = true;
+  nav.destLat = mapDestLat;
+  nav.destLon = mapDestLon;
+
+  AsyncNavRouting::instance().generateTbtFromRoute(route, routeLen);
+  fileDetailOpen = false;
+  mapOptionsOpen = false;
+  homePage = HOME_MAPS;
+  prevActivityPage = HOME_APPS;
+  uiRevision++;
+}
+
 static bool isLibrary(){return homePage==HOME_ACTIVITY || homePage==HOME_RIDES || homePage==HOME_ROUTES;}
 static void loadLibrary(){
   libraryCount=0;libraryMore=false;libraryMessage="";librarySelection="";
@@ -343,7 +452,20 @@ static void loadLibrary(){
       String n=f.name();int slash=n.lastIndexOf('/');if(slash>=0)n=n.substring(slash+1);
       String low=n;low.toLowerCase();
       bool routes=homePage==HOME_ROUTES;
-      bool accept=!f.isDirectory() && (routes ? low.endsWith(".gpx") : low.endsWith(".fit"));
+      bool accept = false;
+      if (!f.isDirectory()) {
+        if (routes) {
+          accept = low.endsWith(".gpx") || low.endsWith(".fit");
+        } else {
+          if (low.endsWith(".fit")) {
+            accept = true;
+          } else if (low.endsWith(".gpx")) {
+            String base = n.substring(0, n.length() - 4);
+            String fullFit = String(path) + (String(path) == "/" ? "" : "/") + base + ".fit";
+            if (!SD_MMC.exists(fullFit)) accept = true;
+          }
+        }
+      }
       String full=String(path)+(String(path)=="/"?"":"/")+n;
       if(activityFile && full==activityPath)accept=false; // Never offer a recording still being written.
       if(accept && found++>=libraryPage*4){
@@ -364,6 +486,28 @@ static bool refreshPending=false;
 static bool showAppRefresh(){ return false; }
 static void drawAppRefresh(){}
 static void serviceAppRefresh(){}
+static uint8_t detectActivitySport(const String& name, const JsonDocument* summary = nullptr) {
+  if (summary && (*summary)["sport"].is<const char*>()) {
+    String s = String((*summary)["sport"].as<const char*>());
+    s.toLowerCase();
+    if (s == "walk") return SPORT_WALK;
+    if (s == "run")  return SPORT_RUN;
+    if (s == "ride") return SPORT_RIDE;
+  }
+  String low = name;
+  low.toLowerCase();
+  if (low.startsWith("walk-") || low.indexOf("walk") >= 0) return SPORT_WALK;
+  if (low.startsWith("run-")  || low.indexOf("run") >= 0)  return SPORT_RUN;
+  if (low.startsWith("ride-") || low.indexOf("ride") >= 0) return SPORT_RIDE;
+  return SPORT_RIDE;
+}
+
+static CustomIcon sportLargeIconFor(uint8_t s) {
+  if (s == SPORT_WALK) return CustomIcon::walkIconLarge;
+  if (s == SPORT_RUN)  return CustomIcon::runIconLarge;
+  return CustomIcon::bikeIconLarge;
+}
+
 static void drawLibrary(){
   bool routes=homePage==HOME_ROUTES;
 
@@ -423,7 +567,8 @@ static void drawLibrary(){
       int btnY = row2Y + 42;
       if (btnY + 34 >= 28 && btnY < 290) {
         card(6, btnY, 228, 34, TEAL);
-        centeredLabel(6, btnY + 9, 228, "CONFIRM & START ROUTE", 1, WHITE);
+        const char* btnLabel = (prevActivityPage == HOME_MAPS) ? "LOAD INTO MAP" : "CONFIRM & START ROUTE";
+        centeredLabel(6, btnY + 9, 228, btnLabel, 1, WHITE);
       }
       if (libraryMessage.length() && btnY - 14 >= 28 && btnY - 14 < 290) {
         label(10, btnY - 14, fitBrowserText(libraryMessage, 218), 1, 0xF800);
@@ -443,11 +588,13 @@ static void drawLibrary(){
     int slash = librarySelection.lastIndexOf('/');
     String fn = (slash >= 0) ? librarySelection.substring(slash + 1) : librarySelection;
     fn.replace(".fit", ""); fn.replace(".gpx", ""); fn.replace(".csv", ""); fn.replace(".json", "");
-    bool isRun = runningMode || fn.indexOf("run") >= 0;
+    uint8_t actSport = detectActivitySport(fn, &archiveSummary);
+    bool isWalk = (actSport == SPORT_WALK);
+    bool isRun  = (actSport == SPORT_RUN);
     String titleStr;
     if (archiveSummary["title"].is<const char*>() && strlen(archiveSummary["title"].as<const char*>()) > 0) {
       titleStr = String(archiveSummary["title"].as<const char*>());
-    } else if (fn.startsWith("ride-") || fn.startsWith("run-") || fn.startsWith("activity-") || fn.startsWith("activity_") || fn.length() == 0) {
+    } else if (fn.startsWith("ride-") || fn.startsWith("run-") || fn.startsWith("walk-") || fn.startsWith("activity-") || fn.startsWith("activity_") || fn.length() == 0) {
       uint32_t ep = archiveSummary["completedEpoch"] | 0;
       String tod = "Evening";
       if (ep > 0) {
@@ -458,13 +605,13 @@ static void drawLibrary(){
         else if (h >= 17 && h < 21) tod = "Evening";
         else tod = "Night";
       }
-      titleStr = tod + (isRun ? " Run" : " Ride");
+      titleStr = tod + (isWalk ? " Walk" : (isRun ? " Run" : " Ride"));
     } else {
       fn.replace("_", " ");
       titleStr = truncateHeading(fn, 16);
     }
 
-    uint32_t sec = archiveSummary["seconds"].is<uint32_t>() ? archiveSummary["seconds"].as<uint32_t>() : (archiveSummary["seconds"].is<float>() ? (uint32_t)archiveSummary["seconds"].as<float>() : 0);
+    uint32_t sec = archiveSummary["movingSeconds"].is<uint32_t>() ? archiveSummary["movingSeconds"].as<uint32_t>() : (archiveSummary["seconds"].is<uint32_t>() ? archiveSummary["seconds"].as<uint32_t>() : (archiveSummary["seconds"].is<float>() ? (uint32_t)archiveSummary["seconds"].as<float>() : 0));
 
     // --- ROW 1: Square Map (Left) + Stacked Distance & Duration (Right) ---
     // 1A. Square Map Card (108x104)
@@ -502,7 +649,9 @@ static void drawLibrary(){
       const uint16_t speedCol = darkTheme ? 0x475F : 0x03D4; // High-contrast deep cyan in light theme, neon cyan in dark theme
       drawCustomIcon(display, 8 + (108 - 24) / 2, row2Y + 9, speedCol, CustomIcon::speedometerIcon, 24, 24);
       float avgSpd = archiveSummary["avgSpeedKmh"].is<float>() ? archiveSummary["avgSpeedKmh"].as<float>() : ((sec > 0) ? (previewKm / (sec / 3600.0f)) : 0);
-      String spdStr = (avgSpd > 0) ? (String(avgSpd, 1) + "KMPH") : "--KMPH";
+      String spdStr = (isWalk || isRun)
+                      ? ((avgSpd >= 0.5f) ? (paceText(avgSpd) + "/KM") : "--:--")
+                      : ((avgSpd > 0) ? (String(avgSpd, 1) + "KMPH") : "--KMPH");
       centeredLabel(8, row2Y + 44, 108, spdStr, 2, uiFg());
     }
 
@@ -519,8 +668,8 @@ static void drawLibrary(){
         else if (hrVal < 160) zone = 3;
         else if (hrVal < 180) zone = 4;
         else zone = 5;
-        // Red heart icon (uniform 24x24) + Zone number (size 2), center aligned together
-        String zoneStr = String(zone);
+        // Red heart icon (uniform 24x24) + Zone label (size 2), center aligned together
+        String zoneStr = "Z" + String(zone);
         int zw = textWidth(zoneStr, 2);
         int totalTopW = 24 + 6 + zw;
         int hrStartX = 124 + (108 - totalTopW) / 2;
@@ -563,15 +712,19 @@ static void drawLibrary(){
     int spdY = topY + 354;
     drawActivityGraph(8, spdY, 224, 82, 2);
 
-    // --- ROW 6: Sync to Strava Button (224x48) ---
-    int btnY = topY + 444;
+    // --- ROW 6: Estimated Power Graph Card (224x82) ---
+    int pwrY = topY + 444;
+    drawActivityGraph(8, pwrY, 224, 82, 3);
+
+    // --- ROW 7: Sync to Strava Button (224x48) ---
+    int btnY = topY + 534;
     drawStravaSyncButton(8, btnY, 224, 48);
 
     // Fixed Top Header & Status Bar (repainted so scrolled cards never overlap)
     display.fillRect(0, 0, 240, 68, uiBg());
     statusBar(true, false);
     // Square 32x32 icon, center aligned with the 2-line title & date text beside it
-    drawCustomIcon(display, 14, 32, uiFg(), isRun ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge, 32, 32);
+    drawCustomIcon(display, 14, 32, uiFg(), sportLargeIconFor(actSport), 32, 32);
     label(52, 32, titleStr, 2, uiFg());
     label(52, 49, completedText, 0, uiMuted());
 
@@ -592,8 +745,7 @@ static void drawLibrary(){
   for(int i = 0; i < libraryCount; i++){
     int y = 38 + i * 64;
     display.fillRoundRect(8, y, 224, 54, 27, uiCard());
-    bool isRun = libraryNames[i].startsWith("run-") || libraryNames[i].indexOf("run") >= 0;
-    CustomIcon icon = routes ? CustomIcon::routeMapIconLarge : (isRun ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge);
+    CustomIcon icon = routes ? CustomIcon::routeMapIconLarge : sportLargeIconFor(detectActivitySport(libraryNames[i]));
     drawCustomIcon(display, 22, y + 13, uiFg(), icon, 28, 28);
 
     String title = libraryNames[i];
@@ -666,11 +818,28 @@ static void libraryTap(int x,int y){
       if(y >= btnY && y < btnY + 34 && x >= 6 && x <= 234){
         if(rideStarted){libraryMessage="Save current activity first";uiRevision++;return;}
         if(previewLen<2){libraryMessage="GPX missing or invalid";uiRevision++;return;}
+        if (prevActivityPage == HOME_MAPS) {
+          loadAndStitchSelectedRoute();
+          return;
+        }
         drawLoadingScreen("Starting Route...", "Please wait!", HOME_ROUTES);
-        routeLen=previewLen;for(int i=0;i<routeLen;i++)route[i]={float(preview[i].lat),float(preview[i].lon)};
-        nav.routeIndex=0;nav.hasDestination=true;nav.destLat=route[routeLen-1].lat;nav.destLon=route[routeLen-1].lon;
+        routeLen=previewLen;
+        for(int i=0;i<routeLen;i++)route[i]={float(preview[i].lat),float(preview[i].lon)};
+        nav.routeIndex=0;
+        nav.hasDestination=true;
+        nav.destLat=route[routeLen-1].lat;
+        nav.destLon=route[routeLen-1].lon;
         snapActiveRoute();
+        AsyncNavRouting::instance().generateTbtFromRoute(route, routeLen);
+        mapViewerLat = route[0].lat;
+        mapViewerLon = route[0].lon;
+        mapDestLat = route[routeLen-1].lat;
+        mapDestLon = route[routeLen-1].lon;
+        mapHasDest = true;
+        mapViewerZoom = 3;
+        g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
         currentScreen=SCR_MAP;requestRideStart();
+        return;
       }
       return;
     } else {
@@ -708,6 +877,13 @@ static void libraryTap(int x,int y){
   int row = (y - 38) / 64;
   if(y >= 38 && row >= 0 && row < libraryCount && (y - 38) % 64 < 54 && x >= 8 && x <= 232){
     bool routes = (homePage == HOME_ROUTES);
+    if (routes && prevActivityPage == HOME_MAPS) {
+      drawLoadingScreen("Loading Route...", "Please wait!", HOME_MAPS);
+      librarySelection = libraryPaths[row];
+      loadArchive(librarySelection);
+      loadAndStitchSelectedRoute();
+      return;
+    }
     drawLoadingScreen(routes ? "Loading Route..." : "Loading Activity...", "Please wait!", homePage);
     prevActivitySelection = "";
     prevActivityPage = HOME_APPS;
@@ -720,15 +896,34 @@ static void libraryTap(int x,int y){
     uiRevision++;
   }
 }
+// ─── Wi-Fi Connection Manager & Interactive Virtual Keyboard Declarations ───
+enum WifiViewMode {
+  WIFI_VIEW_LIST = 0,
+  WIFI_VIEW_KEYBOARD,
+  WIFI_VIEW_DETAILS
+};
+static WifiViewMode wifiView = WIFI_VIEW_LIST;
+static String wifiTargetSsid = "";
+static String wifiInputPass = "";
+static bool wifiPassMasked = false;
+static bool wifiKeyboardShift = false;
+static bool wifiKeyboardSymbols = false;
+static String wifiListSsids[3];
+static int wifiListCount = 0;
+
 // Shared tray reserves y=290..319 on every interactive page.
 static int compassSubpage = 0; // 0 = Compass, 1 = Level Mode (Clinometer)
 static bool globalHasNext(){
+  if(quickOpen && quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) return true;
   if(gpsWaiting || gpsRadarInspector) return true;
   if(!welcomeOpen) return true;
   if(quickOpen || shutdownDialog || countdownStart || countdownGoStart)return false;
   if(homePage==HOME_FILES && fileDetailOpen)return false;
+  if(homePage==HOME_MAPS && !mapOptionsOpen) return true;
   if(homePage==HOME_MAP_SEARCH) return true;
   if(homePage==HOME_COMPASS) return true;
+  if(homePage==HOME_WEATHER) return true;
+  if(homePage==HOME_GPS_ASSIST) return (assistView == ASSIST_VIEW_KEYBOARD);
   if(homePage==HOME_APPS) return false;
   if(isLibrary()){
     if(homePage==HOME_ROUTES && librarySelection.length()) return false;
@@ -738,8 +933,32 @@ static bool globalHasNext(){
 }
 static void globalNext(){
   if(!globalHasNext())return;
+  if(quickOpen && quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) {
+    AsyncNavRouting::instance().setHotspotCredentials(wifiTargetSsid.c_str(), wifiInputPass.c_str());
+    AsyncNavRouting::instance().requestConnectHotspot();
+    wifiView = WIFI_VIEW_DETAILS;
+    uiRevision++;
+    return;
+  }
   if(homePage == HOME_COMPASS) {
     compassSubpage = (compassSubpage == 0) ? 1 : 0;
+    uiRevision++;
+    return;
+  }
+  if(homePage == HOME_WEATHER) {
+    weatherSubpage = (weatherSubpage == 0) ? 1 : 0;
+    uiRevision++;
+    return;
+  }
+  if(homePage == HOME_GPS_ASSIST && assistView == ASSIST_VIEW_KEYBOARD) {
+    if (assistFieldIndex == 0) AssistNowService::instance().setZtpToken(assistEditBuf);
+    else AssistNowService::instance().setChipcode(assistEditBuf);
+    assistView = ASSIST_VIEW_FORM;
+    uiRevision++;
+    return;
+  }
+  if(homePage == HOME_MAPS && !mapOptionsOpen) {
+    mapOptionsOpen = true;
     uiRevision++;
     return;
   }
@@ -821,6 +1040,8 @@ static void globalHome(){
   quickOpen=false;quickDetail=0;welcomeOpen=true;homePage=HOME_MAIN;appsPage=0;appsScroll=0;
   settingsPage=SET_MAIN;settingsScroll=0;settingChangePin=false;settingFormatConfirm=false;pinInput="";
   compassSubpage = 0;
+  assistView = ASSIST_VIEW_FORM; assistScroll = 0; assistGuideScroll = 0;
+  mapOptionsOpen = false;
   uiRevision++;
 }
 static void globalBack(){
@@ -828,7 +1049,19 @@ static void globalBack(){
   if(shutdownDialog){shutdownDialog=false;}
   else if(gpsWaiting || countdownStart || countdownGoStart){gpsWaiting=false;countdownStart=0;countdownGoStart=0;}
   else if(gpsRadarInspector){gpsRadarInspector=false;}
-  else if(quickOpen){if(quickDetail)quickDetail=0;else quickOpen=false;}
+  else if(quickOpen){
+    if (quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) {
+      wifiView = WIFI_VIEW_LIST;
+      uiRevision++;
+      return;
+    } else if (quickDetail == 1 && wifiView == WIFI_VIEW_DETAILS) {
+      wifiView = WIFI_VIEW_LIST;
+      uiRevision++;
+      return;
+    }
+    if(quickDetail)quickDetail=0;
+    else quickOpen=false;
+  }
   else if(welcomeOpen){
     if(homePage == HOME_ACTIVITY_SETTINGS) {
       homePage = HOME_APPS;
@@ -843,13 +1076,21 @@ static void globalBack(){
       return;
     }
     else if(homePage == HOME_MAPS) {
+      if (mapOptionsOpen) {
+        mapOptionsOpen = false;
+        uiRevision++;
+        return;
+      }
       if (mapSelfLocOpen) {
         mapSelfLocOpen = false;
         uiRevision++;
         return;
       }
-      if (mapHasDest) {
+      if (mapHasDest || routeLen > 1) {
         mapHasDest = false;
+        routeLen = 0;
+        nav.hasDestination = false;
+        AsyncNavRouting::instance().stopNavigation();
         uiRevision++;
         return;
       }
@@ -863,6 +1104,27 @@ static void globalBack(){
         homePage = HOME_APPS;
       }
       uiRevision++;
+    }
+    else if(homePage == HOME_WEATHER) {
+      if (weatherSubpage > 0) {
+        weatherSubpage = 0;
+      } else {
+        homePage = HOME_APPS;
+      }
+      weatherScroll = 0;
+      uiRevision++;
+      return;
+    }
+    else if(homePage == HOME_GPS_ASSIST) {
+      if (assistView != ASSIST_VIEW_FORM) {
+        assistView = ASSIST_VIEW_FORM;
+        assistGuideScroll = 0;
+      } else {
+        homePage = HOME_APPS;
+        assistScroll = 0;
+      }
+      uiRevision++;
+      return;
     }
     else if(homePage == HOME_MAP_SEARCH) {
       if (mapSearchField == 1) {
@@ -883,7 +1145,8 @@ static void globalBack(){
       if (settingsPage != SET_MAIN) {
         if (settingChangePin) { settingChangePin = false; pinInput = ""; secMessage = ""; }
         else if (settingFormatConfirm) { settingFormatConfirm = false; }
-        else if (settingsPage == SET_FONT) { settingsPage = SET_THEME; }
+        else if (settingsPage == SET_FONT) { settingsPage = SET_THEME; settingsScroll = 0; }
+        else if (settingsPage == SET_APPS_LAYOUT) { settingsPage = SET_THEME; }
         else if (settingsPage == SET_THEME) { settingsPage = SET_MAIN; settingsScroll = 0; }
         else { settingsPage = SET_MAIN; settingsScroll = 0; }
       } else {
@@ -908,7 +1171,14 @@ static void globalBack(){
         }
       }else if(libraryPage>0){
         libraryPage--;loadLibrary();
-      }else homePage=HOME_APPS;
+      }else {
+        if (prevActivityPage == HOME_MAPS) {
+          homePage = HOME_MAPS;
+          prevActivityPage = HOME_APPS;
+        } else {
+          homePage = HOME_APPS;
+        }
+      }
     }
     else if(homePage==HOME_FILES && fileDetailOpen){
       fileDetailOpen=false;
@@ -919,7 +1189,14 @@ static void globalBack(){
       int slash=browserPath.lastIndexOf('/');
       browserPath=slash<=0?"/":browserPath.substring(0,slash);
       browserPage=0;loadBrowser();
-    }else if(homePage==HOME_FILES)homePage=HOME_APPS;
+    }else if(homePage==HOME_FILES){
+      if (prevActivityPage == HOME_MAPS) {
+        homePage = HOME_MAPS;
+        prevActivityPage = HOME_APPS;
+      } else {
+        homePage = HOME_APPS;
+      }
+    }
     else homePage=HOME_MAIN;
   } else if(!welcomeOpen) {
     if(activityEndConfirm) {
@@ -948,136 +1225,164 @@ static void saveHomeHeroPref() {
 }
 
 static void saveActivityConfig() {
-  cfg.maxSpeedKmh = runningMode ? cfg.maxSpeedRun : cfg.maxSpeedRide;
+  if (sportMode == SPORT_WALK) cfg.maxSpeedKmh = cfg.maxSpeedWalk;
+  else if (sportMode == SPORT_RUN) cfg.maxSpeedKmh = cfg.maxSpeedRun;
+  else cfg.maxSpeedKmh = cfg.maxSpeedRide;
   Preferences p;
   if (p.begin("cyclo", false)) {
     p.putFloat("maxSpdRide", cfg.maxSpeedRide);
     p.putFloat("maxSpdRun", cfg.maxSpeedRun);
+    p.putFloat("maxSpdWalk", cfg.maxSpeedWalk);
+    p.putUChar("sportMode", (uint8_t)sportMode);
     p.putInt("cntdownSec", cfg.countdownSec);
     p.putInt("tgtCalories", cfg.targetCalories);
     p.end();
   }
 }
 
+static void drawStepperPill(int y, CustomIcon icon, uint16_t iconCol,
+                            const String& valStr, const char* unitStr) {
+  uint16_t pillBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t btnBg  = darkTheme ? 0x2945 : 0xCE79;
+  display.fillRoundRect(8, y, 224, 54, 27, pillBg);
+  if (!darkTheme) display.drawRoundRect(8, y, 224, 54, 27, 0xD69A);
+
+  drawCustomIcon(display, 20, y + 15, iconCol, icon, 24, 24);
+  int vw = textWidth(valStr, 2);
+  label(52, y + 19, valStr, 2, uiFg());
+  label(52 + vw + 4, y + 22, unitStr, 1, uiMuted());
+
+  // Circular '-' and '+' buttons (R = 18)
+  display.fillCircle(166, y + 27, 18, btnBg);
+  centeredLabel(148, y + 19, 36, "-", 2, uiFg());
+  display.fillCircle(206, y + 27, 18, btnBg);
+  centeredLabel(188, y + 19, 36, "+", 2, uiFg());
+}
+
 static void drawActivitySettingsApp() {
-  statusBar();
+  statusBar(true, false);
+  display.fillRect(0, 28, DISP_W, 262, uiBg());
 
-  // Tile 1: Ride Max Speed (Gauge limit)
-  int y = 34;
-  card(6, y, 228, 42, uiCard());
-  drawBikeIcon(display, 16, y + 10, TEAL);
-  label(44, y + 6, "RIDE MAX SPEED", 1, uiFg());
-  label(44, y + 22, String((int)cfg.maxSpeedRide) + " KM/H (Gauge)", 1, uiMuted());
-  display.fillRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(152, y + 13, 30, "-", 2, uiFg());
-  display.fillRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(190, y + 13, 30, "+", 2, uiFg());
+  uint16_t idleBg = darkTheme ? 0x18C3 : 0xEF5D;
 
-  // Tile 2: Run Max Speed (Gauge limit)
-  y = 82;
-  card(6, y, 228, 42, uiCard());
-  drawCustomIcon(display, 16, y + 10, ORANGE, CustomIcon::runIcon);
-  label(44, y + 6, "RUN MAX SPEED", 1, uiFg());
-  label(44, y + 22, String((int)cfg.maxSpeedRun) + " KM/H (Gauge)", 1, uiMuted());
-  display.fillRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(152, y + 13, 30, "-", 2, uiFg());
-  display.fillRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(190, y + 13, 30, "+", 2, uiFg());
+  // Row 1 (y = 38, two 108x54, R = 27 pills): Active Sport & Start Countdown
+  {
+    uint16_t spBg = (sportMode == SPORT_WALK) ? (darkTheme ? 0x0940 : 0xD753)
+                  : ((sportMode == SPORT_RUN) ? (darkTheme ? 0x2100 : 0xFDE7) : (darkTheme ? 0x09A5 : 0xCFF7));
+    uint16_t spFg = (sportMode == SPORT_WALK) ? (darkTheme ? 0x2EC8 : 0x1B60)
+                  : ((sportMode == SPORT_RUN) ? (darkTheme ? ORANGE : 0xD400) : (darkTheme ? TEAL : 0x0395));
+    const char* badgeText = (sportMode == SPORT_WALK) ? "WALK" : ((sportMode == SPORT_RUN) ? "RUN" : "RIDE");
+    display.fillRoundRect(8, 38, 108, 54, 27, spBg);
+    if (!darkTheme) display.drawRoundRect(8, 38, 108, 54, 27, spFg);
+    int bw = 24 + 8 + textWidth(badgeText, 2);
+    int bx = 8 + (108 - bw) / 2;
+    drawCustomIcon(display, bx, 38 + 15, spFg, currentSportSmallIcon(), 24, 24);
+    label(bx + 32, 38 + 19, badgeText, 2, spFg);
 
-  // Tile 3: Sport Mode Toggle
-  y = 130;
-  card(6, y, 228, 42, uiCard());
-  drawCustomIcon(display, 16, y + 10, uiFg(), runningMode ? CustomIcon::runIcon : CustomIcon::bikeIcon);
-  label(44, y + 6, "ACTIVE SPORT", 1, uiFg());
-  label(44, y + 22, runningMode ? "Running Mode" : "Cycling Mode", 1, uiMuted());
-  display.fillRoundRect(152, y + 7, 68, 28, 14, runningMode ? ORANGE : TEAL);
-  centeredLabel(152, y + 14, 68, runningMode ? "RUN" : "RIDE", 1, 0xFFFF);
+    // Countdown Timer Pill (3S / 5S / 10S)
+    display.fillRoundRect(124, 38, 108, 54, 27, idleBg);
+    if (!darkTheme) display.drawRoundRect(124, 38, 108, 54, 27, 0xD69A);
+    String cdStr = String(cfg.countdownSec) + "S";
+    int cw = 18 + 8 + textWidth(cdStr, 2);
+    int cx = 124 + (108 - cw) / 2;
+    drawCustomIcon(display, cx, 38 + 18, 0xFA40, CustomIcon::historyIcon, 18, 18);
+    label(cx + 26, 38 + 19, cdStr, 2, uiFg());
+  }
 
-  // Tile 4: Countdown Timer (3s / 5s / 10s)
-  y = 178;
-  card(6, y, 228, 42, uiCard());
-  drawCustomIcon(display, 16, y + 10, 0xFA40, CustomIcon::routeMapIcon);
-  label(44, y + 6, "START COUNTDOWN", 1, uiFg());
-  label(44, y + 22, "Timer before activity starts", 1, uiMuted());
-  display.fillRoundRect(152, y + 7, 68, 28, 14, 0xFA40);
-  centeredLabel(152, y + 14, 68, String(cfg.countdownSec) + " SEC", 1, 0xFFFF);
+  // Row 2 (y = 100, 224x54, R = 27): Active Sport Max Speed Limit
+  {
+    int spdLimit = (sportMode == SPORT_WALK) ? (int)cfg.maxSpeedWalk
+                 : ((sportMode == SPORT_RUN) ? (int)cfg.maxSpeedRun : (int)cfg.maxSpeedRide);
+    uint16_t spdCol = (sportMode == SPORT_WALK) ? 0x2EC8 : ((sportMode == SPORT_RUN) ? ORANGE : TEAL);
+    drawStepperPill(100, CustomIcon::speedometerIcon, spdCol, String(spdLimit), "KM/H");
+  }
 
-  // Tile 5: Target Calories
-  y = 226;
-  card(6, y, 228, 42, uiCard());
-  drawCustomIcon(display, 16, y + 9, ORANGE, CustomIcon::caloriesIcon, 24, 24);
-  label(46, y + 6, "TARGET CALORIES", 1, uiFg());
-  label(46, y + 22, String(cfg.targetCalories) + " KCAL (Target)", 1, uiMuted());
-  display.fillRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(152, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(152, y + 13, 30, "-", 2, uiFg());
-  display.fillRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2124 : 0xCE79);
-  display.drawRoundRect(190, y + 7, 30, 28, 6, darkTheme ? 0x2945 : 0xB596);
-  centeredLabel(190, y + 13, 30, "+", 2, uiFg());
+  // Row 3 (y = 162, 224x54, R = 27): Target Calories
+  drawStepperPill(162, CustomIcon::caloriesIcon, ORANGE, String(cfg.targetCalories), "KCAL");
+
+  // Row 4 (y = 224, 224x54, R = 27): Auto-Pause Toggle Capsule
+  {
+    int y = 224;
+    uint16_t apBg = autoPauseEnabled ? (darkTheme ? 0x0940 : 0xD753) : idleBg;
+    uint16_t apFg = autoPauseEnabled ? (darkTheme ? 0x7FE0 : 0x2400) : uiMuted();
+    display.fillRoundRect(8, y, 224, 54, 27, apBg);
+    if (!darkTheme) display.drawRoundRect(8, y, 224, 54, 27, autoPauseEnabled ? apFg : 0xD69A);
+
+    display.fillRect(26, y + 19, 4, 16, apFg);
+    display.fillRect(33, y + 19, 4, 16, apFg);
+    label(52, y + (54 - textFont(2).cap) / 2, "AUTO PAUSE", 2, autoPauseEnabled ? apFg : uiFg());
+    drawToggleSwitch(168, y + 27, autoPauseEnabled);
+  }
+
+  drawGlobalNav();
 }
 
 static void tapActivitySettings(int x, int y) {
-  // Tile 1: Ride Max Speed (y=34..78)
-  if (y >= 34 && y < 78) {
-    if (x >= 140 && x < 184) {
-      cfg.maxSpeedRide = max(20.0f, cfg.maxSpeedRide - 5.0f);
+  // Row 1 (y = 38..94): Sport Mode (Left) | Countdown (Right)
+  if (y >= 38 && y < 94) {
+    if (x < 120) {
+      cycleSportMode();
+    } else {
+      if (cfg.countdownSec == 3) cfg.countdownSec = 5;
+      else if (cfg.countdownSec == 5) cfg.countdownSec = 10;
+      else cfg.countdownSec = 3;
+    }
+    saveActivityConfig();
+    uiRevision++;
+    return;
+  }
+
+  // Row 2 (y = 100..156): Active Sport Max Speed Stepper
+  if (y >= 100 && y < 156) {
+    if (x >= 142 && x < 186) {
+      if (sportMode == SPORT_WALK) cfg.maxSpeedWalk = max(4.0f, cfg.maxSpeedWalk - 1.0f);
+      else if (sportMode == SPORT_RUN) cfg.maxSpeedRun = max(10.0f, cfg.maxSpeedRun - 2.0f);
+      else cfg.maxSpeedRide = max(20.0f, cfg.maxSpeedRide - 5.0f);
       saveActivityConfig();
       uiRevision++;
-    } else if (x >= 184 && x < 232) {
-      cfg.maxSpeedRide = min(120.0f, cfg.maxSpeedRide + 5.0f);
+    } else if (x >= 186 && x <= 232) {
+      if (sportMode == SPORT_WALK) cfg.maxSpeedWalk = min(16.0f, cfg.maxSpeedWalk + 1.0f);
+      else if (sportMode == SPORT_RUN) cfg.maxSpeedRun = min(40.0f, cfg.maxSpeedRun + 2.0f);
+      else cfg.maxSpeedRide = min(120.0f, cfg.maxSpeedRide + 5.0f);
       saveActivityConfig();
       uiRevision++;
     }
     return;
   }
 
-  // Tile 2: Run Max Speed (y=82..126)
-  if (y >= 82 && y < 126) {
-    if (x >= 140 && x < 184) {
-      cfg.maxSpeedRun = max(10.0f, cfg.maxSpeedRun - 2.0f);
-      saveActivityConfig();
-      uiRevision++;
-    } else if (x >= 184 && x < 232) {
-      cfg.maxSpeedRun = min(40.0f, cfg.maxSpeedRun + 2.0f);
-      saveActivityConfig();
-      uiRevision++;
-    }
-    return;
-  }
-
-  // Tile 3: Active Sport Toggle (y=130..174)
-  if (y >= 130 && y < 174) {
-    runningMode = !runningMode;
-    saveActivityConfig();
-    uiRevision++;
-    return;
-  }
-
-  // Tile 4: Start Countdown Toggle (y=178..222)
-  if (y >= 178 && y < 222) {
-    if (cfg.countdownSec == 3) cfg.countdownSec = 5;
-    else if (cfg.countdownSec == 5) cfg.countdownSec = 10;
-    else cfg.countdownSec = 3;
-    saveActivityConfig();
-    uiRevision++;
-    return;
-  }
-
-  // Tile 5: Target Calories (y=226..270)
-  if (y >= 226 && y < 270) {
-    if (x >= 140 && x < 184) {
+  // Row 3 (y = 162..218): Target Calories Stepper
+  if (y >= 162 && y < 218) {
+    if (x >= 142 && x < 186) {
       cfg.targetCalories = max(200, cfg.targetCalories - 100);
       saveActivityConfig();
       uiRevision++;
-    } else if (x >= 184 && x < 232) {
+    } else if (x >= 186 && x <= 232) {
       cfg.targetCalories = min(5000, cfg.targetCalories + 100);
       saveActivityConfig();
       uiRevision++;
     }
+    return;
+  }
+
+  // Row 4 (y = 224..280): Auto-Pause Toggle
+  if (y >= 224 && y < 280) {
+    autoPauseEnabled = !autoPauseEnabled;
+    Preferences p;
+    if (p.begin("cyclo", false)) {
+      p.putBool("autoPause", autoPauseEnabled);
+      p.end();
+    }
+    if (!autoPauseEnabled && autoPaused) {
+      autoPaused = false;
+      if (autoPauseStartMs > 0) {
+        rideStartMs += (millis() - autoPauseStartMs);
+        autoPauseStartMs = 0;
+      }
+      nearZeroSpeedStartMs = 0;
+      autoResumeMovementStartMs = 0;
+      autoPauseAnchorLat = autoPauseAnchorLon = 0.0f;
+    }
+    uiRevision++;
     return;
   }
 }
@@ -1100,15 +1405,30 @@ static void drawLevelApp() {
   statusBar(true, false);
   display.fillRect(0, 28, 240, 262, uiBg());
 
-  const int cx = 120, cy = 133;
-  const int rOuter = 89;
+  const int cx = 120, cy = 120;
+  const int rOuter = 88;
 
   // Outer circular dial boundary (matching compass & radar dials)
   display.drawCircle(cx, cy, rOuter, uiFg());
 
   // Subtle concentric guide rings
-  display.drawCircle(cx, cy, 60, darkTheme ? 0x2945 : 0xD69A);
-  display.drawCircle(cx, cy, 32, darkTheme ? 0x2945 : 0xD69A);
+  display.drawCircle(cx, cy, 58, darkTheme ? 0x2945 : 0xD69A);
+  display.drawCircle(cx, cy, 30, darkTheme ? 0x2945 : 0xD69A);
+
+  if (!imu.isReady()) {
+    display.fillCircle(cx, cy, 14, darkTheme ? 0x18C3 : 0xE71C);
+    display.drawCircle(cx, cy, 14, uiMuted());
+    display.drawFastHLine(cx - 20, cy, 41, uiMuted());
+    display.drawFastVLine(cx, cy - 20, 41, uiMuted());
+    centeredLabel(0, 152, DISP_W, "IMU N/A", 1, uiMuted());
+    int ySub = 228, yText = 246;
+    centeredLabel(20, ySub, 90, "PITCH", 1, uiMuted());
+    centeredLabel(130, ySub, 90, "GRADE", 1, uiMuted());
+    centeredLabel(20, yText, 90, "--", 4, uiMuted());
+    centeredLabel(130, yText, 90, "--", 4, uiMuted());
+    drawGlobalNav();
+    return;
+  }
 
   // Live IMU tilt data
   float pitch = imu.pitchDeg;
@@ -1145,7 +1465,7 @@ static void drawLevelApp() {
   }
 
   static float s_bubbleX = 120.0f;
-  static float s_bubbleY = 133.0f;
+  static float s_bubbleY = 120.0f;
   static bool s_bubbleInit = false;
 
   float targetBx = isLevel ? (float)cx : ((float)cx + targetDx);
@@ -1198,13 +1518,14 @@ static void drawLevelApp() {
   const int spacing = 24;
   int totalW = wDeg + degCircleW + spacing + wPct;
   int startX = (DISP_W - totalW) / 2;
-  int yText = 241;
+  int ySub = 228;
+  int yText = 246;
 
   // Subtitles
   int degMidX = startX + (wDeg + degCircleW) / 2;
   int pctMidX = startX + wDeg + degCircleW + spacing + wPct / 2;
-  label(degMidX - textWidth("PITCH", 1) / 2, 226, "PITCH", 1, uiMuted());
-  label(pctMidX - textWidth("GRADE", 1) / 2, 226, "GRADE", 1, uiMuted());
+  label(degMidX - textWidth("PITCH", 1) / 2, ySub, "PITCH", 1, uiMuted());
+  label(pctMidX - textWidth("GRADE", 1) / 2, ySub, "GRADE", 1, uiMuted());
 
   // Degree number
   label(startX, yText, degValStr, 4, numColor);
@@ -1230,9 +1551,9 @@ static void drawCompassApp() {
   statusBar(true, false);
   display.fillRect(0, 28, 240, 262, uiBg());
 
-  const int cx = 120, cy = 133;
-  const int rOuter = 89;
-  const int rDial = 69;
+  const int cx = 120, cy = 120;
+  const int rOuter = 88;
+  const int rDial = 68;
 
   // Current heading with spring-damped physical animation
   static float s_smoothCompassH = 0.0f;
@@ -1243,7 +1564,27 @@ static void drawCompassApp() {
   float dtCompass = (s_lastCompassFrameMs > 0) ? constrain((nowCompassMs - s_lastCompassFrameMs) * 0.001f, 0.001f, 0.05f) : 0.016f;
   s_lastCompassFrameMs = nowCompassMs;
 
-  float rawH = (compass.ready && isfinite(compass.heading)) ? compass.heading : (ride.gpsFixed ? (float)ride.heading : 0.0f);
+  bool hasCompassH = (compass.ready && isfinite(compass.heading));
+  bool headingValid = hasCompassH || (ride.gpsFixed && isfinite(s_fusedHeading));
+  float rawH = hasCompassH ? compass.heading : (ride.gpsFixed ? (float)ride.heading : 0.0f);
+  if (!headingValid) {
+    display.drawCircle(cx, cy, rOuter, uiFg());
+    uint16_t hubDiscColor = darkTheme ? 0x2945 : 0xD69A;
+    display.fillCircle(cx, cy, 14, hubDiscColor);
+    display.drawCircle(cx, cy, 22, uiMuted());
+    display.drawFastHLine(cx - 22, cy, 45, uiMuted());
+    display.drawFastVLine(cx, cy - 22, 45, uiMuted());
+    centeredLabel(0, 152, DISP_W, "COMPASS N/A", 1, uiMuted());
+    bool altValid = altitudeAvailable();
+    String altValStr = altValid ? (String((int)lroundf(ride.altM)) + "m") : "--m";
+    int ySub = 228, yText = 246;
+    centeredLabel(20, ySub, 90, "HEADING \xE2\x80\xA2 N/A", 1, uiMuted());
+    centeredLabel(130, ySub, 90, "ALTITUDE", 1, uiMuted());
+    centeredLabel(20, yText, 90, "--", 4, uiMuted());
+    centeredLabel(130, yText, 90, altValStr, 4, altValid ? uiFg() : uiMuted());
+    drawGlobalNav();
+    return;
+  }
   if (!s_compassInit) {
     s_smoothCompassH = rawH;
     s_compassVelocity = 0.0f;
@@ -1284,27 +1625,27 @@ static void drawCompassApp() {
   int deg = (int)lroundf(fmodf(h + 360.0f, 360.0f)) % 360;
   bool isNorth = (deg >= 338 || deg <= 22);
 
-  // Outer circular dial boundary (Frame 35)
+  // Outer circular dial boundary (matching radar & level dials: R=88, Center=(120, 120))
   display.drawCircle(cx, cy, rOuter, uiFg());
 
   // Fixed solid red up-headed needle pointing to 12 o'clock
-  // Vertex 1: Tip at (cx, 80)
-  // Vertex 2: Base left at (cx - 10, 111)
-  // Vertex 3: Base right at (cx + 10, 111)
-  display.fillTriangle(cx, 80, cx - 10, 111, cx + 10, 111, 0xF800);
+  // Vertex 1: Tip at (cx, 67)
+  // Vertex 2: Base left at (cx - 10, 98)
+  // Vertex 3: Base right at (cx + 10, 98)
+  display.fillTriangle(cx, 67, cx - 10, 98, cx + 10, 98, 0xF800);
 
   // Reticle / Hub at center
   // 1. Center disc (radius 14): red accented #2D0000 when headed North, or dark gray/light gray otherwise
   uint16_t hubDiscColor = isNorth ? (darkTheme ? 0x2800 : 0xFDB8) : (darkTheme ? 0x2945 : 0xD69A);
   display.fillCircle(cx, cy, 14, hubDiscColor);
 
-  // 2. Inner ring outline (radius 23): red accented when headed North, uiFg() otherwise
+  // 2. Inner ring outline (radius 22): red accented when headed North, uiFg() otherwise
   uint16_t reticleColor = isNorth ? 0xF800 : uiFg();
-  display.drawCircle(cx, cy, 23, reticleColor);
+  display.drawCircle(cx, cy, 22, reticleColor);
 
   // 3. Crosshair lines extending across the inner ring: red accented when headed North, uiFg() otherwise
-  display.drawFastHLine(cx - 23, cy, 47, reticleColor);
-  display.drawFastVLine(cx, cy - 23, 47, reticleColor);
+  display.drawFastHLine(cx - 22, cy, 45, reticleColor);
+  display.drawFastVLine(cx, cy - 22, 45, reticleColor);
 
   // Rotating Dial with 12 Steppings (4 Cardinals + 2 Intermediate dots between each)
   // Stepping angle d in degrees: 0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330
@@ -1338,28 +1679,42 @@ static void drawCompassApp() {
     }
   }
 
-  // Large heading readout at bottom (Frame 35: e.g. "346°N")
-  // deg already computed above
+  // Dual Metric Readout: Heading on Left, Altitude on Right (matching Level Page styling & positioning)
   const char* card = getCardinalDirection(deg);
-  String degStr = String(deg);
-  int wNum = textWidth(degStr, 4);
-  int wCard = textWidth(card, 4);
-  const int degSymbolWidth = 14;
-  int totalW = wNum + degSymbolWidth + wCard;
+  String degValStr = String(deg);
+  bool altValid = altitudeAvailable();
+  int altVal = altValid ? (int)lroundf(ride.altM) : 0;
+  String altValStr = altValid ? (String(altVal) + "m") : "--m";
+
+  uint16_t numColor = isNorth ? 0xF800 : uiFg();
+
+  int wDeg = textWidth(degValStr, 4);
+  const int degCircleW = 12;
+  int wAlt = textWidth(altValStr, 4);
+  const int spacing = 24;
+  int totalW = wDeg + degCircleW + spacing + wAlt;
   int startX = (DISP_W - totalW) / 2;
-  int yText = 241;
+  int ySub = 228;
+  int yText = 246;
 
-  // Numerical heading
-  label(startX, yText, degStr, 4, uiFg());
+  // Subtitles at ySub = 228 (font 1, uiMuted, centered above each metric)
+  String headingSub = String("HEADING \xE2\x80\xA2 ") + card;
+  int degMidX = startX + (wDeg + degCircleW) / 2;
+  int altMidX = startX + wDeg + degCircleW + spacing + wAlt / 2;
+  label(degMidX - textWidth(headingSub, 1) / 2, ySub, headingSub, 1, uiMuted());
+  label(altMidX - textWidth("ALTITUDE", 1) / 2, ySub, "ALTITUDE", 1, uiMuted());
 
-  // Degree symbol: clean 2-pixel hollow circle at the top-right of the number
-  int degCx = startX + wNum + 6;
-  int degCy = yText + 6;
-  display.drawCircle(degCx, degCy, 3, uiFg());
-  display.drawCircle(degCx, degCy, 4, uiFg());
+  // Heading degree number (font 4) at yText = 246
+  label(startX, yText, degValStr, 4, numColor);
 
-  // Cardinal direction text
-  label(startX + wNum + degSymbolWidth, yText, card, 4, uiFg());
+  // Degree symbol: 2-pixel hollow circle at top-right
+  int degSymX = startX + wDeg + 5;
+  int degSymY = yText + 6;
+  display.drawCircle(degSymX, degSymY, 3, numColor);
+  display.drawCircle(degSymX, degSymY, 4, numColor);
+
+  // Altitude number in meters (font 4) at yText = 246
+  label(startX + wDeg + degCircleW + spacing, yText, altValStr, 4, numColor);
 
   // Redraw global navigation bar
   drawGlobalNav();
@@ -1390,13 +1745,13 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
 
   int maxDistU = (int)(180.0f / pxPerUnit) + 120;
 
-  auto projectTilePoint = [&](int du, int dv, int &outX, int &outY) {
-    outX = cardCenterX + (int)lroundf(du * cosP + dv * sinP);
-    outY = cardCenterY + (int)lroundf(-du * sinP + dv * cosP);
+  auto projectTilePointF = [&](int du, int dv, float &outX, float &outY) {
+    outX = (float)cardCenterX + (float)du * cosP + (float)dv * sinP;
+    outY = (float)cardCenterY - (float)du * sinP + (float)dv * cosP;
   };
 
-  static int s_viewerPolyX[256];
-  static int s_viewerPolyY[256];
+  static float s_viewerPolyX[256];
+  static float s_viewerPolyY[256];
 
   const uint16_t parkFill    = darkTheme ? 0x1A44 : 0xC673;
   const uint16_t parkBorder  = darkTheme ? 0x1222 : 0xAE30;
@@ -1406,103 +1761,6 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
   const uint16_t roadFill    = darkTheme ? 0x52AA : 0xFFFF;
 
   uint16_t* fb = display.getBuffer();
-
-  auto clipAndDrawLine = [&](int x0, int y0, int x1, int y1, uint16_t color, int width) {
-    if ((x0 < clipX1 && x1 < clipX1) || (x0 > clipX2 && x1 > clipX2) ||
-        (y0 < clipY1 && y1 < clipY1) || (y0 > clipY2 && y1 > clipY2)) return;
-
-    auto getCode = [&](int x, int y) -> uint8_t {
-      uint8_t code = 0;
-      if (x < clipX1) code |= 1;
-      else if (x > clipX2) code |= 2;
-      if (y < clipY1) code |= 4;
-      else if (y > clipY2) code |= 8;
-      return code;
-    };
-    uint8_t c0 = getCode(x0, y0), c1 = getCode(x1, y1);
-    while (true) {
-      if (!(c0 | c1)) {
-        x0 = constrain(x0, clipX1, clipX2);
-        x1 = constrain(x1, clipX1, clipX2);
-        y0 = constrain(y0, clipY1, clipY2);
-        y1 = constrain(y1, clipY1, clipY2);
-        if (fb) {
-          if (width <= 1) {
-            int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-            int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-            int err = dx + dy;
-            while (true) {
-              fb[y0 * 240 + x0] = color;
-              if (x0 == x1 && y0 == y1) break;
-              int e2 = 2 * err;
-              if (e2 >= dy) { err += dy; x0 += sx; }
-              if (e2 <= dx) { err += dx; y0 += sy; }
-            }
-          } else {
-            int dx = abs(x1 - x0);
-            int dy = abs(y1 - y0);
-            int h = width / 2;
-            if (dx >= dy) {
-              for (int k = -h; k <= width - 1 - h; k++) {
-                int ly0 = y0 + k, ly1 = y1 + k;
-                if (ly0 < clipY1 || ly0 > clipY2 || ly1 < clipY1 || ly1 > clipY2) continue;
-                int curX0 = x0, curY0 = ly0, curX1 = x1, curY1 = ly1;
-                int ldx = abs(curX1 - curX0), lsx = curX0 < curX1 ? 1 : -1;
-                int ldy = -abs(curY1 - curY0), lsy = curY0 < curY1 ? 1 : -1;
-                int lerr = ldx + ldy;
-                while (true) {
-                  fb[curY0 * 240 + curX0] = color;
-                  if (curX0 == curX1 && curY0 == curY1) break;
-                  int le2 = 2 * lerr;
-                  if (le2 >= ldy) { lerr += ldy; curX0 += lsx; }
-                  if (le2 <= ldx) { lerr += ldx; curY0 += lsy; }
-                }
-              }
-            } else {
-              for (int k = -h; k <= width - 1 - h; k++) {
-                int lx0 = x0 + k, lx1 = x1 + k;
-                if (lx0 < clipX1 || lx0 > clipX2 || lx1 < clipX1 || lx1 > clipX2) continue;
-                int curX0 = lx0, curY0 = y0, curX1 = lx1, curY1 = y1;
-                int ldx = abs(curX1 - curX0), lsx = curX0 < curX1 ? 1 : -1;
-                int ldy = -abs(curY1 - curY0), lsy = curY0 < curY1 ? 1 : -1;
-                int lerr = ldx + ldy;
-                while (true) {
-                  fb[curY0 * 240 + curX0] = color;
-                  if (curX0 == curX1 && curY0 == curY1) break;
-                  int le2 = 2 * lerr;
-                  if (le2 >= ldy) { lerr += ldy; curX0 += lsx; }
-                  if (le2 <= ldx) { lerr += ldx; curY0 += lsy; }
-                }
-              }
-            }
-          }
-        } else {
-          display.drawLine(x0, y0, x1, y1, color);
-        }
-        return;
-      } else if (c0 & c1) {
-        return;
-      } else {
-        int x, y;
-        uint8_t cOut = c0 ? c0 : c1;
-        if (cOut & 8) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY2 - y0) / (y1 - y0))) : x0;
-          y = clipY2;
-        } else if (cOut & 4) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY1 - y0) / (y1 - y0))) : x0;
-          y = clipY1;
-        } else if (cOut & 2) {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX2 - x0) / (x1 - x0))) : y0;
-          x = clipX2;
-        } else {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX1 - x0) / (x1 - x0))) : y0;
-          x = clipX1;
-        }
-        if (cOut == c0) { x0 = x; y0 = y; c0 = getCode(x0, y0); }
-        else { x1 = x; y1 = y; c1 = getCode(x1, y1); }
-      }
-    }
-  };
 
   // PASS 1: FILLED POLYGONS (Parks & Water)
   for (int s = 0; s < MapTileCache::CACHE_SIZE; s++) {
@@ -1547,18 +1805,18 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
       bool isClosed = (cnt >= 3 && abs(pts[off].u - pts[off + cnt - 1].u) <= 35 &&
                                    abs(pts[off].v - pts[off + cnt - 1].v) <= 35);
       for (uint8_t k = 0; k < cnt; k++) {
-        projectTilePoint(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, s_viewerPolyX[k], s_viewerPolyY[k]);
+        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, s_viewerPolyX[k], s_viewerPolyY[k]);
       }
       if (ft == FEAT_PARK || isClosed) {
         uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
         uint16_t bCol = (ft == FEAT_PARK) ? parkBorder : waterBorder;
-        fillPolygon(s_viewerPolyX, s_viewerPolyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2);
+        mapFillPolygonAA(s_viewerPolyX, s_viewerPolyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb);
         for (uint8_t k = 1; k < cnt; k++) {
-          clipAndDrawLine(s_viewerPolyX[k - 1], s_viewerPolyY[k - 1], s_viewerPolyX[k], s_viewerPolyY[k], bCol, 1);
+          mapRenderLineAA(s_viewerPolyX[k - 1], s_viewerPolyY[k - 1], s_viewerPolyX[k], s_viewerPolyY[k], bCol, 1, clipX1, clipY1, clipX2, clipY2, fb);
         }
       } else {
         for (uint8_t k = 1; k < cnt; k++) {
-          clipAndDrawLine(s_viewerPolyX[k - 1], s_viewerPolyY[k - 1], s_viewerPolyX[k], s_viewerPolyY[k], waterFill, 3);
+          mapRenderLineAA(s_viewerPolyX[k - 1], s_viewerPolyY[k - 1], s_viewerPolyX[k], s_viewerPolyY[k], waterFill, 3, clipX1, clipY1, clipX2, clipY2, fb);
         }
       }
     }
@@ -1570,11 +1828,6 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
   int majorCasingW = (scale >= 0.8f) ? 7 : (scale >= 0.45f) ? 5 : (scale >= 0.25f) ? 4 : 3;
   int majorFillW   = (scale >= 0.8f) ? 5 : (scale >= 0.45f) ? 3 : (scale >= 0.25f) ? 2 : 1;
 
-  struct ProjectedSeg {
-    int16_t x0, y0, x1, y1;
-    uint8_t fillW;
-  };
-  static ProjectedSeg s_roadFills[384];
   int roadFillCount = 0;
 
   // 2A. Road Casings (and cache visible segments for Fill Pass)
@@ -1614,18 +1867,18 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
       int wCasing = isMajor ? majorCasingW : minorCasingW;
       int wFill   = isMajor ? majorFillW : minorFillW;
 
-      int sx0, sy0;
-      projectTilePoint(p0X, p0Y, sx0, sy0);
+      float sx0, sy0;
+      projectTilePointF(p0X, p0Y, sx0, sy0);
       for (uint8_t k = 1; k < cnt; k++) {
         if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-          projectTilePoint(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx0, sy0);
+          projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx0, sy0);
           continue;
         }
-        int sx1, sy1;
-        projectTilePoint(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx1, sy1);
-        clipAndDrawLine(sx0, sy0, sx1, sy1, roadCasing, wCasing);
+        float sx1, sy1;
+        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx1, sy1);
+        mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, wCasing, clipX1, clipY1, clipX2, clipY2, fb);
         if (roadFillCount < 384) {
-          s_roadFills[roadFillCount++] = {(int16_t)sx0, (int16_t)sy0, (int16_t)sx1, (int16_t)sy1, (uint8_t)wFill};
+          s_sharedRoadFills[roadFillCount++] = {sx0, sy0, sx1, sy1, (uint8_t)wFill};
         }
         sx0 = sx1;
         sy0 = sy1;
@@ -1635,13 +1888,70 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
 
   // 2B. Road Inner Fills (instant re-stroke from cached screen segments)
   for (int i = 0; i < roadFillCount; i++) {
-    clipAndDrawLine(s_roadFills[i].x0, s_roadFills[i].y0,
-                    s_roadFills[i].x1, s_roadFills[i].y1,
-                    roadFill, s_roadFills[i].fillW);
+    mapRenderLineAA(s_sharedRoadFills[i].x0, s_sharedRoadFills[i].y0,
+                    s_sharedRoadFills[i].x1, s_sharedRoadFills[i].y1,
+                    roadFill, s_sharedRoadFills[i].fillW, clipX1, clipY1, clipX2, clipY2, fb);
   }
 }
 
+static inline void projectViewerPoint(double lat, double lon, int& outX, int& outY,
+                                      double centerLat, double centerLon,
+                                      int cardCenterX, int cardCenterY,
+                                      float scale, float cosA, float sinA, double latRad) {
+  double dLatM = (lat - centerLat) * 111320.0;
+  double dLonM = (lon - centerLon) * (111320.0 * cos(latRad));
+  float unrotX = (float)(dLonM * scale);
+  float unrotY = -(float)(dLatM * scale);
+  outX = cardCenterX + (int)lroundf(unrotX * cosA + unrotY * sinA);
+  outY = cardCenterY + (int)lroundf(-unrotX * sinA + unrotY * cosA);
+}
+
+static inline void projectViewerPointF(double lat, double lon, float& outX, float& outY,
+                                       double centerLat, double centerLon,
+                                       int cardCenterX, int cardCenterY,
+                                       float scale, float cosA, float sinA, double latRad) {
+  double dLatM = (lat - centerLat) * 111320.0;
+  double dLonM = (lon - centerLon) * (111320.0 * cos(latRad));
+  float unrotX = (float)(dLonM * scale);
+  float unrotY = -(float)(dLatM * scale);
+  outX = (float)cardCenterX + unrotX * cosA + unrotY * sinA;
+  outY = (float)cardCenterY - unrotX * sinA + unrotY * cosA;
+}
+
+static void drawMapOptionsScreen() {
+  statusBar();
+  display.fillRect(0, 30, 240, 260, uiBg());
+
+  // Frame 402335: 4 Rounded Capsules (x=8, w=224, h=52, r=26)
+  // 1. Load GPX File (y=42..94)
+  display.fillRoundRect(8, 42, 224, 52, 26, uiCard());
+  display.drawRoundRect(8, 42, 224, 52, 26, darkTheme ? 0x2945 : 0xD6BA);
+  centeredLabel(8, 60, 224, "Load GPX File", 2, 0xFFFF);
+
+  // 2. Past Routes (y=104..156, Orange text #FF5722 / 0xFA80)
+  display.fillRoundRect(8, 104, 224, 52, 26, darkTheme ? 0x2100 : uiCard());
+  display.drawRoundRect(8, 104, 224, 52, 26, darkTheme ? 0x5180 : 0xFA80);
+  centeredLabel(8, 122, 224, "Past Routes", 2, 0xFA80);
+
+  // 3. Search Coords (y=166..218)
+  display.fillRoundRect(8, 166, 224, 52, 26, uiCard());
+  display.drawRoundRect(8, 166, 224, 52, 26, darkTheme ? 0x2945 : 0xD6BA);
+  centeredLabel(8, 184, 224, "Search Coords", 2, 0xFFFF);
+
+  // 4. Cancel (y=228..280, Red text #FF3B30 / 0xF9A4)
+  display.fillRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x2840 : uiCard());
+  display.drawRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x6182 : 0xF9A4);
+  centeredLabel(8, 246, 224, "Cancel", 2, 0xF9A4);
+
+  display.fillRect(0, 290, 240, 30, uiBg());
+  drawGlobalNav();
+}
+
 static void drawMapViewerApp() {
+  if (mapOptionsOpen) {
+    drawMapOptionsScreen();
+    return;
+  }
   statusBar(true, false);
   uint16_t terrainBg = darkTheme ? 0x18E3 : 0xF79D;
   display.fillRect(0, 28, 240, 262, terrainBg);
@@ -1656,98 +1966,193 @@ static void drawMapViewerApp() {
   // Level 4: 0.85 (Max Zoom, ~280 m across)
   float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
 
+  bool hasUserGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0);
+  double userLat = hasUserGps ? ride.lat : 0.0;
+  double userLon = hasUserGps ? ride.lon : 0.0;
+
   double centerLat = mapViewerLat;
   double centerLon = mapViewerLon;
+  if (AsyncNavRouting::instance().isNavigating() && hasUserGps) {
+    centerLat = userLat;
+    centerLon = userLon;
+    mapViewerLat = centerLat;
+    mapViewerLon = centerLon;
+    if (mapViewerZoom < 2) mapViewerZoom = 3;
+  } else if (centerLat == 0.0 && centerLon == 0.0) {
+    if (hasUserGps) {
+      centerLat = mapViewerLat = userLat;
+      centerLon = mapViewerLon = userLon;
+    } else if (routeLen > 0) {
+      centerLat = mapViewerLat = route[0].lat;
+      centerLon = mapViewerLon = route[0].lon;
+    } else if (mapHasDest && mapDestLat != 0.0) {
+      centerLat = mapViewerLat = mapDestLat;
+      centerLon = mapViewerLon = mapDestLon;
+    }
+  }
 
+  bool hasViewportCenter = (centerLat != 0.0 || centerLon != 0.0);
   float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
   float markerHeading = activityMapNorthUp ? s_fusedHeading : 0.0f;
   float compassH = activityMapNorthUp ? 0.0f : fmodf(360.0f - s_fusedHeading + 360.0f, 360.0f);
 
-  renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
+  if (hasViewportCenter && mapViewerZoom > 1) {
+    renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
+  } else if (!hasViewportCenter) {
+    centeredLabel(0, 140, DISP_W, "NO GPS FIX", 2, uiFg());
+    centeredLabel(0, 166, DISP_W, "Wait for fix or search coords", 1, uiMuted());
+  }
 
-  double userLat = (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) ? ride.lat : 22.5726;
-  double userLon = (ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) ? ride.lon : 88.4258;
-  bool mapPannedAway = (fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001);
+  bool mapPannedAway = hasViewportCenter && (!hasUserGps || fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001);
 
   float rad = radians(rotHeading);
   float cosA = cosf(rad);
   float sinA = sinf(rad);
   double latRad = centerLat * (PI / 180.0);
 
-  // 1. Destination Pin and Top-Left Pill
-  if (mapHasDest) {
-    // Project destination pin relative to current map center
-    double dDestLatM = (mapDestLat - centerLat) * 111320.0;
-    double dDestLonM = (mapDestLon - centerLon) * (111320.0 * cos(latRad));
-    float unrotDestX = (float)(dDestLonM * scale);
-    float unrotDestY = -(float)(dDestLatM * scale);
-    int pinScreenX = cardCenterX + (int)lroundf(unrotDestX * cosA + unrotDestY * sinA);
-    int pinScreenY = cardCenterY + (int)lroundf(-unrotDestX * sinA + unrotDestY * cosA);
+  // 1. Draw Super-imposed Vector Route Polyline (Dual-color: Strava orange behind, Electric blue ahead)
+  if (routeLen > 1) {
+    uint16_t* fb = display.getBuffer();
+    float sx0, sy0;
+    projectViewerPointF(route[0].lat, route[0].lon, sx0, sy0, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+    if (AsyncNavRouting::instance().isNavigating() && nav.routeIndex > 0) {
+      mapFillCircleAA(fb, sx0, sy0, 4.0f, 0xFA40, clipX1, clipY1, clipX2, clipY2);
+    }
+    for (int i = 1; i < routeLen; i++) {
+      float sx1, sy1;
+      projectViewerPointF(route[i].lat, route[i].lon, sx1, sy1, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+      uint16_t segCol = 0x05BF; // Bright Map Nav Guide Blue
+      if (AsyncNavRouting::instance().isNavigating() && nav.routeIndex > 0) {
+        segCol = (i <= nav.routeIndex) ? 0xFA40 : 0x05BF; // Strava Orange behind, Bright Blue ahead
+      }
+      mapRenderLineAA(sx0, sy0, sx1, sy1, segCol, 4, clipX1, clipY1, clipX2, clipY2, fb);
+      sx0 = sx1;
+      sy0 = sy1;
+    }
+  }
 
+  // 2. Destination Pin (Frame 402333: Red pin with blue center dot)
+  if (mapHasDest) {
+    int pinScreenX, pinScreenY;
+    projectViewerPoint(mapDestLat, mapDestLon, pinScreenX, pinScreenY, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
     if (pinScreenX >= -30 && pinScreenX <= 270 && pinScreenY >= 0 && pinScreenY <= 320) {
       display.drawBitmap(pinScreenX - 14, pinScreenY - 34, destPinMask28x35, 28, 35, 0xF9A4);
+      display.fillCircle(pinScreenX, pinScreenY - 22, 4, 0x05BF);
     }
+  }
 
-    // Red Distance Pill at top-left (x=8, y=37, w=96, h=32, r=16)
-    display.fillRoundRect(8, 37, 96, 32, 16, 0xF9A4);
-    String distStr = "600m";
-    if (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) {
-      double dLat = (mapDestLat - ride.lat) * (PI / 180.0);
-      double dLon = (mapDestLon - ride.lon) * (PI / 180.0);
-      double lat1 = ride.lat * (PI / 180.0);
-      double lat2 = mapDestLat * (PI / 180.0);
-      double a = sin(dLat / 2.0) * sin(dLat / 2.0) +
-                 cos(lat1) * cos(lat2) * sin(dLon / 2.0) * sin(dLon / 2.0);
-      double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
-      float distM = (float)(6371000.0 * c);
-      distStr = (distM < 1000.0f) ? (String((int)lroundf(distM)) + "m") : (String(distM / 1000.0f, 1) + "km");
+  // 3. User self-location puck: projected only when real GPS fix exists
+  if (hasUserGps && hasViewportCenter) {
+    int userScreenX, userScreenY;
+    projectViewerPoint(userLat, userLon, userScreenX, userScreenY, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+    if (userScreenX >= -25 && userScreenX <= 265 && userScreenY >= 5 && userScreenY <= 315) {
+      drawSelfLocPuck(display, userScreenX, userScreenY, markerHeading, 0.75f);
     }
+  }
+
+  // 4. Top-Left Pill: Live remaining distance left to destination (Frame 402334)
+  if (mapHasDest || routeLen > 1) {
+    display.fillRoundRect(8, 36, 96, 34, 17, 0xF9A4);
+    float remDistM = -1.0f;
+    if (AsyncNavRouting::instance().isNavigating() && nav.remainDistKm > 0.0f) {
+      remDistM = nav.remainDistKm * 1000.0f;
+    } else if (AsyncNavRouting::instance().getRoadDistanceM() > 0.0f) {
+      remDistM = AsyncNavRouting::instance().getRoadDistanceM();
+    } else if (hasUserGps) {
+      remDistM = haversineKm(ride.lat, ride.lon, mapDestLat, mapDestLon) * 1000.0f;
+    }
+    String distStr = (remDistM < 0.0f) ? String("--") : ((remDistM < 1000.0f) ? (String((int)lroundf(remDistM)) + "m") : (String(remDistM / 1000.0f, 1) + "km"));
     centeredLabel(8, 45, 96, distStr, 2, 0xFFFF);
   } else if (mapPannedAway) {
-    // Drop Pin Pill at top-left (x=8, y=37, w=96, h=32, r=16)
-    display.fillRoundRect(8, 37, 96, 32, 16, 0xF9A4);
+    // Drop Pin Pill at top-left (x=8, y=36, w=96, h=34, r=17, gutter = 8px left, 8px top)
+    display.fillRoundRect(8, 36, 96, 34, 17, 0xF9A4);
     centeredLabel(8, 48, 96, "Drop Pin", 1, 0xFFFF);
   }
 
-  // 2. User self-location puck: projected relative to map center
-  double dUserLatM = (userLat - centerLat) * 111320.0;
-  double dUserLonM = (userLon - centerLon) * (111320.0 * cos(latRad));
-  float unrotUserX = (float)(dUserLonM * scale);
-  float unrotUserY = -(float)(dUserLatM * scale);
-  int userScreenX = cardCenterX + (int)lroundf(unrotUserX * cosA + unrotUserY * sinA);
-  int userScreenY = cardCenterY + (int)lroundf(-unrotUserX * sinA + unrotUserY * cosA);
+  // 5. Floating Circular Controls (All synchronized to Height = 34px, Radius = 17px)
+  // Top-Right: Zoom In [+] at (215, 53), r=17 (gutter = 8px right, 8px top)
+  display.fillCircle(215, 53, 17, uiCard());
+  display.drawCircle(215, 53, 17, darkTheme ? 0x39E7 : 0xC618);
+  display.drawFastHLine(210, 53, 11, uiFg());
+  display.drawFastHLine(210, 54, 11, uiFg());
+  display.drawFastVLine(215, 48, 11, uiFg());
+  display.drawFastVLine(214, 48, 11, uiFg());
 
-  if (userScreenX >= -25 && userScreenX <= 265 && userScreenY >= 5 && userScreenY <= 315) {
-    drawSelfLocPuck(display, userScreenX, userScreenY, markerHeading, 0.75f);
+  // Top-Right: Zoom Out [-] at (215, 93), r=17
+  display.fillCircle(215, 93, 17, uiCard());
+  display.drawCircle(215, 93, 17, darkTheme ? 0x39E7 : 0xC618);
+  display.drawFastHLine(210, 93, 11, uiFg());
+  display.drawFastHLine(210, 94, 11, uiFg());
+
+  // Top-Right: Compass Button at (215, 133), r=17
+  drawCompassCoin(display, 215, 133, compassH, 17);
+
+  // Bottom-Left: Search Button at (25, 265), r=17 (gutter = 8px left, 8px bottom from navbar at y=290)
+  display.fillCircle(25, 265, 17, uiCard());
+  display.drawCircle(25, 265, 17, darkTheme ? 0x39E7 : 0xC618);
+  display.drawBitmap(17, 257, searchIconMask16x16, 16, 16, uiFg());
+
+  // Bottom-Right: Snap to my location at (215, 265), r=17 (gutter = 8px right, 8px bottom from navbar at y=290)
+  display.fillCircle(215, 265, 17, 0x335F);
+  display.drawCircle(215, 265, 17, 0x541F);
+  drawVectorReticle(display, 215, 265, 0xFFFF);
+
+  // 6. Bottom Action / TBT Pill (between Search at x=25 and Snap at x=215)
+  // Button at x=49..191 (w=142, h=34, r=17), centered at y=265 (y=248..282, gutter=8px to bottom nav)
+  bool showError = (AsyncNavRouting::instance().getNetworkState() == NET_FAILED && millis() < AsyncNavRouting::instance().getErrorExpiryMs());
+
+  if (AsyncNavRouting::instance().isFetchingRoute() || showError) {
+    uint16_t pillBg = showError ? 0xF9A4 : 0x335F;
+    uint16_t pillBorder = showError ? 0xFA40 : 0x5C1F;
+    display.fillRoundRect(49, 248, 142, 34, 17, pillBg);
+    display.drawRoundRect(49, 248, 142, 34, 17, pillBorder);
+    const char* sMsg = AsyncNavRouting::instance().getRouteStatusMessage();
+    centeredLabel(49, 258, 142, (sMsg && strlen(sMsg) > 0) ? sMsg : (showError ? "Route Error" : "Connecting..."), 1, 0xFFFF);
+  } else if (AsyncNavRouting::instance().isNavigating()) {
+    // Frame 402334: Vibrant Red TBT Pill at bottom center!
+    display.fillRoundRect(49, 248, 142, 34, 17, 0xF9A4);
+    
+    const TurnInstruction* curTurn = AsyncNavRouting::instance().getCurrentTurn();
+    String tbtStr = "Continue";
+    if (curTurn) {
+      float dM = AsyncNavRouting::instance().getDistanceToNextTurnM();
+      String distText;
+      if (dM < 30.0f) distText = "NOW";
+      else if (dM >= 1000.0f) distText = String(dM / 1000.0f, 1) + "km";
+      else distText = String((int)roundf(dM)) + "m";
+
+      switch (curTurn->type) {
+        case MANEUVER_RIGHT:        tbtStr = "Turn right " + distText; break;
+        case MANEUVER_LEFT:         tbtStr = "Turn left " + distText; break;
+        case MANEUVER_SLIGHT_RIGHT: tbtStr = "Bear right " + distText; break;
+        case MANEUVER_SLIGHT_LEFT:  tbtStr = "Bear left " + distText; break;
+        case MANEUVER_SHARP_RIGHT:  tbtStr = "Sharp right " + distText; break;
+        case MANEUVER_SHARP_LEFT:   tbtStr = "Sharp left " + distText; break;
+        case MANEUVER_UTURN:        tbtStr = "U-Turn " + distText; break;
+        case MANEUVER_ROUNDABOUT:   tbtStr = "Roundabout " + distText; break;
+        case MANEUVER_ARRIVE:       tbtStr = (dM < 30.0f) ? "Arrived!" : ("Arrive in " + distText); break;
+        case MANEUVER_DEPART:       tbtStr = "Depart " + distText; break;
+        default:                    tbtStr = "Continue " + distText; break;
+      }
+    }
+    int tw2 = textWidth(tbtStr, 2);
+    int fSz = (tw2 <= 134) ? 2 : 1;
+    int textY = (fSz == 2) ? 257 : 260;
+    centeredLabel(49, textY, 142, tbtStr, fSz, 0xFFFF);
+  } else if (routeLen > 1) {
+    // Frame 402333: Blue "Start Route" pill with directions icon
+    display.fillRoundRect(49, 248, 142, 34, 17, 0x335F);
+    display.drawRoundRect(49, 248, 142, 34, 17, 0x5C1F);
+    int totalW = 16 + 6 + textWidth("Start Route", 2);
+    int startX = 49 + (142 - totalW) / 2;
+    drawCustomIcon(display, startX, 257, 0xFFFF, CustomIcon::directionIcon);
+    label(startX + 22, 258, "Start Route", 2, 0xFFFF);
+  } else if (mapHasDest) {
+    // Frame 402328: Blue "Navigate now" pill
+    display.fillRoundRect(49, 248, 142, 34, 17, 0x335F);
+    display.drawRoundRect(49, 248, 142, 34, 17, 0x5C1F);
+    centeredLabel(49, 257, 142, "Navigate now", 2, 0xFFFF);
   }
-
-  // 3. Floating Circular Controls (Consistent 8px gutter)
-  // Top-Right: Zoom In [+] at (216, 51)
-  display.fillCircle(216, 51, 15, uiCard());
-  display.drawCircle(216, 51, 15, darkTheme ? 0x39E7 : 0xC618);
-  display.drawFastHLine(211, 51, 11, uiFg());
-  display.drawFastHLine(211, 52, 11, uiFg());
-  display.drawFastVLine(216, 46, 11, uiFg());
-  display.drawFastVLine(215, 46, 11, uiFg());
-
-  // Top-Right: Zoom Out [-] at (216, 87)
-  display.fillCircle(216, 87, 15, uiCard());
-  display.drawCircle(216, 87, 15, darkTheme ? 0x39E7 : 0xC618);
-  display.drawFastHLine(211, 87, 11, uiFg());
-  display.drawFastHLine(211, 88, 11, uiFg());
-
-  // Top-Right: Compass Button at (216, 123)
-  drawCompassCoin(display, 216, 123, compassH);
-
-  // Bottom-Left: Search Button at (24, 267)
-  display.fillCircle(24, 267, 15, uiCard());
-  display.drawCircle(24, 267, 15, darkTheme ? 0x39E7 : 0xC618);
-  display.drawBitmap(16, 259, searchIconMask16x16, 16, 16, 0xB2B2);
-
-  // Bottom-Right: Snap to my location at (216, 267)
-  display.fillCircle(216, 267, 15, 0x335F);
-  display.drawCircle(216, 267, 15, 0x541F);
-  drawVectorReticle(display, 216, 267, 0xFFFF);
 
   display.fillRect(0, 290, 240, 30, uiBg());
   drawGlobalNav();
@@ -1850,15 +2255,19 @@ static void drawMapSelfLocApp() {
     label(startX2 + textWidth("LON: ", 2), 243, lonValStr, 2, 0xFFFF);
   } else {
     // User Self-Location Details
-    double centerLat = (ride.gpsFixed && ride.lat != 0.0) ? ride.lat : 22.5726;
-    double centerLon = (ride.gpsFixed && ride.lon != 0.0) ? ride.lon : 88.4258;
-    float markerHeading = activityMapNorthUp ? s_fusedHeading : 0.0f;
-    float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
-
-    renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
-
-    // Self location puck at center
-    drawSelfLocPuck(display, cardCenterX, cardCenterY, markerHeading, 0.75f);
+    bool hasGpsLoc = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0);
+    if (hasGpsLoc) {
+      double centerLat = ride.lat;
+      double centerLon = ride.lon;
+      float markerHeading = activityMapNorthUp ? s_fusedHeading : 0.0f;
+      float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
+      renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
+      drawSelfLocPuck(display, cardCenterX, cardCenterY, markerHeading, 0.75f);
+    } else {
+      display.fillRoundRect(8, 37, 224, 118, 16, uiCard());
+      centeredLabel(8, 84, 224, "NO GPS FIX", 2, uiFg());
+      centeredLabel(8, 106, 224, "Waiting for coordinates", 1, uiMuted());
+    }
 
     // Clean corner triangles and rounded border for slender window
     display.fillTriangle(8, 37, 24, 37, 8, 53, uiBg());
@@ -1870,196 +2279,694 @@ static void drawMapSelfLocApp() {
     // Middle capsule: LAT (x=8, y=163, w=224, h=54, r=27)
     display.fillRoundRect(8, 163, 224, 54, 27, uiCard());
     display.drawRoundRect(8, 163, 224, 54, 27, darkTheme ? 0x2945 : 0xD6BA);
-    String latValStr = (ride.gpsFixed && ride.lat != 0.0) ? String(ride.lat, 4) : "22.5726";
+    String latValStr = hasGpsLoc ? String(ride.lat, 4) : "--.----";
     String latFull = "LAT: " + latValStr;
     int latW = textWidth(latFull, 2);
     int startX = (240 - latW) / 2;
     label(startX, 181, "LAT: ", 2, uiMuted());
-    label(startX + textWidth("LAT: ", 2), 181, latValStr, 2, 0xFFFF);
+    label(startX + textWidth("LAT: ", 2), 181, latValStr, 2, hasGpsLoc ? uiFg() : uiMuted());
 
     // Bottom capsule: LON (x=8, y=225, w=224, h=54, r=27)
     display.fillRoundRect(8, 225, 224, 54, 27, uiCard());
     display.drawRoundRect(8, 225, 224, 54, 27, darkTheme ? 0x2945 : 0xD6BA);
-    String lonValStr = (ride.gpsFixed && ride.lon != 0.0) ? String(ride.lon, 4) : "22.5726";
+    String lonValStr = hasGpsLoc ? String(ride.lon, 4) : "--.----";
     String lonFull = "LON: " + lonValStr;
     int lonW = textWidth(lonFull, 2);
     int startX2 = (240 - lonW) / 2;
     label(startX2, 243, "LON: ", 2, uiMuted());
-    label(startX2 + textWidth("LON: ", 2), 243, lonValStr, 2, 0xFFFF);
+    label(startX2 + textWidth("LON: ", 2), 243, lonValStr, 2, hasGpsLoc ? uiFg() : uiMuted());
   }
 
   display.fillRect(0, 290, 240, 30, uiBg());
   drawGlobalNav();
 }
 
+static void drawSensorPillTile(int x, int y, int w, int h, CustomIcon icon,
+                               const String& val, const char* subLabel,
+                               bool active, uint16_t darkBg, uint16_t lightBg,
+                               uint16_t darkFg, uint16_t lightFg) {
+  uint16_t bg = active ? (darkTheme ? darkBg : lightBg) : (darkTheme ? 0x18C3 : 0xEF5D);
+  uint16_t fg = darkTheme ? darkFg : lightFg;
+  const int r = 28; // Heavily circular corners matching 54px/78px pill language
+  display.fillRoundRect(x, y, w, h, r, bg);
+  if (!darkTheme) {
+    display.drawRoundRect(x, y, w, h, r, active ? fg : 0xD69A);
+  }
+  if (active) {
+    display.fillCircle(x + w - 18, y + 17, 3, darkTheme ? 0x07E0 : 0x2400);
+  }
+  drawCustomIcon(display, x + (w - 24) / 2, y + 12, active ? fg : uiFg(), icon, 24, 24);
+  centeredLabel(x, y + 41, w, val, 2, active ? fg : uiMuted());
+  centeredLabel(x, y + 60, w, subLabel, 1, active ? fg : uiMuted());
+}
+
 static void drawSensorsApp() {
-  statusBar();
+  statusBar(true, false);
+  display.fillRect(0, 28, DISP_W, 262, uiBg());
+
+  uint16_t idleBg = darkTheme ? 0x18C3 : 0xEF5D;
+  bool scanning = (sensorsScanStartMs > 0 && (millis() - sensorsScanStartMs < 5000));
+
+  bool hrActive = (bleHRReady || (antHRMs && millis() - antHRMs < 4000 && antHR > 0));
+  int curHr = bleHRReady ? bleHR : antHR;
+
+  bool spdActive = (bleSpeedReady || (antSpeedMs && millis() - antSpeedMs < 4000));
+  float curSpd = bleSpeedReady ? bleSpeed : antSpeed;
+
+  bool cadActive = (bleCadReady || (antCadMs && millis() - antCadMs < 4000));
+  int curCad = bleCadReady ? bleCad : antCad;
+
+  bool pwrActive = (blePowerReady || (antPowerMs && millis() - antPowerMs < 4000));
+  int curPwr = blePowerReady ? blePower : antPower;
 
   if (sensorsGuideSubpage > 0) {
-    // -------------------------------------------------------------
-    // SENSOR SYNC & SETUP WALKTHROUGH GUIDE
-    // -------------------------------------------------------------
-    // Header Bar with Back Button
-    display.fillRoundRect(6, 30, 80, 26, 13, uiCard());
-    drawCustomIcon(display, 12, 35, uiFg(), CustomIcon::GoBackIcon, 16, 16);
-    label(30, 37, "BACK", 1, uiFg());
+    // Minimal Sensor Detail & Quick Setup Capsule View
+    CustomIcon ico = CustomIcon::heartRateIcon;
+    const char* title = "HRM";
+    String liveVal = "--";
+    String srcLine = "Not connected";
+    const char* hint1 = "";
+    const char* hint2 = "";
+    bool active = false;
+    uint16_t darkBg = 0x3800, lightBg = 0xFDD0, darkFg = 0xF800, lightFg = 0xC800;
 
-    const char* title = "";
-    uint16_t headerCol = uiFg();
-    if (sensorsGuideSubpage == 1) { title = "MAGENE H303 HRM"; headerCol = 0xF800; }
-    else if (sensorsGuideSubpage == 2) { title = "SPEED SENSOR"; headerCol = TEAL; }
-    else if (sensorsGuideSubpage == 3) { title = "CADENCE SENSOR"; headerCol = 0xFA60; }
-    else if (sensorsGuideSubpage == 4) { title = "POWER METER"; headerCol = 0xFE20; }
-
-    centeredLabel(88, 36, 146, title, 1, headerCol);
-
-    // Step-by-Step Instructions Container Card
-    display.fillRoundRect(6, 62, 228, 180, 10, uiCard());
-
-    struct StepItem { const char* num; const char* line1; const char* line2; };
-    StepItem steps[4];
-
-    if (sensorsGuideSubpage == 1) { // HRM
-      steps[0] = {"1", "Moisten rubber electrode pads", "on strap with water or gel"};
-      steps[1] = {"2", "Snap H303 sensor onto strap", "Ensure Magene logo is upright"};
-      steps[2] = {"3", "Wear strap snugly around chest", "Position directly below pectorals"};
-      steps[3] = {"4", "Sensor turns on from skin contact", "Broadcasts ANT+ (2457MHz) & BLE"};
-    } else if (sensorsGuideSubpage == 2) { // Speed
-      steps[0] = {"1", "Select SPEED MODE (Green LED)", "Reinstall CR2032 battery to switch"};
-      steps[1] = {"2", "Attach curved rubber pad", "Strap securely to front or rear hub"};
-      steps[2] = {"3", "Spin wheel 2-3 rotations", "Wakes internal sensor from sleep"};
-      steps[3] = {"4", "Speed calculated from wheel hub", "Zero GPS multipath or drift errors"};
-    } else if (sensorsGuideSubpage == 3) { // Cadence
-      steps[0] = {"1", "Select CADENCE MODE (Red LED)", "Reinstall CR2032 battery to switch"};
-      steps[1] = {"2", "Attach flat silicone pad", "Strap to inside face of left crank"};
-      steps[2] = {"3", "Rotate crank arm 2 full turns", "Accelerometer wakes from standby"};
-      steps[3] = {"4", "Live pedaling RPM broadcasts", "Streams to display & FIT records"};
-    } else { // Power
-      steps[0] = {"1", "Rotate crank arms 3-4 times", "Powers up strain-gauge radio"};
-      steps[1] = {"2", "Keep cranks vertical & unweighted", "For zero-offset torque balance"};
-      steps[2] = {"3", "ANT+ Channel 1 binds automatically", "Standard 4.00 Hz TDMA period"};
-      steps[3] = {"4", "Live power (Watts) & balance", "Saved to FIT & activity summary"};
+    if (sensorsGuideSubpage == 1) {
+      ico = CustomIcon::heartRateIcon;
+      title = "HRM";
+      active = hrActive;
+      if (active) {
+        liveVal = String(curHr) + " BPM";
+        srcLine = antHrmDevId ? ("ANT+ #" + String(antHrmDevId) + " (" + String(antHrmRssi) + " dBm)") : "BLE Connected";
+      } else {
+        hint1 = "Moisten strap pads";
+        hint2 = "Wear snug on chest";
+      }
+    } else if (sensorsGuideSubpage == 2) {
+      ico = CustomIcon::speedometerIcon;
+      title = "SPEED";
+      darkBg = 0x09A5; lightBg = 0xCFF7; darkFg = 0x475F; lightFg = 0x0395;
+      active = spdActive;
+      if (active) {
+        liveVal = String(curSpd, 1) + " KM/H";
+        srcLine = antSpdDevId ? ("ANT+ #" + String(antSpdDevId) + " (" + String(antSpdRssi) + " dBm)") : "BLE Connected";
+      } else {
+        hint1 = "Green LED hub mode";
+        hint2 = "Spin wheel to wake";
+      }
+    } else if (sensorsGuideSubpage == 3) {
+      ico = CustomIcon::bikeIcon;
+      title = "CADENCE";
+      darkBg = 0x2100; lightBg = 0xFDE7; darkFg = 0xFA60; lightFg = 0xD400;
+      active = cadActive;
+      if (active) {
+        liveVal = String(curCad) + " RPM";
+        srcLine = antCadDevId ? ("ANT+ #" + String(antCadDevId) + " (" + String(antCadRssi) + " dBm)") : "BLE Connected";
+      } else {
+        hint1 = "Red LED crank mode";
+        hint2 = "Rotate crank to wake";
+      }
+    } else {
+      ico = CustomIcon::powerIcon;
+      title = "POWER";
+      darkBg = 0x2900; lightBg = 0xEEF7; darkFg = 0xFE64; lightFg = 0xAC63;
+      active = pwrActive;
+      if (active) {
+        liveVal = String(curPwr) + " W";
+        srcLine = antPowerDevId ? ("ANT+ #" + String(antPowerDevId) + " (" + String(antPowerRssi) + " dBm)") : "BLE Connected";
+      } else {
+        hint1 = "Spin cranks 3x";
+        hint2 = "Keep pedals unweighted";
+      }
     }
 
-    for (int i = 0; i < 4; i++) {
-      int sy = 70 + i * 42;
-      display.fillCircle(22, sy + 14, 10, headerCol);
-      centeredLabel(12, sy + 10, 20, steps[i].num, 1, 0xFFFF);
-      label(40, sy + 6, steps[i].line1, 1, uiFg());
-      label(40, sy + 20, steps[i].line2, 1, uiMuted());
+    uint16_t hdrBg = active ? (darkTheme ? darkBg : lightBg) : idleBg;
+    uint16_t accentCol = darkTheme ? darkFg : lightFg;
+
+    // Top Capsule: Icon + Name + Live Value (224x54, R=27)
+    display.fillRoundRect(8, 38, 224, 54, 27, hdrBg);
+    if (!darkTheme) display.drawRoundRect(8, 38, 224, 54, 27, active ? accentCol : 0xD69A);
+    drawCustomIcon(display, 24, 53, accentCol, ico, 24, 24);
+    label(56, 57, title, 2, uiFg());
+    int vw = textWidth(liveVal, 2);
+    label(216 - vw, 57, liveVal, 2, active ? accentCol : uiMuted());
+
+    // Center Capsule: Minimal Status or 2 Short Setup Hints (224x104, R=27)
+    display.fillRoundRect(8, 102, 224, 104, 27, idleBg);
+    if (!darkTheme) display.drawRoundRect(8, 102, 224, 104, 27, 0xD69A);
+    if (active) {
+      centeredLabel(16, 134, 208, srcLine, 2, uiFg());
+      centeredLabel(16, 162, 208, "CONNECTED", 1, darkTheme ? 0x07E0 : 0x2400);
+    } else {
+      centeredLabel(16, 132, 208, hint1, 2, uiFg());
+      centeredLabel(16, 160, 208, hint2, 1, uiMuted());
     }
 
-    // Bottom Action Button: [ START PAIRING NOW ]
-    display.fillRoundRect(16, 248, 208, 34, 17, (millis() - sensorsScanStartMs < 5000) ? 0x07E0 : 0x051F);
-    centeredLabel(16, 258, 208, (millis() - sensorsScanStartMs < 5000) ? "SEARCHING SENSORS..." : "START PAIRING NOW", 1, 0xFFFF);
+    // Bottom Circular Action Pill: PAIR / SCANNING (224x54, R=27)
+    uint16_t btnBg = scanning ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x2100 : 0xFDE7);
+    uint16_t btnFg = scanning ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xFA60 : 0xD400);
+    display.fillRoundRect(8, 218, 224, 54, 27, btnBg);
+    if (!darkTheme) display.drawRoundRect(8, 218, 224, 54, 27, btnFg);
+    const char* btnLbl = scanning ? "SCANNING" : "PAIR";
+    int bw = 20 + 8 + textWidth(btnLbl, 2);
+    int bx = 8 + (224 - bw) / 2;
+    drawCustomIcon(display, bx, 235, btnFg, CustomIcon::refreshIcon, 20, 20);
+    label(bx + 28, 237, btnLbl, 2, btnFg);
 
     drawGlobalNav();
     return;
   }
 
   // -------------------------------------------------------------
-  // MAIN SENSORS DASHBOARD
+  // MINIMAL SENSORS GRID (2x2 Heavily Circular Pills + Scan Pill)
   // -------------------------------------------------------------
-  // Header Status Bar: ANT+ & BLE Radio Indicators + Scan Button
-  int hy = 30;
-  card(6, hy, 228, 34, uiCard());
-  // ANT+ Indicator
-  display.fillCircle(18, hy + 17, 4, antReady ? 0x07E0 : 0xF800);
-  label(26, hy + 12, "ANT+ (CORE 0)", 1, uiFg());
-  // BLE Indicator
-  display.fillCircle(118, hy + 17, 4, 0x051F);
-  label(126, hy + 12, "BLE READY", 1, uiFg());
+  // Row 1 (y = 38, 108x78, R = 28): HRM & Speed
+  drawSensorPillTile(8, 38, 108, 78, CustomIcon::heartRateIcon,
+                     hrActive ? String(curHr) : "--",
+                     hrActive ? "BPM" : "HRM",
+                     hrActive, 0x3800, 0xFDD0, 0xF800, 0xC800);
 
-  // Pair Action Pill
-  bool scanning = (millis() - sensorsScanStartMs < 5000);
-  uint16_t pairBg = scanning ? 0x07E0 : 0xFA60;
-  display.fillRoundRect(172, hy + 4, 56, 26, 13, pairBg);
-  centeredLabel(172, hy + 10, 56, scanning ? "SCAN" : "PAIR", 1, 0xFFFF);
+  drawSensorPillTile(124, 38, 108, 78, CustomIcon::speedometerIcon,
+                     spdActive ? String(curSpd, 1) : "--",
+                     spdActive ? "KM/H" : "SPEED",
+                     spdActive, 0x09A5, 0xCFF7, 0x475F, 0x0395);
 
-  // Card 1: Heart Rate Monitor (Magene H303)
-  int y1 = 68 - sensorsScroll;
-  if (y1 >= 24 && y1 < 290) {
-    card(6, y1, 228, 48, uiCard());
-    drawCustomIcon(display, 14, y1 + 12, 0xF800, CustomIcon::heartRateIcon, 24, 24);
-    label(44, y1 + 9, "HEART RATE (HRM)", 1, uiFg());
-    bool hrActive = (bleHRReady || (antHRMs && millis() - antHRMs < 4000 && antHR > 0));
-    int curHr = bleHRReady ? bleHR : antHR;
-    if (hrActive) {
-      String sub = antHrmDevId ? ("ANT+ #" + String(antHrmDevId) + " (" + String(antHrmRssi) + "dBm)") : "BLE HRM Connected";
-      label(44, y1 + 27, sub, 1, 0x07E0);
-      String val = String(curHr) + " BPM";
-      int vw = textWidth(val, 2);
-      label(226 - vw, y1 + 14, val, 2, 0x07E0);
+  // Row 2 (y = 126, 108x78, R = 28): Cadence & Power
+  drawSensorPillTile(8, 126, 108, 78, CustomIcon::bikeIcon,
+                     cadActive ? String(curCad) : "--",
+                     cadActive ? "RPM" : "CADENCE",
+                     cadActive, 0x2100, 0xFDE7, 0xFA60, 0xD400);
+
+  drawSensorPillTile(124, 126, 108, 78, CustomIcon::powerIcon,
+                     pwrActive ? String(curPwr) : "--",
+                     pwrActive ? "WATTS" : "POWER",
+                     pwrActive, 0x2900, 0xEEF7, 0xFE64, 0xAC63);
+
+  // Row 3 (y = 218, 224x54, R = 27): Circular Scan / Pair Capsule
+  uint16_t scanBg = scanning ? (darkTheme ? 0x0940 : 0xD753) : idleBg;
+  uint16_t scanFg = scanning ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+  display.fillRoundRect(8, 218, 224, 54, 27, scanBg);
+  if (!darkTheme) display.drawRoundRect(8, 218, 224, 54, 27, scanning ? scanFg : 0xD69A);
+  const char* scanLbl = scanning ? "SCANNING" : "SCAN";
+  int sw = 20 + 8 + textWidth(scanLbl, 2);
+  int sx = 8 + (224 - sw) / 2;
+  drawCustomIcon(display, sx, 235, scanFg, CustomIcon::refreshIcon, 20, 20);
+  label(sx + 28, 237, scanLbl, 2, scanFg);
+
+  // Subtle radio readiness dots inside Scan capsule left/right ends
+  display.fillCircle(26, 245, 3, antReady ? 0x07E0 : 0xF800);
+  display.fillCircle(214, 245, 3, 0x051F);
+
+  drawGlobalNav();
+}
+
+static void drawWeatherApp() {
+  statusBar(true, false);
+
+  const WeatherData& wData = WeatherService::instance().getData();
+
+  // If no valid data, attempt fetch only with real GPS fix, otherwise load SD cache
+  if (!wData.valid && !WeatherService::instance().isFetching()) {
+    if (WiFi.status() == WL_CONNECTED && ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0f) {
+      WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
     } else {
-      label(44, y1 + 27, "Magene H303 • Tap for guide", 1, uiMuted());
-      display.fillRoundRect(168, y1 + 12, 58, 24, 12, darkTheme ? 0x2124 : 0xCE79);
-      centeredLabel(168, y1 + 18, 58, "GUIDE", 1, uiFg());
+      WeatherService::instance().loadFromSdCache();
     }
   }
 
-  // Card 2: Speed Sensor (Magene S314 / CAD70)
-  int y2 = 122 - sensorsScroll;
-  if (y2 >= 24 && y2 < 290) {
-    card(6, y2, 228, 48, uiCard());
-    drawCustomIcon(display, 14, y2 + 12, TEAL, CustomIcon::speedometerIcon, 24, 24);
-    label(44, y2 + 9, "SPEED SENSOR", 1, uiFg());
-    bool spdActive = (bleSpeedReady || (antSpeedMs && millis() - antSpeedMs < 4000));
-    float curSpd = bleSpeedReady ? bleSpeed : antSpeed;
-    if (spdActive) {
-      String sub = antSpdDevId ? ("ANT+ #" + String(antSpdDevId) + " • 2096mm") : "Wheel Hub • 2096mm";
-      label(44, y2 + 27, sub, 1, 0x07E0);
-      String val = String(curSpd, 1) + " KM/H";
-      int vw = textWidth(val, 2);
-      label(226 - vw, y2 + 14, val, 2, TEAL);
+  display.fillRect(0, 26, 240, 260, uiBg());
+
+  if (weatherSubpage == 0) {
+    // =============================================================
+    // PAGE 0: TODAY'S WEATHER (Figma Frame 402339)
+    // =============================================================
+    if (wData.valid) {
+      // 1. Hero Line 1: Weather Condition Icon + Current Temperature
+      String tStr = String((int)roundf(wData.curTemp)) + "\xC2\xB0" + "C";
+      int tw = textWidth(tStr, 4);
+      int iconW = 32;
+      int gap = 10;
+      int totalW = iconW + gap + tw;
+      int startX = (DISP_W - totalW) / 2;
+      WeatherService::drawConditionIcon(display, startX + iconW / 2, 54, iconW, wData.curWeatherCode, darkTheme);
+      label(startX + iconW + gap, 38, tStr, 4, uiFg());
+
+      // 2. Hero Line 2: "TODAY, LOCATION"
+      const char* lName = (wData.locationName[0] != '\0' && strcmp(wData.locationName, "Live Location") != 0) ? wData.locationName : "N/A";
+      String locStr = "TODAY, " + String(lName);
+      locStr.toUpperCase();
+      centeredLabel(0, 80, DISP_W, locStr, 1, uiMuted());
+
+      // 3. Hero Line 3: "↑ 29°  ↓ 21°"
+      String hlStr = "\xE2\x86\x91 " + String((int)roundf(wData.todayTempMax)) + "\xC2\xB0  \xE2\x86\x93 " + String((int)roundf(wData.todayTempMin)) + "\xC2\xB0";
+      centeredLabel(0, 100, DISP_W, hlStr, 2, uiFg());
+
+      // 4. 2x2 Metric Grid (Cards: 108x68, R=16)
+      // 4A. Card 1: RAIN (Top-Left: X=8, Y=126)
+      display.fillRoundRect(8, 126, 108, 68, 16, uiCard());
+      centeredLabel(8, 136, 108, "RAIN", 1, uiMuted());
+      centeredLabel(8, 150, 108, String(wData.todayRainProb) + "%", 3, uiFg());
+      centeredLabel(8, 175, 108, String(wData.curPrecip, 1) + "mm", 1, uiMuted());
+
+      // 4B. Card 2: HUMIDITY (Top-Right: X=124, Y=126)
+      display.fillRoundRect(124, 126, 108, 68, 16, uiCard());
+      centeredLabel(124, 136, 108, "HUMIDITY", 1, uiMuted());
+      centeredLabel(124, 150, 108, String(wData.curHumidity) + "%", 3, uiFg());
+      String pressStr = (wData.curPressure > 100.0f) ? (String((int)roundf(wData.curPressure)) + "hPa") : "--hPa";
+      centeredLabel(124, 175, 108, pressStr, 1, uiMuted());
+
+      // 4C. Card 3: WIND (Bottom-Left: X=8, Y=202)
+      display.fillRoundRect(8, 202, 108, 68, 16, uiCard());
+      centeredLabel(8, 212, 108, "WIND", 1, uiMuted());
+      centeredLabel(8, 226, 108, String((int)roundf(wData.curWindSpeed)) + " km/h", 3, uiFg());
+      const char* dirStr = WeatherService::getWindDirFriendly(wData.curWindDir);
+      centeredLabel(8, 251, 108, dirStr, 1, uiMuted());
+
+      // 4D. Card 4: UV INDEX (Bottom-Right: X=124, Y=202)
+      display.fillRoundRect(124, 202, 108, 68, 16, uiCard());
+      centeredLabel(124, 212, 108, "UV INDEX", 1, uiMuted());
+      float uv = wData.todayUvIndex;
+      centeredLabel(124, 226, 108, String(uv, 1), 3, uiFg());
+      const char* uvDesc = (uv < 3.0f) ? "LOW" : (uv < 6.0f) ? "MOD" : (uv < 8.0f) ? "HIGH" : "V.HIGH";
+      uint16_t uvCol = (uv < 3.0f) ? 0x07E0 : (uv < 6.0f) ? 0xFFE0 : (uv < 8.0f) ? 0xFA60 : 0xF800;
+      centeredLabel(124, 251, 108, uvDesc, 1, uvCol);
     } else {
-      label(44, y2 + 27, "Wheel Hub • Green LED Mode", 1, uiMuted());
-      display.fillRoundRect(168, y2 + 12, 58, 24, 12, darkTheme ? 0x2124 : 0xCE79);
-      centeredLabel(168, y2 + 18, 58, "GUIDE", 1, uiFg());
+      // Offline / Syncing State
+      WeatherService::drawConditionIcon(display, 120, 90, 48, 1, darkTheme);
+      if (WeatherService::instance().isFetching()) {
+        centeredLabel(0, 140, DISP_W, "Updating Weather...", 2, uiFg());
+        centeredLabel(0, 166, DISP_W, "Connecting to Open-Meteo", 1, 0x05BF);
+      } else {
+        centeredLabel(0, 140, DISP_W, "Weather Offline", 2, uiFg());
+        centeredLabel(0, 166, DISP_W, "Connect Wi-Fi to sync forecast", 1, uiMuted());
+      }
+      centeredLabel(0, 220, DISP_W, "Tap anywhere to refresh", 1, uiMuted());
+    }
+  } else {
+    // =============================================================
+    // PAGE 1: 5-DAY FORECAST (no mock forecast when offline)
+    // =============================================================
+    if (!wData.valid || wData.dailyCount <= 0) {
+      WeatherService::drawConditionIcon(display, 120, 90, 48, 1, darkTheme);
+      if (WeatherService::instance().isFetching()) {
+        centeredLabel(0, 140, DISP_W, "Updating Forecast...", 2, uiFg());
+        centeredLabel(0, 166, DISP_W, "Connecting to Open-Meteo", 1, 0x05BF);
+      } else {
+        centeredLabel(0, 140, DISP_W, "Forecast Unavailable", 2, uiFg());
+        centeredLabel(0, 166, DISP_W, "Connect Wi-Fi & GPS to sync", 1, uiMuted());
+      }
+    } else {
+      bool hasFullFuture = (wData.dailyCount >= 6);
+      float allMin = 100.0f, allMax = -100.0f;
+      for (int i = 0; i < 5; i++) {
+        int dayIdx = hasFullFuture ? (i + 1) : i;
+        if (dayIdx < wData.dailyCount) {
+          if (wData.daily[dayIdx].tempMin < allMin) allMin = wData.daily[dayIdx].tempMin;
+          if (wData.daily[dayIdx].tempMax > allMax) allMax = wData.daily[dayIdx].tempMax;
+        }
+      }
+      if (allMax <= allMin) { allMin = 15.0f; allMax = 30.0f; }
+      float span = allMax - allMin;
+      if (span < 1.0f) span = 1.0f;
+
+      int shownDays = min(5, hasFullFuture ? (wData.dailyCount - 1) : wData.dailyCount);
+      for (int i = 0; i < shownDays; i++) {
+        int y = 34 + i * 50;
+        display.fillRoundRect(8, y, 224, 40, 20, uiCard());
+
+        int dayIdx = hasFullFuture ? (i + 1) : i;
+        const char* dName = hasFullFuture
+                            ? ((i == 0) ? "TOM" : wData.daily[dayIdx].dayName)
+                            : ((dayIdx == 0) ? "TODAY" : wData.daily[dayIdx].dayName);
+        label(22, y + 13, dName, 2, uiFg());
+
+        int wCode = wData.daily[dayIdx].weatherCode;
+        WeatherService::drawConditionIcon(display, 78, y + 21, 28, wCode, darkTheme);
+
+        float tMin = wData.daily[dayIdx].tempMin;
+        float tMax = wData.daily[dayIdx].tempMax;
+        String minStr = String((int)roundf(tMin)) + "\xC2\xB0" + "C";
+        String maxStr = String((int)roundf(tMax)) + "\xC2\xB0" + "C";
+        label(98, y + 13, minStr, 2, uiFg());
+
+        int barX = 144, barW = 30;
+        int segX = barX + constrain((int)(((tMin - allMin) / span) * barW), 0, barW - 6);
+        int segW = max(6, (int)(((tMax - tMin) / span) * barW));
+        if (segX + segW > barX + barW) segW = (barX + barW) - segX;
+        display.fillRoundRect(barX, y + 19, barW, 4, 2, darkTheme ? 0x3186 : 0xCE79);
+        display.fillRoundRect(segX, y + 19, segW, 4, 2, 0xFA60);
+
+        label(184, y + 13, maxStr, 2, uiFg());
+      }
     }
   }
 
-  // Card 3: Cadence Sensor (Magene S314 / CAD70)
-  int y3 = 176 - sensorsScroll;
-  if (y3 >= 24 && y3 < 290) {
-    card(6, y3, 228, 48, uiCard());
-    drawCustomIcon(display, 14, y3 + 12, 0xFA60, CustomIcon::bikeIcon, 24, 24);
-    label(44, y3 + 9, "CADENCE SENSOR", 1, uiFg());
-    bool cadActive = (bleCadReady || (antCadMs && millis() - antCadMs < 4000));
-    int curCad = bleCadReady ? bleCad : antCad;
-    if (cadActive) {
-      String sub = antCadDevId ? ("ANT+ #" + String(antCadDevId)) : "Crank Arm Connected";
-      label(44, y3 + 27, sub, 1, 0x07E0);
-      String val = String(curCad) + " RPM";
-      int vw = textWidth(val, 2);
-      label(226 - vw, y3 + 14, val, 2, 0xFA60);
+  // Fixed Navigation Bar
+  display.fillRect(0, 286, DISP_W, 34, uiBg());
+  drawGlobalNav();
+}
+
+static int kbPressedKey = -1;
+static uint32_t kbPressedMs = 0;
+
+static void drawVirtualKeyboard(const String& headerText, const String& inputVal, const char* placeholder, bool masked) {
+  label(14, 32, headerText, 2, uiFg());
+
+  int activeKey = (kbPressedKey >= 0 && (millis() - kbPressedMs < 160UL)) ? kbPressedKey : -1;
+
+  // Text input box (x=10, y=54, w=220, h=38, r=10)
+  display.fillRoundRect(10, 54, 220, 38, 10, darkTheme ? 0x1082 : 0xF7BE);
+  display.drawRoundRect(10, 54, 220, 38, 10, darkTheme ? 0x3186 : 0xAD55);
+
+  int inpY = 54 + (38 - textFont(0).cap) / 2;
+  if (inputVal.length() == 0) {
+    label(20, inpY, placeholder, 0, uiMuted());
+  } else {
+    String displayStr = "";
+    if (masked) {
+      for (size_t i = 0; i < inputVal.length(); i++) displayStr += "*";
     } else {
-      label(44, y3 + 27, "Crank Arm • Red LED Mode", 1, uiMuted());
-      display.fillRoundRect(168, y3 + 12, 58, 24, 12, darkTheme ? 0x2124 : 0xCE79);
-      centeredLabel(168, y3 + 18, 58, "GUIDE", 1, uiFg());
+      displayStr = inputVal;
+    }
+    if (displayStr.length() > 19) {
+      displayStr = displayStr.substring(displayStr.length() - 19);
+    }
+    label(20, inpY, displayStr + "|", 0, uiFg());
+  }
+
+  // Clear "X" button centered in circular container (cx=212, cy=73, r=10)
+  if (inputVal.length() > 0 || activeKey == 33) {
+    uint16_t clrBg = (activeKey == 33) ? 0x33FB : (darkTheme ? 0x3186 : 0xD69A);
+    display.fillCircle(212, 73, 10, clrBg);
+    centeredGlyphInCircle(212, 73, 'X', 0, (activeKey == 33) ? 0xFFFF : uiFg());
+  }
+
+  const char* r0_letters_l = "qwertyuiop";
+  const char* r0_letters_u = "QWERTYUIOP";
+  const char* r0_sym       = "1234567890";
+  const char* r0 = wifiKeyboardSymbols ? r0_sym : (wifiKeyboardShift ? r0_letters_u : r0_letters_l);
+
+  const char* r1_letters_l = "asdfghjkl";
+  const char* r1_letters_u = "ASDFGHJKL";
+  const char* r1_sym       = "@#$%&*+-()";
+  const char* r1 = wifiKeyboardSymbols ? r1_sym : (wifiKeyboardShift ? r1_letters_u : r1_letters_l);
+
+  const char* r2_letters_l = "zxcvbnm";
+  const char* r2_letters_u = "ZXCVBNM";
+  const char* r2_sym       = "!?\"':;/";
+  const char* r2 = wifiKeyboardSymbols ? r2_sym : (wifiKeyboardShift ? r2_letters_u : r2_letters_l);
+
+  uint16_t keyBg = darkTheme ? 0x2124 : 0xEF5D;
+  uint16_t keyBorder = darkTheme ? 0x39E7 : 0xD69A;
+  const uint16_t hiBg = 0x33FB;
+  const int keyH = 42;
+  int kyOff = (keyH - textFont(0).cap) / 2;
+
+  // Row 0 (keys 0..9, w=21, h=42, y=98..140)
+  for (int k = 0; k < 10; k++) {
+    int kx = 6 + k * 23;
+    bool hit = (activeKey == k);
+    display.fillRoundRect(kx, 98, 21, keyH, 5, hit ? hiBg : keyBg);
+    display.drawRoundRect(kx, 98, 21, keyH, 5, hit ? hiBg : keyBorder);
+    char ch[2] = {r0[k], '\0'};
+    centeredLabel(kx, 98 + kyOff, 21, ch, 0, hit ? 0xFFFF : uiFg());
+  }
+
+  // Row 1 (keys 10..18, w=23, h=42, y=144..186)
+  for (int k = 0; k < 9; k++) {
+    int kx = 8 + k * 25;
+    bool hit = (activeKey == (10 + k));
+    display.fillRoundRect(kx, 144, 23, keyH, 5, hit ? hiBg : keyBg);
+    display.drawRoundRect(kx, 144, 23, keyH, 5, hit ? hiBg : keyBorder);
+    char ch[2] = {r1[k], '\0'};
+    centeredLabel(kx, 144 + kyOff, 23, ch, 0, hit ? 0xFFFF : uiFg());
+  }
+
+  // Row 2 (key 19 Shift + keys 20..26 + key 27 Backspace, h=42, y=190..232)
+  bool hitShift = (activeKey == 19);
+  uint16_t shiftBg = hitShift ? hiBg : (wifiKeyboardShift ? (darkTheme ? 0x09A5 : 0x0395) : keyBg);
+  display.fillRoundRect(6, 190, 32, keyH, 5, shiftBg);
+  display.drawRoundRect(6, 190, 32, keyH, 5, hitShift ? hiBg : keyBorder);
+  drawCustomIconRotated90CW(display, 14, 205, (hitShift || wifiKeyboardShift) ? 0xFFFF : uiFg(), CustomIcon::GoBackIcon);
+
+  for (int k = 0; k < 7; k++) {
+    int kx = 41 + k * 23;
+    bool hit = (activeKey == (20 + k));
+    display.fillRoundRect(kx, 190, 21, keyH, 5, hit ? hiBg : keyBg);
+    display.drawRoundRect(kx, 190, 21, keyH, 5, hit ? hiBg : keyBorder);
+    char ch[2] = {r2[k], '\0'};
+    centeredLabel(kx, 190 + kyOff, 21, ch, 0, hit ? 0xFFFF : uiFg());
+  }
+
+  bool hitBksp = (activeKey == 27);
+  display.fillRoundRect(203, 190, 31, keyH, 5, hitBksp ? hiBg : keyBg);
+  display.drawRoundRect(203, 190, 31, keyH, 5, hitBksp ? hiBg : keyBorder);
+  drawCustomIcon(display, 212, 203, hitBksp ? 0xFFFF : uiFg(), CustomIcon::GoBackIcon);
+
+  // Row 3 (28:?123/ABC, 29:SPACE, 30:., 31:_, 32:-, h=42, y=236..278)
+  bool hitSym = (activeKey == 28);
+  display.fillRoundRect(6, 236, 42, keyH, 5, hitSym ? hiBg : keyBg);
+  display.drawRoundRect(6, 236, 42, keyH, 5, hitSym ? hiBg : keyBorder);
+  centeredLabel(6, 236 + kyOff, 42, wifiKeyboardSymbols ? "ABC" : "?123", 0, hitSym ? 0xFFFF : uiFg());
+
+  bool hitSpace = (activeKey == 29);
+  display.fillRoundRect(51, 236, 100, keyH, 5, hitSpace ? hiBg : keyBg);
+  display.drawRoundRect(51, 236, 100, keyH, 5, hitSpace ? hiBg : keyBorder);
+  centeredLabel(51, 236 + kyOff, 100, "SPACE", 0, hitSpace ? 0xFFFF : uiMuted());
+
+  bool hitDot = (activeKey == 30);
+  display.fillRoundRect(154, 236, 24, keyH, 5, hitDot ? hiBg : keyBg);
+  display.drawRoundRect(154, 236, 24, keyH, 5, hitDot ? hiBg : keyBorder);
+  centeredLabel(154, 236 + kyOff, 24, ".", 0, hitDot ? 0xFFFF : uiFg());
+
+  bool hitUnd = (activeKey == 31);
+  display.fillRoundRect(181, 236, 24, keyH, 5, hitUnd ? hiBg : keyBg);
+  display.drawRoundRect(181, 236, 24, keyH, 5, hitUnd ? hiBg : keyBorder);
+  centeredLabel(181, 236 + kyOff, 24, "_", 0, hitUnd ? 0xFFFF : uiFg());
+
+  bool hitDash = (activeKey == 32);
+  display.fillRoundRect(208, 236, 26, keyH, 5, hitDash ? hiBg : keyBg);
+  display.drawRoundRect(208, 236, 26, keyH, 5, hitDash ? hiBg : keyBorder);
+  centeredLabel(208, 236 + kyOff, 26, "-", 0, hitDash ? 0xFFFF : uiFg());
+}
+
+static bool handleVirtualKeyboardTouch(int x, int y, String& inputVal) {
+  auto markKey = [&](int id) {
+    kbPressedKey = id;
+    kbPressedMs = millis();
+  };
+
+  if (inputVal.length() > 0 && x >= 196 && x <= 234 && y >= 54 && y <= 92) {
+    inputVal = "";
+    markKey(33);
+    return true;
+  }
+
+  const char* r0_letters_l = "qwertyuiop";
+  const char* r0_letters_u = "QWERTYUIOP";
+  const char* r0_sym       = "1234567890";
+  const char* r0 = wifiKeyboardSymbols ? r0_sym : (wifiKeyboardShift ? r0_letters_u : r0_letters_l);
+
+  const char* r1_letters_l = "asdfghjkl";
+  const char* r1_letters_u = "ASDFGHJKL";
+  const char* r1_sym       = "@#$%&*+-()";
+  const char* r1 = wifiKeyboardSymbols ? r1_sym : (wifiKeyboardShift ? r1_letters_u : r1_letters_l);
+
+  const char* r2_letters_l = "zxcvbnm";
+  const char* r2_letters_u = "ZXCVBNM";
+  const char* r2_sym       = "!?\"':;/";
+  const char* r2 = wifiKeyboardSymbols ? r2_sym : (wifiKeyboardShift ? r2_letters_u : r2_letters_l);
+
+  if (y >= 98 && y <= 140) {
+    for (int k = 0; k < 10; k++) {
+      int kx = 6 + k * 23;
+      if (x >= kx && x <= kx + 21) { inputVal += r0[k]; markKey(k); return true; }
+    }
+  }
+  if (y >= 144 && y <= 186) {
+    for (int k = 0; k < 9; k++) {
+      int kx = 8 + k * 25;
+      if (x >= kx && x <= kx + 23) { inputVal += r1[k]; markKey(10 + k); return true; }
+    }
+  }
+  if (y >= 190 && y <= 232) {
+    if (x >= 6 && x <= 38) { wifiKeyboardShift = !wifiKeyboardShift; markKey(19); return true; }
+    for (int k = 0; k < 7; k++) {
+      int kx = 41 + k * 23;
+      if (x >= kx && x <= kx + 21) { inputVal += r2[k]; markKey(20 + k); return true; }
+    }
+    if (x >= 203 && x <= 236) {
+      if (inputVal.length() > 0) inputVal.remove(inputVal.length() - 1);
+      markKey(27);
+      return true;
+    }
+  }
+  if (y >= 236 && y <= 280) {
+    if (x >= 6 && x <= 48) { wifiKeyboardSymbols = !wifiKeyboardSymbols; markKey(28); return true; }
+    if (x >= 51 && x <= 151) { inputVal += " "; markKey(29); return true; }
+    if (x >= 154 && x <= 178) { inputVal += "."; markKey(30); return true; }
+    if (x >= 181 && x <= 205) { inputVal += "_"; markKey(31); return true; }
+    if (x >= 208 && x <= 236) { inputVal += "-"; markKey(32); return true; }
+  }
+  return false;
+}
+
+static String formatAssistValuePreview(const String& val, const char* emptyText) {
+  if (val.length() == 0) return String(emptyText);
+  if (val.length() <= 11) return val;
+  return val.substring(0, 4) + ".." + val.substring(val.length() - 4);
+}
+
+static void drawGpsAssistApp() {
+  display.fillScreen(uiBg());
+  uint16_t cardBg      = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBorder  = darkTheme ? 0x2945 : 0xD6BA;
+  uint16_t greenBg     = darkTheme ? 0x1A40 : 0xE7FA;
+  uint16_t greenBorder = darkTheme ? 0x3460 : 0x5E8A;
+  uint16_t greenFg     = darkTheme ? 0x5E8A : 0x04A3;
+  uint16_t maroonBg    = darkTheme ? 0x2800 : 0xFDE7;
+  uint16_t maroonBdr   = darkTheme ? 0x6182 : 0xD800;
+  uint16_t redFg       = darkTheme ? 0xFBAE : 0xB800;
+
+  if (assistView == ASSIST_VIEW_KEYBOARD) {
+    statusBar(true, false);
+    String hdr = (assistFieldIndex == 0) ? "ZTP Token" : "Chipcode";
+    const char* ph = (assistFieldIndex == 0) ? "Type Thingstream UUID..." : "Auto via ZTP if empty...";
+    drawVirtualKeyboard(hdr, assistEditBuf, ph, false);
+    drawGlobalNav();
+    return;
+  }
+
+  if (assistView == ASSIST_VIEW_GUIDE) {
+    struct GuideStep { const char* badge; const char* title; const char* l1; const char* l2; };
+    static const GuideStep kSteps[] = {
+      {"?", "WHAT IT DOES", "Downloads 7-day orbits over", "Wi-Fi for fast offline lock."},
+      {"1", "THINGSTREAM ACCOUNT", "Open portal.thingstream.io", "and create a free account."},
+      {"2", "CREATE PROFILE", "Services > Device Profiles.", "OTHER | Predictive | Eval."},
+      {"3", "COPY ZTP TOKEN", "Open profile, copy ZTP Token.", "Leave Chipcode blank (auto)."},
+      {"4", "SAVE & SYNC NOW", "Fill ZTP Token, join Wi-Fi,", "tap Provision & Sync Now."}
+    };
+    const int kNumSteps = 5;
+    int cap0 = textFont(0).cap;
+    for (int i = 0; i < kNumSteps; i++) {
+      int cy = 36 + i * 96 - assistGuideScroll;
+      if (cy + 88 < 26 || cy > 290) continue;
+      display.fillRoundRect(8, cy, 224, 88, 22, cardBg);
+      display.drawRoundRect(8, cy, 224, 88, 22, cardBorder);
+      display.fillCircle(28, cy + 23, 13, (i == 0) ? 0x05EB : 0x33FB);
+      centeredGlyphInCircle(28, cy + 23, kSteps[i].badge[0], 0, 0xFFFF);
+      label(48, cy + 23 - cap0 / 2, kSteps[i].title, 0, uiFg());
+      label(18, cy + 44, kSteps[i].l1, 0, uiFg());
+      label(18, cy + 62, kSteps[i].l2, 0, uiMuted());
+    }
+    display.fillRect(0, 0, DISP_W, 29, uiBg());
+    statusBar(true, false);
+    display.fillRect(0, 290, DISP_W, 30, uiBg());
+    drawGlobalNav();
+    return;
+  }
+
+  // ── ASSIST_VIEW_FORM (Scrollable Form Fields + Status + "See How To") ──
+  AssistNowService& svc = AssistNowService::instance();
+  String ztpTok = svc.getZtpToken();
+  String cc     = svc.getChipcode();
+  bool hasCfg   = svc.isConfigured();
+  bool hasCache = svc.hasCache();
+  bool dlBusy   = svc.isDownloading();
+  bool injBusy  = svc.isInjecting();
+
+  const int rowPitch = 62;
+  const int rowH = 54;
+  int cap2 = textFont(2).cap;
+  int cap0 = textFont(0).cap;
+  int cy2 = (rowH - cap2) / 2;
+  int cy0 = (rowH - cap0) / 2;
+
+  for (int i = 0; i < 6; i++) {
+    int ry = 126 + i * rowPitch - assistScroll;
+    if (ry + rowH < 118 || ry > 290) continue;
+
+    if (i == 0) {
+      display.fillRoundRect(8, ry, 224, rowH, 27, cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, cardBorder);
+      label(22, ry + cy2, "ZTP Token", 2, uiFg());
+      String val = formatAssistValuePreview(ztpTok, "Tap to set");
+      label(216 - textWidth(val, 0), ry + cy0, val, 0, ztpTok.length() ? uiFg() : uiMuted());
+    } else if (i == 1) {
+      display.fillRoundRect(8, ry, 224, rowH, 27, cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, cardBorder);
+      label(22, ry + cy2, "Chipcode", 2, uiFg());
+      String val = formatAssistValuePreview(cc, "Auto (ZTP)");
+      label(216 - textWidth(val, 0), ry + cy0, val, 0, cc.length() ? uiFg() : uiMuted());
+    } else if (i == 2) {
+      display.fillRoundRect(8, ry, 224, rowH, 27, cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, cardBorder);
+      label(22, ry + cy2, "Orbit Horizon", 2, uiFg());
+      String dStr = String((int)svc.getOrbitDays()) + (svc.getOrbitDays() == 1 ? " Day" : " Days");
+      display.fillRoundRect(150, ry + 10, 70, 34, 17, darkTheme ? 0x2945 : 0xD6BA);
+      centeredLabel(150, ry + 10 + (34 - cap0) / 2, 70, dStr, 0, uiFg());
+    } else if (i == 3) {
+      bool autoOn = svc.getAutoSync();
+      display.fillRoundRect(8, ry, 224, rowH, 27, cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, cardBorder);
+      label(22, ry + cy2, "Auto Sync", 2, uiFg());
+      drawToggleSwitch(168, ry + 27, autoOn);
+    } else if (i == 4) {
+      bool wifiOn = (WiFi.status() == WL_CONNECTED);
+      display.fillRoundRect(8, ry, 224, rowH, 27, hasCfg ? greenBg : cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, hasCfg ? greenBorder : cardBorder);
+      const char* actText = dlBusy ? "Syncing..." :
+                            (!hasCfg ? "Enter Token" :
+                            (!wifiOn ? "Connect Wi-Fi" :
+                            (svc.isProvisioned() ? "Sync Orbits" : "Provision & Sync")));
+      int sz = (textWidth(actText, 2) <= 200) ? 2 : 0;
+      centeredLabel(8, ry + (rowH - textFont(sz).cap) / 2, 224, actText, sz, hasCfg ? greenFg : uiMuted());
+    } else if (i == 5) {
+      display.fillRoundRect(8, ry, 224, rowH, 27, maroonBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, maroonBdr);
+      centeredLabel(8, ry + cy2, 224, "Clear Setup", 2, redFg);
     }
   }
 
-  // Card 4: Power Meter
-  int y4 = 230 - sensorsScroll;
-  if (y4 >= 24 && y4 < 290) {
-    card(6, y4, 228, 48, uiCard());
-    drawCustomIcon(display, 14, y4 + 12, 0xFE20, CustomIcon::powerIcon, 24, 24);
-    label(44, y4 + 9, "POWER METER", 1, uiFg());
-    bool pwrActive = (blePowerReady || (antPowerMs && millis() - antPowerMs < 4000));
-    int curPwr = blePowerReady ? blePower : antPower;
-    if (pwrActive) {
-      String sub = antPowerDevId ? ("ANT+ #" + String(antPowerDevId)) : "Power Meter Connected";
-      label(44, y4 + 27, sub, 1, 0x07E0);
-      String val = String(curPwr) + " W";
-      int vw = textWidth(val, 2);
-      label(226 - vw, y4 + 14, val, 2, 0xFE20);
-    } else {
-      label(44, y4 + 27, "ANT+ Ch 1 • Tap for guide", 1, uiMuted());
-      display.fillRoundRect(168, y4 + 12, 58, 24, 12, darkTheme ? 0x2124 : 0xCE79);
-      centeredLabel(168, y4 + 18, 58, "GUIDE", 1, uiFg());
-    }
-  }
+  // Fixed Top Header + 54px Status Capsule (clips scrolling cards above y=122)
+  display.fillRect(0, 0, DISP_W, 122, uiBg());
+  statusBar(true, false);
+  label(14, 34, "GPS Assist", 2, uiFg());
 
+  // Small "See How To" button (x=136..232, y=32..58)
+  display.fillRoundRect(136, 32, 96, 26, 13, cardBg);
+  display.drawRoundRect(136, 32, 96, 26, 13, 0x05EB);
+  centeredLabel(136, 32 + (26 - cap0) / 2, 96, "See How To", 0, 0x05EB);
+
+  // Live Status Pill (y=64, h=54, R=27 - matches form pills)
+  String stText;
+  uint16_t stBg = cardBg, stBdr = cardBorder, stCol = uiMuted();
+  if (dlBusy) {
+    stText = svc.isProvisioned() ? "Syncing Orbits..." : "Provisioning ZTP...";
+    stCol = 0xFDA0;
+  } else if (injBusy) {
+    stText = "Injecting Orbits...";
+    stCol = 0xFDA0;
+  } else if (hasCache && svc.isProvisioned()) {
+    stBg = greenBg; stBdr = greenBorder; stCol = greenFg;
+    stText = "Active • " + String((unsigned)(svc.getLastBytes() / 1024)) + "KB (" + String((unsigned)geprcGps.mgaAckOkCount) + ")";
+  } else if (strlen(svc.getUiStatusMsg()) > 0 && hasCfg) {
+    stText = String(svc.getUiStatusMsg());
+    stCol = (svc.getLastHttpCode() == 429 || svc.getLastHttpCode() >= 400 || svc.getLastHttpCode() < 0) ? redFg : uiFg();
+  } else if (hasCfg) {
+    stText = svc.isProvisioned() ? "Ready • Join Wi-Fi" : "Token Set • Needs Wi-Fi";
+    stCol = 0xFDA0;
+  } else {
+    stText = "Not Setup • Standard GPS";
+  }
+  display.fillRoundRect(8, 64, 224, 54, 27, stBg);
+  display.drawRoundRect(8, 64, 224, 54, 27, stBdr);
+  int stBlockW = 18 + 8 + textWidth(stText, 0);
+  int stStartX = 8 + max(12, (224 - stBlockW) / 2);
+  drawCustomIcon(display, stStartX, 64 + 18, stCol, CustomIcon::satelliteIcon, 18, 18);
+  label(stStartX + 26, 64 + cy0, stText, 0, stCol);
+
+  // Fixed Navigation Bar
+  display.fillRect(0, 290, DISP_W, 30, uiBg());
   drawGlobalNav();
 }
 
@@ -2076,15 +2983,56 @@ static void drawHomeSubpage(){
     static const AppItem kApps[] = {
       {"Maps", CustomIcon::mapAppIconLarge, 0x33FB},           // Bright Blue (#3578DD)
       {"Compass", CustomIcon::compassIconLarge, 0xE800},        // Bright Red (#EE0000)
+      {"Weather", CustomIcon::weatherIconLarge, 0x04FF},        // Sky Blue (#009FFF)
       {"Sensors", CustomIcon::heartRateIcon, 0x051F},          // Neon Cyan / Royal (#00A2FF)
       {"My Activities", CustomIcon::activitiesIconLarge, 0xFA61}, // Bright Orange (#F4510C)
       {"Past Routes", CustomIcon::routeMapIconLarge, 0x5444},   // Leaf Green (#558920)
       {"Settings", CustomIcon::systemIconLarge, 0x79F7},        // Purple (#7C3AED)
       {"Activity Settings", CustomIcon::configureIconLarge, 0xDBC0}, // Amber (#D97706)
-      {"My Files", CustomIcon::folderIconLarge, 0x0CA1}         // Teal (#0D9488)
+      {"My Files", CustomIcon::folderIconLarge, 0x0CA1},         // Teal (#0D9488)
+      {"GPS Assist", CustomIcon::satelliteIconLarge, 0x05EB}     // Emerald (#05BD5B)
     };
-    const int kNumApps = 8;
-    if (appsListView) {
+    const int kNumApps = 10;
+    if (appsLayoutMode == 2) {
+      // HONEYCOMB VIEW: Apple Watch style hexagonal icon cluster without text labels
+      struct HoneyPos {
+        int16_t x;
+        int16_t y;
+      };
+      static const HoneyPos kHoneyPos[10] = {
+        {  84,  94 }, // Row 0, Left:  Maps
+        { 156,  94 }, // Row 0, Right: Compass
+        {  48, 156 }, // Row 1, Left:  Weather
+        { 120, 156 }, // Row 1, Mid:   Sensors
+        { 192, 156 }, // Row 1, Right: My Activities
+        {  84, 218 }, // Row 2, Left:  Past Routes
+        { 156, 218 }, // Row 2, Right: Settings
+        {  84, 280 }, // Row 3, Left:  Activity Settings
+        { 156, 280 }, // Row 3, Right: My Files
+        { 120, 342 }  // Row 4, Mid:   GPS Assist
+      };
+
+      // Header: "::: All Apps" centered at top
+      int hw = 14 + 6 + textWidth("All Apps", 1);
+      int hx = (240 - hw) / 2;
+      int hy = 44 - appsScroll;
+      if (hy + 14 >= 26 && hy <= 290) {
+        drawCustomIcon(display, hx, hy - 1, uiFg(), CustomIcon::allAppsIcon, 14, 14);
+        label(hx + 20, hy, "All Apps", 1, uiFg());
+      }
+
+      const int btnR = 27; // Diameter 54px, exactly matches Figma Frame 17
+      for (int i = 0; i < kNumApps; i++) {
+        int cx = kHoneyPos[i].x;
+        int cy = kHoneyPos[i].y - appsScroll;
+
+        // Cull items completely offscreen
+        if (cy + btnR < 26 || cy - btnR > 290) continue;
+
+        display.fillCircle(cx, cy, btnR, kApps[i].color);
+        drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
+      }
+    } else if (appsListView) {
       // LIST VIEW: 1 app per row, large button with label beside, clean minimal background
       const int rowH = 56;
       const int rowPitch = 64;
@@ -2119,7 +3067,7 @@ static void drawHomeSubpage(){
         if (cy + R + 24 < 26 || cy - R > 290) continue;
 
         display.fillCircle(cx, cy, R, kApps[i].color);
-        drawCustomIcon(display, cx - 20, cy - 20, 0xFFFF, kApps[i].icon);
+        drawCustomIcon(display, cx - 20, cy - 20, 0xFFFF, kApps[i].icon, 40, 40);
         centeredLabel(cx - 58, cy + R + 7, 116, kApps[i].name, 0, uiFg());
       }
     }
@@ -2143,6 +3091,10 @@ static void drawHomeSubpage(){
     drawMapSearchApp();
   }else if(homePage==HOME_SENSORS){
     drawSensorsApp();
+  }else if(homePage==HOME_WEATHER){
+    drawWeatherApp();
+  }else if(homePage==HOME_GPS_ASSIST){
+    drawGpsAssistApp();
   }else{
     if(fileDetailOpen){
       drawFileDetail();
@@ -2219,8 +3171,7 @@ static void drawHomeSubpage(){
         if(isDir){
           icon = CustomIcon::folderIconLarge;
         } else if(low.endsWith(".fit")){
-          if(low.indexOf("run") >= 0) icon = CustomIcon::runIconLarge;
-          else icon = CustomIcon::bikeIconLarge;
+          icon = sportLargeIconFor(detectActivitySport(low));
         } else if(low.endsWith(".gpx")){
           icon = CustomIcon::routeMapIconLarge;
         } else if(low.endsWith(".bin")){
@@ -2288,6 +3239,19 @@ static void enterPowerOff() {
   esp_deep_sleep_start();
 }
 static void pollPowerUi() {
+  // Auto cutoff / power off when battery reaches 100% while charging and no touch for 1 minute
+  static uint32_t s_fullChargeStartMs = 0;
+  if (batteryCharging && batteryPercent >= 100) {
+    if (s_fullChargeStartMs == 0) s_fullChargeStartMs = millis();
+    uint32_t idleRef = (lastTouchActivityMs > s_fullChargeStartMs) ? lastTouchActivityMs : s_fullChargeStartMs;
+    if (millis() - idleRef >= 60000UL) {
+      enterPowerOff();
+      return;
+    }
+  } else {
+    s_fullChargeStartMs = 0;
+  }
+
   static bool armed=false, fired=false;
   static uint32_t down=0;
   bool pressed=digitalRead(6)==LOW;
@@ -2339,8 +3303,7 @@ static void initQuickTouch() {
 
 static void toggleRide() {
   if (!rideStarted) {
-    if(!gpsStartReady()){activityMessage="Waiting for GPS fix";uiRevision++;return;}
-    if(!beginActivityFile()){uiRevision++;return;}
+    beginActivityFile();
     distAccum=0; trackLen=0; ride.distanceKm=0;ride.elevationGainM=0;ride.elapsedSec=0;
     ride.avgSpeedKmh=0;ride.maxSpeedKmh=0;ride.maxPowerW=0;
     resetMaxSpeedTracker();
@@ -2349,20 +3312,43 @@ static void toggleRide() {
     rideStartMs = millis();
     ridePaused = false;
   } else if (!ridePaused) {
-    fitEvent(4);
+    if (autoPaused) {
+      if (autoPauseStartMs > 0) {
+        rideStartMs += (millis() - autoPauseStartMs);
+        autoPauseStartMs = 0;
+      }
+      autoPaused = false;
+      nearZeroSpeedStartMs = 0;
+      autoResumeMovementStartMs = 0;
+      autoPauseAnchorLat = autoPauseAnchorLon = 0.0f;
+    } else {
+      fitEvent(4);
+    }
     ridePaused = true;
     pauseStart = millis();
+    s_manualResumePromptOpen = false;
+    s_manualPauseAnchorLat = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lat() : 0.0f;
+    s_manualPauseAnchorLon = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lng() : 0.0f;
+    s_manualPauseStepsAnchor = imu.getStepCount();
   } else {
     fitEvent(0);
+    if (autoPaused) {
+      autoPaused = false;
+      autoPauseStartMs = 0;
+      nearZeroSpeedStartMs = 0;
+      autoResumeMovementStartMs = 0;
+      autoPauseAnchorLat = autoPauseAnchorLon = 0.0f;
+    }
     rideStartMs += (millis() - pauseStart);
     ridePaused = false;
+    s_manualResumePromptOpen = false;
     distAnchorLat = distAnchorLon = 0;
   }
   uiRevision++;
 }
 
 static void updateRideCountdown() {
-  // 1. GPS waiting: MUST show GPS status for at least 2000 ms, then check gpsStartReady()
+  // 1. GPS waiting: show GPS status for at least 2000 ms, then advance when gpsStartReady()
   if (gpsWaiting && !shutdownDialog) {
     if (millis() - gpsWaitStartMs >= 2000 && gpsStartReady()) {
       gpsWaiting = false;
@@ -2370,14 +3356,6 @@ static void updateRideCountdown() {
       countdownGoStart = 0;
       uiRevision++;
     }
-  }
-
-  // If GPS lost during countdown before GO, revert to GPS status
-  if (countdownStart && !countdownGoStart && !gpsStartReady()) {
-    countdownStart = 0;
-    gpsWaiting = true;
-    gpsWaitStartMs = millis();
-    uiRevision++;
   }
 
   // 2. Countdown phase: run for cfg.countdownSec seconds
@@ -2395,11 +3373,11 @@ static void updateRideCountdown() {
     if (millis() - countdownGoStart >= 700) {
       countdownStart = 0;
       countdownGoStart = 0;
-      toggleRide();
-      if (rideStarted) {
-        welcomeOpen = false;
-        currentScreen = (nav.hasDestination && routeLen > 1) ? SCR_MAP : SCR_DASH;
+      if (!rideStarted) {
+        toggleRide();
       }
+      welcomeOpen = false;
+      currentScreen = (nav.hasDestination && routeLen > 1) ? SCR_MAP : SCR_DASH;
       uiRevision++;
     }
   }
@@ -2471,9 +3449,14 @@ static void drawGpsRadarScreen() {
 
   // Content Below Radar: Lowered sat count row for balanced progress bar gap
   int textY = 217 - gpsScroll;
-  label(20, textY, "LOCKED", 2, uiFg());
+  bool isReady = gpsStartReady();
+  label(20, textY, isReady ? "LOCKED" : "SEARCHING", 2, uiFg());
   label(20, textY + 23, "SATELLITES", 2, uiFg());
-  drawBigNumber(220, textY + 5, sats, uiFg());
+  if (!isReady && sats == 0 && geprcGps.lastGsvMs && (millis() - geprcGps.lastGsvMs < 4000) && geprcGps.satellitesInView > 0) {
+    label(20, textY + 42, "IN VIEW: " + String((int)geprcGps.satellitesInView), 0, uiMuted());
+  }
+  uint16_t satNumColor = isReady ? (darkTheme ? 0x3620 : 0x24C0) : (darkTheme ? 0xF800 : 0xD000);
+  drawBigNumber(220, textY + 5, sats, satNumColor);
 
   // Satellite Connection Quality Progress Bar (max 6 sats for stable connection)
   int barY = 270 - gpsScroll;
@@ -2484,14 +3467,7 @@ static void drawGpsRadarScreen() {
     const int barR = 3;
     const int maxSats = 6;
     uint16_t trackColor = darkTheme ? 0x31A6 : 0xD6BA;
-    uint16_t fillColor;
-    if (sats < 3) {
-      fillColor = darkTheme ? 0xF800 : 0xD000;      // Red (Poor / Searching)
-    } else if (sats < maxSats) {
-      fillColor = darkTheme ? 0xFE20 : 0xD540;      // Amber Yellow #FFC21C (Fair / Locking)
-    } else {
-      fillColor = radarLineColor;                   // Vibrant Green (Stable connection / 6+ sats)
-    }
+    uint16_t fillColor = isReady ? radarLineColor : (darkTheme ? 0xF800 : 0xD000);
     display.fillRoundRect(barX, barY, barW, barH, barR, trackColor);
     static float s_animBarW = 0.0f;
     static uint32_t s_lastRadarMs = 0;
@@ -2584,7 +3560,7 @@ static void drawCountdownScreen() {
     int startX = (DISP_W - totalW) / 2;
     int yBottom = 238;
 
-    drawCustomIcon(display, startX, yBottom - 2, 0xFFFF, runningMode ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge, iconSize, iconSize);
+    drawCustomIcon(display, startX, yBottom - 2, 0xFFFF, currentSportIcon(), iconSize, iconSize);
     label(startX + iconSize + gap, yBottom + 1, "GO", 3, uiFg());
 
   } else {
@@ -2612,7 +3588,7 @@ static void drawCountdownScreen() {
     int startX = (DISP_W - totalW) / 2;
     int yBottom = 238;
 
-    drawCustomIcon(display, startX, yBottom - 2, 0xFFFF, runningMode ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge, iconSize, iconSize);
+    drawCustomIcon(display, startX, yBottom - 2, 0xFFFF, currentSportIcon(), iconSize, iconSize);
     label(startX + iconSize + gap, yBottom + 1, "Ready", 3, uiFg());
   }
 
@@ -2677,6 +3653,35 @@ bool drawLifecycleScreen() {
   else if(countdownStart) state="count:"+String((millis()-countdownStart)/40);
   else if((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_MAPS)) state="fast:"+String(millis()/16)+":"+String((int)(compass.heading*10))+":"+String(darkTheme);
   else if((welcomeOpen || quickOpen) && homePage == HOME_SENSORS) state="sensors:"+String(millis()/250)+":"+String(antHR)+":"+String(antCad)+":"+String((int)(antSpeed*10))+":"+String(antPower)+":"+String(bleCount())+":"+String(sensorsGuideSubpage)+":"+String(darkTheme);
+  else if((welcomeOpen || quickOpen) && homePage == HOME_WEATHER) {
+    char sbuf[128];
+    snprintf(sbuf, sizeof(sbuf), "weather:%d:%u:%d:%d:%d:%d:%d:%u:%d:%d",
+             weatherSubpage,
+             (unsigned)uiRevision,
+             (int)WeatherService::instance().getData().valid,
+             (int)(WeatherService::instance().getData().curTemp * 10),
+             (int)WeatherService::instance().isFetching(),
+             (int)(WiFi.status() == WL_CONNECTED),
+             (int)(batteryCharging ? ((millis() / 300) % 5) : 0),
+             (unsigned)batteryPercent,
+             (int)batteryCharging,
+             (int)darkTheme);
+    state = sbuf;
+  }
+  else if((welcomeOpen || quickOpen) && homePage == HOME_GPS_ASSIST) {
+    char sbuf[128];
+    int activeKey = (kbPressedKey >= 0 && (millis() - kbPressedMs < 160UL)) ? kbPressedKey : -1;
+    snprintf(sbuf, sizeof(sbuf), "assist:%d:%d:%u:%d:%d:%lu:%d:%d:%d:%d",
+             (int)assistView, assistFieldIndex, (unsigned)uiRevision,
+             (int)AssistNowService::instance().isDownloading(),
+             (int)AssistNowService::instance().isInjecting(),
+             (unsigned long)geprcGps.mgaAckOkCount,
+             (int)assistEditBuf.length(),
+             activeKey,
+             (int)(WiFi.status() == WL_CONNECTED),
+             (int)darkTheme);
+    state = sbuf;
+  }
   else if(welcomeOpen && !quickOpen) {
     char sbuf[64];
     snprintf(sbuf, sizeof(sbuf), "w:%d:%d:%d:%d:%u:%d:%d:%u:%d:%d",
@@ -2694,13 +3699,8 @@ bool drawLifecycleScreen() {
     return true;
   }
   if(shutdownDialog) {
-    display.fillScreen(uiBg());
-    label(24,72,"SHUT DOWN?",2,0xFFFF);
-    label(16,116,"Current activity will be saved",1,0xFFFF);
-    label(16,140,"USB uses deep-sleep standby",1,0x8410);
-    if(shutdownPending){label(16,185,"Release power button",1,0xFFFF);return true;}
-    card(12,205,102,48,0x4208);label(30,222,"CANCEL",1,0xFFFF);
-    card(126,205,102,48,0xF800);label(147,222,"CONFIRM",1,0xFFFF);
+    drawPowerMenuScreen(false);
+    return true;
   } else if(gpsWaiting || gpsRadarInspector) {
     display.fillScreen(uiBg());
     drawGpsRadarScreen();
@@ -2718,11 +3718,11 @@ bool drawLifecycleScreen() {
     }
 
     // Row 1: Two Clean Pill Cards (108x54, R=27, Y=126..180)
-    bool ready = gpsStartReady();
     int sats = startSatellites();
-    bool countValid = gpsDataReady && ((geprcGps.lastStatus && millis() - geprcGps.lastStatus < 3000) || (gps.satellites.isValid() && gps.satellites.age() < 3000));
-    uint16_t gpsBg = darkTheme ? (ready ? 0x0900 : (gpsDataReady ? 0x2100 : 0x1082)) : (ready ? 0xD753 : 0xFDE7);
-    uint16_t gpsFg = darkTheme ? (ready ? 0x7FE0 : (gpsDataReady ? 0xFD20 : 0x8410)) : (ready ? 0x2400 : 0x9800);
+    bool ready = gpsStartReady();
+    bool countValid = gpsDataReady && (sats > 0 || (geprcGps.lastStatus && millis() - geprcGps.lastStatus < 3000) || (gps.satellites.isValid() && gps.satellites.age() < 3000));
+    uint16_t gpsBg = darkTheme ? (ready ? 0x0900 : (gpsDataReady ? 0x2800 : 0x1082)) : (ready ? 0xD753 : 0xFDE7);
+    uint16_t gpsFg = darkTheme ? (ready ? 0x7FE0 : (gpsDataReady ? 0xF800 : 0x8410)) : (ready ? 0x2400 : 0xC800);
 
     // Row 1 Left: GPS Status Pill
     display.fillRoundRect(8, 126, 108, 54, 27, gpsBg);
@@ -2738,8 +3738,8 @@ bool drawLifecycleScreen() {
     // Row 1 Right: Sport Switcher Pill (108x54, R=27)
     display.fillRoundRect(124, 126, 108, 54, 27, uiCard());
     int switchStartX = 124 + (108 - (24 + 12 + 24)) / 2;
-    uint16_t sportAltColor = darkTheme ? 0x475F : 0x034E;
-    drawCustomIcon(display, switchStartX, 126 + 15, sportAltColor, runningMode ? CustomIcon::bikeIcon : CustomIcon::runIcon, 24, 24);
+    uint16_t sportColor = (sportMode == SPORT_WALK) ? 0x2EC8 : ((sportMode == SPORT_RUN) ? ORANGE : TEAL);
+    drawCustomIcon(display, switchStartX, 126 + 15, sportColor, currentSportSmallIcon(), 24, 24);
     drawCustomIcon(display, switchStartX + 24 + 12, 126 + 15, uiMuted(), CustomIcon::switchIcon, 24, 24);
 
     // Row 2: Slide-to-Start Slider (224x54, R=27, Y=190..244)
@@ -2750,7 +3750,7 @@ bool drawLifecycleScreen() {
     label(trackStartX, 190 + 21, sliderText, 0, uiMuted());
     int pillX = 8 + homeSliderOffset;
     display.fillRoundRect(pillX, 190, 108, 54, 27, 0xF800);
-    drawCustomIcon(display, pillX + 27, 190 + 13, 0xFFFF, runningMode ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge, 28, 28);
+    drawCustomIcon(display, pillX + 27, 190 + 13, 0xFFFF, currentSportIcon(), 28, 28);
     drawCustomIcon(display, pillX + 67, 190 + 20, 0xFFFF, CustomIcon::goNextIcon, 14, 14);
 
     // Row 3: Two Clean Pill Cards (108x54, R=27, Y=254..308)
@@ -2773,25 +3773,345 @@ bool drawLifecycleScreen() {
   return true;
 }
 
+// ─── Wi-Fi Connection Manager & Interactive Virtual Keyboard ────────────────
+static void drawWifiManagerScreen() {
+  uint16_t cardBg           = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBorder       = darkTheme ? 0x2945 : 0xD6BA;
+  uint16_t greenCardBg      = darkTheme ? 0x1A40 : 0x2E4A;
+  uint16_t greenCardBorder  = darkTheme ? 0x3460 : 0x4D69;
+  uint16_t greenText        = 0x5E8A;
+  uint16_t maroonCardBg     = darkTheme ? 0x2800 : 0x3800;
+  uint16_t maroonCardBorder = darkTheme ? 0x6182 : 0x7182;
+  uint16_t redText          = 0xFBAE;
+
+  if (wifiView == WIFI_VIEW_LIST) {
+    // Frame 402336: Networks List
+    // 3 Large Network Capsules + 1 "Scan Now" Capsule (x=8, w=224, h=52, r=26)
+    bool isConn = (WiFi.status() == WL_CONNECTED);
+    String connSsid = isConn ? WiFi.SSID() : "";
+
+    wifiListCount = 0;
+    if (isConn && connSsid.length() > 0) {
+      wifiListSsids[wifiListCount++] = connSsid;
+    }
+
+    int scannedTotal = AsyncNavRouting::instance().getScannedCount();
+    for (int i = 0; i < scannedTotal && wifiListCount < 3; i++) {
+      const ScannedWifiInfo& net = AsyncNavRouting::instance().getScannedNetwork(i);
+      if (strlen(net.ssid) == 0) continue;
+      if (isConn && strcmp(connSsid.c_str(), net.ssid) == 0) continue;
+      bool dup = false;
+      for (int d = 0; d < wifiListCount; d++) {
+        if (wifiListSsids[d] == net.ssid) { dup = true; break; }
+      }
+      if (dup) continue;
+      wifiListSsids[wifiListCount++] = String(net.ssid);
+    }
+
+    // Capsules 0..2 (y=42, 104, 166)
+    if (wifiListCount == 0) {
+      bool isScanning = (AsyncNavRouting::instance().getNetworkState() == NET_SCANNING);
+      display.fillRoundRect(8, 42, 224, 52, 26, cardBg);
+      display.drawRoundRect(8, 42, 224, 52, 26, cardBorder);
+      centeredLabel(8, 60, 224, isScanning ? "Scanning..." : "No Networks", 2, uiMuted());
+    } else {
+      for (int i = 0; i < wifiListCount; i++) {
+        int capY = 42 + i * 62;
+        bool isThisConnected = (isConn && wifiListSsids[i] == connSsid);
+        uint16_t thisBg = isThisConnected ? greenCardBg : cardBg;
+        uint16_t thisBorder = isThisConnected ? greenCardBorder : cardBorder;
+        uint16_t iconColor = isThisConnected ? 0x07E0 : uiFg();
+
+        display.fillRoundRect(8, capY, 224, 52, 26, thisBg);
+        display.drawRoundRect(8, capY, 224, 52, 26, thisBorder);
+
+        // Wi-Fi Icon at left (x=24, y=capY+16)
+        drawCustomIcon(display, 24, capY + 16, iconColor, CustomIcon::wifiConnectedIcon, 20, 20);
+
+        // Network SSID in Font Size 2 (x=54, y=capY+18)
+        String dispName = wifiListSsids[i];
+        if (dispName.length() > 13) dispName = dispName.substring(0, 11) + "..";
+        label(54, capY + 18, dispName, 2, 0xFFFF);
+      }
+    }
+
+    // Capsule 3 (y=228..280): "Scan Now" button in default grey look
+    bool isScanning = (AsyncNavRouting::instance().getNetworkState() == NET_SCANNING);
+    display.fillRoundRect(8, 228, 224, 52, 26, cardBg);
+    display.drawRoundRect(8, 228, 224, 52, 26, cardBorder);
+    centeredLabel(8, 246, 224, isScanning ? "Scanning..." : "Scan Now", 2, uiFg());
+
+  } else if (wifiView == WIFI_VIEW_DETAILS) {
+    AsyncNavRouting::instance().pauseAutoConnect(30000);
+    // Frame 402337: Network Action View
+    String targetName = wifiTargetSsid.length() ? wifiTargetSsid : (WiFi.SSID().length() ? WiFi.SSID() : "Wi-Fi");
+    if (wifiTargetSsid.length() == 0) wifiTargetSsid = targetName;
+
+    bool isConn = (WiFi.status() == WL_CONNECTED && (strcmp(WiFi.SSID().c_str(), wifiTargetSsid.c_str()) == 0));
+    uint16_t ssidBg = isConn ? greenCardBg : cardBg;
+    uint16_t ssidBorder = isConn ? greenCardBorder : cardBorder;
+    uint16_t iconColor = isConn ? 0x07E0 : uiFg();
+
+    // Capsule 0 (y=42..94): Target SSID Card (Highlighted in green if connected)
+    display.fillRoundRect(8, 42, 224, 52, 26, ssidBg);
+    display.drawRoundRect(8, 42, 224, 52, 26, ssidBorder);
+    drawCustomIcon(display, 24, 58, iconColor, CustomIcon::wifiConnectedIcon, 20, 20);
+    String dispName = targetName;
+    if (dispName.length() > 13) dispName = dispName.substring(0, 11) + "..";
+    label(54, 60, dispName, 2, 0xFFFF);
+
+    String savedPass = AsyncNavRouting::instance().getSavedPassword(wifiTargetSsid.c_str());
+    bool hasSavedPass = (savedPass.length() > 0);
+    NetConnState nState = AsyncNavRouting::instance().getNetworkState();
+    HandshakeState hState = AsyncNavRouting::instance().getHandshakeState();
+
+    if (isConn) {
+      // ── STATE A: CURRENTLY CONNECTED (Exact match to Frame 402337) ──
+      // Capsule 1 (y=104..156): Test Connection
+      display.fillRoundRect(8, 104, 224, 52, 26, greenCardBg);
+      display.drawRoundRect(8, 104, 224, 52, 26, greenCardBorder);
+
+      const char* testText = "Test Connection";
+      uint16_t testColor = greenText;
+      if (hState == HANDSHAKE_RUNNING) {
+        testText = "Testing...";
+        testColor = 0xFDA0;
+      } else if (hState == HANDSHAKE_SUCCESS) {
+        int lat = AsyncNavRouting::instance().getInternetLatency();
+        static char latBuf[32];
+        if (lat > 0) snprintf(latBuf, sizeof(latBuf), "Online (%dms)", lat);
+        else snprintf(latBuf, sizeof(latBuf), "Online");
+        testText = latBuf;
+        testColor = greenText;
+      } else if (hState == HANDSHAKE_FAILED) {
+        testText = "No Internet";
+        testColor = redText;
+      }
+      centeredLabel(8, 122, 224, testText, 2, testColor);
+
+      // Capsule 2 (y=166..218): Disconnect
+      display.fillRoundRect(8, 166, 224, 52, 26, cardBg);
+      display.drawRoundRect(8, 166, 224, 52, 26, cardBorder);
+      centeredLabel(8, 184, 224, "Disconnect", 2, redText);
+
+      // Capsule 3 (y=228..280): Forget
+      display.fillRoundRect(8, 228, 224, 52, 26, maroonCardBg);
+      display.drawRoundRect(8, 228, 224, 52, 26, maroonCardBorder);
+      centeredLabel(8, 246, 224, "Forget", 2, redText);
+
+    } else if (hasSavedPass) {
+      // ── STATE B: SAVED NETWORK (Not connected, has password) ──
+      // Capsule 1 (y=104..156): Connect
+      display.fillRoundRect(8, 104, 224, 52, 26, greenCardBg);
+      display.drawRoundRect(8, 104, 224, 52, 26, greenCardBorder);
+      const char* connText = (nState == NET_CONNECTING) ? "Connecting..." : "Connect";
+      uint16_t connColor = (nState == NET_CONNECTING) ? 0xFDA0 : greenText;
+      centeredLabel(8, 122, 224, connText, 2, connColor);
+
+      // Capsule 2 (y=166..218): Forget
+      display.fillRoundRect(8, 166, 224, 52, 26, maroonCardBg);
+      display.drawRoundRect(8, 166, 224, 52, 26, maroonCardBorder);
+      centeredLabel(8, 184, 224, "Forget", 2, redText);
+
+      // Capsule 3: Empty
+
+    } else {
+      // ── STATE C: NEVER CONNECTED TO (User: "connect button, and nothing else") ──
+      // Capsule 1 (y=104..156): Connect
+      display.fillRoundRect(8, 104, 224, 52, 26, greenCardBg);
+      display.drawRoundRect(8, 104, 224, 52, 26, greenCardBorder);
+      const char* connText = (nState == NET_CONNECTING) ? "Connecting..." : "Connect";
+      uint16_t connColor = (nState == NET_CONNECTING) ? 0xFDA0 : greenText;
+      centeredLabel(8, 122, 224, connText, 2, connColor);
+
+      // Capsules 2 & 3: Empty
+    }
+
+  } else if (wifiView == WIFI_VIEW_KEYBOARD) {
+    AsyncNavRouting::instance().pauseAutoConnect(30000);
+    String headerText = "Key: " + (wifiTargetSsid.length() > 14 ? wifiTargetSsid.substring(0, 12) + ".." : wifiTargetSsid);
+    drawVirtualKeyboard(headerText, wifiInputPass, "Enter password...", wifiPassMasked);
+  }
+
+  // Draw Bottom Nav Bar
+  drawGlobalNav();
+}
+
+static bool tapWifiManager(int x, int y) {
+  if (wifiView == WIFI_VIEW_LIST) {
+    // 1. Capsule 3 (y in 228..280, x in 8..232): "Scan Now"
+    if (x >= 8 && x <= 232 && y >= 228 && y <= 280) {
+      AsyncNavRouting::instance().requestScanWifi();
+      return true;
+    }
+
+    // 2. Capsules 0..2 (y in 42..94, 104..156, 166..218, x in 8..232)
+    for (int i = 0; i < wifiListCount; i++) {
+      int capY = 42 + i * 62;
+      if (x >= 8 && x <= 232 && y >= capY && y <= capY + 52) {
+        wifiTargetSsid = wifiListSsids[i];
+        wifiView = WIFI_VIEW_DETAILS;
+        return true;
+      }
+    }
+  } else if (wifiView == WIFI_VIEW_DETAILS) {
+    bool isConn = (WiFi.status() == WL_CONNECTED && (strcmp(WiFi.SSID().c_str(), wifiTargetSsid.c_str()) == 0));
+    String savedPass = AsyncNavRouting::instance().getSavedPassword(wifiTargetSsid.c_str());
+    bool hasSavedPass = (savedPass.length() > 0);
+
+    // Capsule 1 (y in 104..156, x in 8..232): Primary Action ("Test Connection" or "Connect")
+    if (x >= 8 && x <= 232 && y >= 104 && y <= 156) {
+      if (isConn) {
+        AsyncNavRouting::instance().requestTestInternet();
+      } else if (hasSavedPass) {
+        AsyncNavRouting::instance().setHotspotCredentials(wifiTargetSsid.c_str(), savedPass.c_str());
+        AsyncNavRouting::instance().requestConnectHotspot();
+      } else {
+        // Never connected before: check if secure
+        bool isSec = true;
+        int scCount = AsyncNavRouting::instance().getScannedCount();
+        for (int i = 0; i < scCount; i++) {
+          if (strcmp(AsyncNavRouting::instance().getScannedNetwork(i).ssid, wifiTargetSsid.c_str()) == 0) {
+            isSec = AsyncNavRouting::instance().getScannedNetwork(i).isSecure;
+            break;
+          }
+        }
+        if (isSec) {
+          wifiInputPass = "";
+          wifiView = WIFI_VIEW_KEYBOARD;
+        } else {
+          AsyncNavRouting::instance().setHotspotCredentials(wifiTargetSsid.c_str(), "");
+          AsyncNavRouting::instance().requestConnectHotspot();
+        }
+      }
+      return true;
+    }
+
+    // Capsule 2 (y in 166..218, x in 8..232):
+    // If isConn -> "Disconnect"
+    // If !isConn && hasSavedPass -> "Forget"
+    if (x >= 8 && x <= 232 && y >= 166 && y <= 218) {
+      if (isConn) {
+        AsyncNavRouting::instance().requestDisconnectHotspot();
+        return true;
+      } else if (hasSavedPass) {
+        AsyncNavRouting::instance().forgetCredentials(wifiTargetSsid.c_str());
+        wifiView = WIFI_VIEW_LIST;
+        return true;
+      }
+    }
+
+    // Capsule 3 (y in 228..280, x in 8..232):
+    // Only exists when isConn -> "Forget"
+    if (x >= 8 && x <= 232 && y >= 228 && y <= 280) {
+      if (isConn) {
+        AsyncNavRouting::instance().forgetCredentials(wifiTargetSsid.c_str());
+        wifiView = WIFI_VIEW_LIST;
+        return true;
+      }
+    }
+
+    // Bottom Navigation Bar: y >= 290
+    if (y >= 290) {
+      if (x >= 26 && x <= 78) {
+        wifiView = WIFI_VIEW_LIST;
+        return true;
+      }
+    }
+  } else if (wifiView == WIFI_VIEW_KEYBOARD) {
+    if (handleVirtualKeyboardTouch(x, y, wifiInputPass)) return true;
+
+    // Bottom Navigation Bar: y >= 290
+    if (y >= 290) {
+      if (x >= 26 && x <= 78) {
+        // Back / Cancel
+        wifiView = WIFI_VIEW_LIST;
+        return true;
+      }
+      if (x >= 164 && x <= 216) {
+        // Go Next / Connect!
+        AsyncNavRouting::instance().setHotspotCredentials(wifiTargetSsid.c_str(), wifiInputPass.c_str());
+        AsyncNavRouting::instance().requestConnectHotspot();
+        wifiView = WIFI_VIEW_DETAILS;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static uint32_t bleQuickScanMs = 0;
+static uint32_t antQuickScanMs = 0;
+
 static void quickTap(int x, int y) {
   if (screenLocked) {
     return;
   }
-  if(y>=290 && !isHomeScreen()){
+  if (s_manualResumePromptOpen) {
+    if (y >= 200 && y < 260 && x >= 10 && x <= 230) {
+      // RESUME NOW button
+      fitEvent(0);
+      rideStartMs += (millis() - pauseStart);
+      ridePaused = false;
+      s_manualResumePromptOpen = false;
+      distAnchorLat = distAnchorLon = 0;
+      activityMessage = "Activity resumed";
+      uiRevision++;
+      return;
+    }
+    if (y >= 260 && y <= 315 && x >= 10 && x <= 230) {
+      // KEEP PAUSED button
+      s_manualResumePromptOpen = false;
+      s_manualPauseAnchorLat = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lat() : 0.0f;
+      s_manualPauseAnchorLon = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lng() : 0.0f;
+      s_manualPauseStepsAnchor = imu.getStepCount();
+      activityMessage = "Activity kept paused";
+      uiRevision++;
+      return;
+    }
+    // Tap outside also dismisses and keeps paused
+    s_manualResumePromptOpen = false;
+    s_manualPauseAnchorLat = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lat() : 0.0f;
+    s_manualPauseAnchorLon = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lng() : 0.0f;
+    s_manualPauseStepsAnchor = imu.getStepCount();
+    uiRevision++;
+    return;
+  }
+  // Tap on Status Bar Battery area (top-right x >= 160, y < 28) opens Battery Settings page
+  if (y < 28 && x >= 160) {
+    welcomeOpen = true;
+    quickOpen = false;
+    homePage = HOME_SETTINGS;
+    settingsPage = SET_BATTERY;
+    uiRevision++;
+    return;
+  }
+  if(y>=280 && !isHomeScreen()){
     if(x>=26 && x<78){if(globalHasBack())globalBack();}
     else if(x>=94 && x<146)globalHome();
     else if(x>=164 && x<216)globalNext();
     return;
   }
   if(shutdownDialog) {
-    if(!shutdownPending && y>=205 && y<253) {
-      if(x<120){shutdownDialog=false;uiRevision++;}
-      else {shutdownPending=true;uiRevision++;}
+    if(!shutdownPending && y>=142 && y<=206 && x>=14 && x<=226) {
+      drawLoadingScreen("Shutting down...", "Saving data", HOME_SETTINGS);
+      delay(300);
+      enterPowerOff();
+      return;
+    } else if(!shutdownPending && y>=214 && y<=278 && x>=14 && x<=226) {
+      ESP.restart();
+      return;
+    } else if(y >= 286 || (x < 14 || x > 226 || (y > 206 && y < 214))) {
+      shutdownDialog = false;
+      uiRevision++;
+      return;
     }
     return;
   }
   if(gpsWaiting){
     gpsWaiting = false;
+    countdownStart = millis();
+    countdownGoStart = 0;
     uiRevision++;
     return;
   }
@@ -2815,7 +4135,23 @@ static void quickTap(int x, int y) {
           uiRevision++;
           return;
         }
-        if(y>=204 && y<250){
+        if(fileDetailIsGpx && y >= 200 && y < 244){
+          // Tapped "LOAD INTO MAP"!
+          drawLoadingScreen("Loading GPX Route...", "Please wait!", HOME_MAPS);
+          readGPX(fileDetailPath);
+          if (previewLen > 1) {
+            loadAndStitchSelectedRoute();
+            return;
+          } else {
+            drawLoadingScreen("Invalid GPX File!", "Trackpoints < 2", HOME_FILES);
+            delay(1200);
+            uiRevision++;
+            return;
+          }
+        }
+        int delYMin = fileDetailIsGpx ? 244 : 204;
+        int delYMax = fileDetailIsGpx ? 288 : 250;
+        if(y>=delYMin && y<delYMax){
           if(!fileDeleteConfirm){
             fileDeleteConfirm=true;
             uiRevision++;
@@ -2851,7 +4187,19 @@ static void quickTap(int x, int y) {
         int row = (y - 102) / 64;
         if(y >= 102 && row >= 0 && row < browserCount && (y - 102) % 64 < 54 && x >= 8 && x <= 232){
           if(browserDirs[row]) openBrowser((browserPath == "/" ? String("") : browserPath) + "/" + browserNames[row]);
-          else openFileDetail(row);
+          else {
+            String bName = browserNames[row]; bName.toLowerCase();
+            if (prevActivityPage == HOME_MAPS && bName.endsWith(".gpx")) {
+              String fullGpx = (browserPath == "/" ? String("") : browserPath) + "/" + browserNames[row];
+              drawLoadingScreen("Loading GPX Route...", "Please wait!", HOME_MAPS);
+              readGPX(fullGpx);
+              if (previewLen > 1) {
+                loadAndStitchSelectedRoute();
+                return;
+              }
+            }
+            openFileDetail(row);
+          }
           return;
         }
         return;
@@ -2860,7 +4208,19 @@ static void quickTap(int x, int y) {
         int row = (y - 38) / 64;
         if(y >= 38 && row >= 0 && row < browserCount && (y - 38) % 64 < 54 && x >= 8 && x <= 232){
           if(browserDirs[row]) openBrowser((browserPath == "/" ? String("") : browserPath) + "/" + browserNames[row]);
-          else openFileDetail(row);
+          else {
+            String bName = browserNames[row]; bName.toLowerCase();
+            if (prevActivityPage == HOME_MAPS && bName.endsWith(".gpx")) {
+              String fullGpx = (browserPath == "/" ? String("") : browserPath) + "/" + browserNames[row];
+              drawLoadingScreen("Loading GPX Route...", "Please wait!", HOME_MAPS);
+              readGPX(fullGpx);
+              if (previewLen > 1) {
+                loadAndStitchSelectedRoute();
+                return;
+              }
+            }
+            openFileDetail(row);
+          }
           return;
         }
         return;
@@ -2871,62 +4231,150 @@ static void quickTap(int x, int y) {
       return;
     }
     if(homePage==HOME_COMPASS){
+      if (compassSubpage == 1) {
+        // Tap within level dial (cx=120, cy=133, r=89) to zero calibration on-device
+        int dx = x - 120;
+        int dy = y - 133;
+        if (dx * dx + dy * dy <= 89 * 89) {
+          imu.calibrateLevel();
+          uiRevision++;
+          return;
+        }
+      } else if (compassSubpage == 0) {
+        // Tap altitude box (X=120..236, Y=220..280) to recalibrate to 12m
+        if (x >= 120 && x <= 236 && y >= 220 && y <= 280) {
+          extern void calibrateAltitudeTo(float targetAltM);
+          calibrateAltitudeTo(12.0f);
+          uiRevision++;
+          return;
+        }
+      }
       return;
     }
     if(homePage==HOME_MAPS){
+      if (mapOptionsOpen) {
+        // Frame 402335: Map Options Modal Touch Dispatch
+        // Capsule 1: Load GPX File (y in 42..94)
+        if (x >= 8 && x <= 232 && y >= 42 && y <= 94) {
+          mapOptionsOpen = false;
+          prevActivityPage = HOME_MAPS;
+          if (!SD_MMC.exists("/routes")) {
+            SD_MMC.mkdir("/routes");
+          }
+          openBrowser("/routes");
+          return;
+        }
+        // Capsule 2: Past Routes (y in 104..156)
+        if (x >= 8 && x <= 232 && y >= 104 && y <= 156) {
+          mapOptionsOpen = false;
+          prevActivityPage = HOME_MAPS;
+          openLibrary(HOME_ROUTES);
+          return;
+        }
+        // Capsule 3: Search Coords (y in 166..218)
+        if (x >= 8 && x <= 232 && y >= 166 && y <= 218) {
+          mapOptionsOpen = false;
+          mapSearchField = 0;
+          if (mapSearchLat.length() == 0 && ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) {
+            mapSearchLat = String(ride.lat, 4);
+          }
+          if (mapSearchLon.length() == 0 && ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) {
+            mapSearchLon = String(ride.lon, 4);
+          }
+          homePage = HOME_MAP_SEARCH;
+          uiRevision++;
+          return;
+        }
+        // Capsule 4: Cancel (y in 228..280)
+        if (x >= 8 && x <= 232 && y >= 228 && y <= 280) {
+          mapOptionsOpen = false;
+          uiRevision++;
+          return;
+        }
+        if (y < 290) {
+          mapOptionsOpen = false;
+          uiRevision++;
+          return;
+        }
+        return;
+      }
       if (mapSelfLocOpen) {
         return;
       }
-      // Zoom in [+] (center 216, 51, radius 19)
-      if ((x - 216)*(x - 216) + (y - 51)*(y - 51) <= 361) {
+      // Zoom in [+] (center 215, 53, radius 19)
+      if ((x - 215)*(x - 215) + (y - 53)*(y - 53) <= 361) {
         if (mapViewerZoom < 4) { mapViewerZoom++; uiRevision++; }
         return;
       }
-      // Zoom out [-] (center 216, 87, radius 19)
-      if ((x - 216)*(x - 216) + (y - 87)*(y - 87) <= 361) {
-        if (mapViewerZoom > 1) { mapViewerZoom--; uiRevision++; }
+      // Zoom out [-] (center 215, 93, radius 19)
+      if ((x - 215)*(x - 215) + (y - 93)*(y - 93) <= 361) {
+        int minZoom = AsyncNavRouting::instance().isNavigating() ? 2 : 1;
+        if (mapViewerZoom > minZoom) { mapViewerZoom--; uiRevision++; }
         return;
       }
-      // Compass button (center 216, 123, radius 19)
-      if ((x - 216)*(x - 216) + (y - 123)*(y - 123) <= 361) {
+      // Compass button (center 215, 133, radius 19)
+      if ((x - 215)*(x - 215) + (y - 133)*(y - 133) <= 361) {
         activityMapNorthUp = !activityMapNorthUp;
         saveMapNorthUpPref();
         uiRevision++;
         return;
       }
-      // Snap to my location (center 216, 267, radius 19)
-      if ((x - 216)*(x - 216) + (y - 267)*(y - 267) <= 361) {
-        if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0) {
+      // Snap to my location (center 215, 265, radius 19)
+      if ((x - 215)*(x - 215) + (y - 265)*(y - 265) <= 361) {
+        if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0)) {
           mapViewerLat = ride.lat;
           mapViewerLon = ride.lon;
-        } else {
-          mapViewerLat = 22.5726;
-          mapViewerLon = 88.4258;
+          g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+          uiRevision++;
         }
-        g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
-        uiRevision++;
         return;
       }
-      // Search button (center 24, 267, radius 19)
-      if ((x - 24)*(x - 24) + (y - 267)*(y - 267) <= 361) {
+      // Search button (center 25, 265, radius 19)
+      if ((x - 25)*(x - 25) + (y - 265)*(y - 265) <= 361) {
         mapSearchField = 0;
-        if (mapSearchLat.length() == 0) {
-          mapSearchLat = (ride.gpsFixed && ride.lat != 0.0) ? String(ride.lat, 4) : "22.5726";
+        if (mapSearchLat.length() == 0 && ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) {
+          mapSearchLat = String(ride.lat, 4);
         }
-        if (mapSearchLon.length() == 0) {
-          mapSearchLon = (ride.gpsFixed && ride.lon != 0.0) ? String(ride.lon, 4) : "22.5726";
+        if (mapSearchLon.length() == 0 && ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) {
+          mapSearchLon = String(ride.lon, 4);
         }
         homePage = HOME_MAP_SEARCH;
         uiRevision++;
         return;
       }
+      // Bottom Action Button (between Search and Snap): x in 45..195, y in 244..286
+      if (x >= 45 && x <= 195 && y >= 244 && y <= 286) {
+        if (AsyncNavRouting::instance().getNetworkState() == NET_FAILED && millis() < AsyncNavRouting::instance().getErrorExpiryMs()) {
+          AsyncNavRouting::instance().clearError();
+          uiRevision++;
+          return;
+        }
+        if (AsyncNavRouting::instance().isFetchingRoute()) {
+          return;
+        } else if (AsyncNavRouting::instance().isNavigating()) {
+          AsyncNavRouting::instance().stopNavigation();
+          uiRevision++;
+          return;
+        } else if (routeLen > 1) {
+          AsyncNavRouting::instance().startNavigation();
+          mapViewerZoom = 3;
+          uiRevision++;
+          return;
+        } else if (mapHasDest) {
+          AsyncNavRouting::instance().requestRoute((float)mapDestLat, (float)mapDestLon);
+          uiRevision++;
+          return;
+        }
+      }
       // Top-Left Pill: "Drop Pin" (when panned) OR Red Distance Pill (when destination dropped)
-      double userLat = (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) ? ride.lat : 22.5726;
-      double userLon = (ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) ? ride.lon : 88.4258;
-      bool mapPannedAway = (fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001);
+      bool hasGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0));
+      bool hasCenter = (isfinite(mapViewerLat) && isfinite(mapViewerLon) && (mapViewerLat != 0.0 || mapViewerLon != 0.0));
+      bool mapPannedAway = hasCenter && (!hasGps || fabs(mapViewerLat - ride.lat) > 0.0001 || fabs(mapViewerLon - ride.lon) > 0.0001);
 
-      if (x >= 6 && x <= 110 && y >= 32 && y <= 72) {
-        if (mapHasDest) {
+      if (x >= 6 && x <= 196 && y >= 32 && y <= 72) {
+        if (AsyncNavRouting::instance().isNavigating()) {
+          return;
+        } else if (mapHasDest) {
           // Tap red distance pill -> Open dropped pin coordinate details!
           mapDetailsTarget = 1;
           mapSelfLocOpen = true;
@@ -2943,24 +4391,26 @@ static void quickTap(int x, int y) {
       }
 
       // Tapping Self-Location Puck opens Screen 5 (Self-Location Details View)
-      float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
-      float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
-      float rad = radians(rotHeading);
-      float cosA = cosf(rad);
-      float sinA = sinf(rad);
-      double latRad = mapViewerLat * (PI / 180.0);
-      double dUserLatM = (userLat - mapViewerLat) * 111320.0;
-      double dUserLonM = (userLon - mapViewerLon) * (111320.0 * cos(latRad));
-      float unrotUserX = (float)(dUserLonM * scale);
-      float unrotUserY = -(float)(dUserLatM * scale);
-      int userScreenX = 120 + (int)lroundf(unrotUserX * cosA + unrotUserY * sinA);
-      int userScreenY = 158 + (int)lroundf(-unrotUserX * sinA + unrotUserY * cosA);
+      if (hasGps && hasCenter) {
+        float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
+        float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
+        float rad = radians(rotHeading);
+        float cosA = cosf(rad);
+        float sinA = sinf(rad);
+        double latRad = mapViewerLat * (PI / 180.0);
+        double dUserLatM = (ride.lat - mapViewerLat) * 111320.0;
+        double dUserLonM = (ride.lon - mapViewerLon) * (111320.0 * cos(latRad));
+        float unrotUserX = (float)(dUserLonM * scale);
+        float unrotUserY = -(float)(dUserLatM * scale);
+        int userScreenX = 120 + (int)lroundf(unrotUserX * cosA + unrotUserY * sinA);
+        int userScreenY = 158 + (int)lroundf(-unrotUserX * sinA + unrotUserY * cosA);
 
-      if ((x - userScreenX)*(x - userScreenX) + (y - userScreenY)*(y - userScreenY) <= 484) { // radius 22
-        mapDetailsTarget = 0;
-        mapSelfLocOpen = true;
-        uiRevision++;
-        return;
+        if ((x - userScreenX)*(x - userScreenX) + (y - userScreenY)*(y - userScreenY) <= 484) { // radius 22
+          mapDetailsTarget = 0;
+          mapSelfLocOpen = true;
+          uiRevision++;
+          return;
+        }
       }
       return;
     }
@@ -2968,9 +4418,9 @@ static void quickTap(int x, int y) {
       // Top card Snap button (center 202, 64, radius 19)
       if ((x - 202)*(x - 202) + (y - 64)*(y - 64) <= 361) {
         if (mapSearchField == 0) {
-          mapSearchLat = (ride.gpsFixed && ride.lat != 0.0) ? String(ride.lat, 4) : "22.5726";
+          if (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) mapSearchLat = String(ride.lat, 4);
         } else {
-          mapSearchLon = (ride.gpsFixed && ride.lon != 0.0) ? String(ride.lon, 4) : "22.5726";
+          if (ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) mapSearchLon = String(ride.lon, 4);
         }
         uiRevision++;
         return;
@@ -3022,12 +4472,12 @@ static void quickTap(int x, int y) {
     if (homePage == HOME_SENSORS) {
       if (y < 28 || y >= 290) return;
       if (sensorsGuideSubpage > 0) {
-        if (x <= 95 && y <= 58) {
+        if (x >= 8 && x <= 232 && y >= 38 && y <= 94) {
           sensorsGuideSubpage = 0;
           uiRevision++;
           return;
         }
-        if (y >= 245 && y <= 288) {
+        if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
           antSearchAll();
           bleRequest(1);
           sensorsScanStartMs = millis();
@@ -3037,43 +4487,125 @@ static void quickTap(int x, int y) {
         }
         return;
       }
-      if (x >= 155 && y >= 30 && y <= 66) {
+      if (y >= 38 && y < 116) {
+        if (x >= 8 && x < 118) { sensorsGuideSubpage = 1; uiRevision++; return; }
+        if (x >= 122 && x <= 232) { sensorsGuideSubpage = 2; uiRevision++; return; }
+      }
+      if (y >= 126 && y < 204) {
+        if (x >= 8 && x < 118) { sensorsGuideSubpage = 3; uiRevision++; return; }
+        if (x >= 122 && x <= 232) { sensorsGuideSubpage = 4; uiRevision++; return; }
+      }
+      if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
         antSearchAll();
         bleRequest(1);
         sensorsScanStartMs = millis();
         uiRevision++;
         return;
       }
-      int relY = y + sensorsScroll;
-      if (relY >= 66 && relY < 118) {
-        sensorsGuideSubpage = 1;
+      return;
+    }
+    if (homePage == HOME_WEATHER) {
+      if (y < 28 || y >= 280) return;
+      if (weatherSubpage == 0) {
+        if (WiFi.status() == WL_CONNECTED) {
+          if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f)) {
+            WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon, true);
+          } else if (WeatherService::instance().getData().valid) {
+            // Re-fetch using already cached real GPS coordinates if available? No fake fallback coords.
+          }
+        } else if (!WeatherService::instance().getData().valid) {
+          quickOpen = true;
+          quickDetail = 1; // Wi-Fi settings
+        }
+        uiRevision++;
+      }
+      return;
+    }
+    if (homePage == HOME_GPS_ASSIST) {
+      if (y < 28 || y >= 290) return;
+      if (assistView == ASSIST_VIEW_KEYBOARD) {
+        if (handleVirtualKeyboardTouch(x, y, assistEditBuf)) uiRevision++;
+        return;
+      }
+      if (assistView == ASSIST_VIEW_GUIDE) {
+        return;
+      }
+      // "See How To" pill button (x=136..232, y=32..62)
+      if (x >= 134 && x <= 234 && y >= 30 && y <= 62) {
+        assistView = ASSIST_VIEW_GUIDE;
+        assistGuideScroll = 0;
         uiRevision++;
         return;
       }
-      if (relY >= 120 && relY < 172) {
-        sensorsGuideSubpage = 2;
-        uiRevision++;
-        return;
-      }
-      if (relY >= 174 && relY < 226) {
-        sensorsGuideSubpage = 3;
-        uiRevision++;
-        return;
-      }
-      if (relY >= 228 && relY < 285) {
-        sensorsGuideSubpage = 4;
-        uiRevision++;
-        return;
+      // Scrollable form rows (y >= 122..289)
+      if (y >= 122 && x >= 8 && x <= 232) {
+        for (int i = 0; i < 6; i++) {
+          int ry = 126 + i * 62 - assistScroll;
+          if (y >= ry && y <= ry + 54) {
+            AssistNowService& svc = AssistNowService::instance();
+            if (i == 0) {
+              assistFieldIndex = 0;
+              assistEditBuf = svc.getZtpToken();
+              assistView = ASSIST_VIEW_KEYBOARD;
+            } else if (i == 1) {
+              assistFieldIndex = 1;
+              assistEditBuf = svc.getChipcode();
+              assistView = ASSIST_VIEW_KEYBOARD;
+            } else if (i == 2) {
+              svc.cycleOrbitDays();
+            } else if (i == 3) {
+              svc.setAutoSync(!svc.getAutoSync());
+            } else if (i == 4) {
+              if (!svc.isConfigured()) {
+                assistFieldIndex = 0;
+                assistEditBuf = svc.getZtpToken();
+                assistView = ASSIST_VIEW_KEYBOARD;
+              } else if (WiFi.status() == WL_CONNECTED) {
+                svc.requestDownload(true);
+              } else {
+                quickOpen = true;
+                quickDetail = 1; // Open Wi-Fi settings so user can connect hotspot
+              }
+            } else if (i == 5) {
+              svc.clearCredentials();
+            }
+            uiRevision++;
+            return;
+          }
+        }
       }
       return;
     }
     if(homePage==HOME_APPS){
       if(y < 26 || y >= 290) return;
       int hitApp = -1;
-      if (appsListView) {
+      if (appsLayoutMode == 2) {
+        static const int16_t kHoneyPos[10][2] = {
+          {  84,  94 },
+          { 156,  94 },
+          {  48, 156 },
+          { 120, 156 },
+          { 192, 156 },
+          {  84, 218 },
+          { 156, 218 },
+          {  84, 280 },
+          { 156, 280 },
+          { 120, 342 }
+        };
+        for (int i = 0; i < 10; i++) {
+          int cx = kHoneyPos[i][0];
+          int cy = kHoneyPos[i][1] - appsScroll;
+          int dx = x - cx;
+          int dy = y - cy;
+          if (dx * dx + dy * dy <= 30 * 30) {
+            hitApp = i;
+            break;
+          }
+        }
+      } else if (appsListView) {
         const int rowH = 56;
         const int rowPitch = 64;
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 10; i++) {
           int cardY = 34 + i * rowPitch - appsScroll;
           if (x >= 10 && x <= 235 && y >= cardY && y <= cardY + rowH) {
             hitApp = i;
@@ -3081,7 +4613,7 @@ static void quickTap(int x, int y) {
           }
         }
       } else {
-        for(int i = 0; i < 8; i++){
+        for(int i = 0; i < 10; i++){
           int col = i % 2;
           int row = i / 2;
           int cx = (col == 0) ? 68 : 172;
@@ -3113,33 +4645,53 @@ static void quickTap(int x, int y) {
           drawLoadingScreen("Loading Compass...", "Please wait!", HOME_COMPASS);
           uiRevision++;
         }
-        else if(hitApp == 2){ // Sensors
+        else if(hitApp == 2){ // Weather
+          homePage = HOME_WEATHER;
+          weatherSubpage = 0;
+          weatherScroll = 0;
+          if (!WeatherService::instance().getData().valid) {
+            WeatherService::instance().loadFromSdCache();
+          }
+          if (WiFi.status() == WL_CONNECTED && ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f) && (!WeatherService::instance().getData().valid || WeatherService::instance().isDataStale())) {
+            WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
+          }
+          uiRevision++;
+        }
+        else if(hitApp == 3){ // Sensors
           homePage = HOME_SENSORS;
           drawLoadingScreen("Loading Sensors...", "Please wait!", HOME_SENSORS);
           sensorsScroll = 0;
           sensorsGuideSubpage = 0;
           uiRevision++;
         }
-        else if(hitApp == 3){ // My Activities
+        else if(hitApp == 4){ // My Activities
           openLibrary(HOME_ACTIVITY);
         }
-        else if(hitApp == 4){ // Past Routes
+        else if(hitApp == 5){ // Past Routes
           openLibrary(HOME_ROUTES);
         }
-        else if(hitApp == 5){ // Settings
+        else if(hitApp == 6){ // Settings
           homePage = HOME_SETTINGS;
           drawLoadingScreen("Loading Settings...", "Please wait!", HOME_SETTINGS);
           settingsPage = SET_MAIN;
           settingsScroll = 0;
           uiRevision++;
         }
-        else if(hitApp == 6){ // Activity Settings
+        else if(hitApp == 7){ // Activity Settings
           homePage = HOME_ACTIVITY_SETTINGS;
           drawLoadingScreen("Loading Settings...", "Please wait!", HOME_ACTIVITY_SETTINGS);
           uiRevision++;
         }
-        else if(hitApp == 7){ // My Files
+        else if(hitApp == 8){ // My Files
           openBrowser("/");
+        }
+        else if(hitApp == 9){ // GPS Assist
+          homePage = HOME_GPS_ASSIST;
+          assistView = ASSIST_VIEW_FORM;
+          assistScroll = 0;
+          assistGuideScroll = 0;
+          drawLoadingScreen("GPS Assist...", "Please wait!", HOME_GPS_ASSIST);
+          uiRevision++;
         }
         return;
       }
@@ -3163,8 +4715,11 @@ static void quickTap(int x, int y) {
         if (rideStarted) {
           activityMessage = "Save activity before switching mode";
         } else {
-          runningMode = !runningMode;
-          activityMessage = runningMode ? "Running mode" : "Cycling mode";
+          cycleSportMode();
+          saveActivityConfig();
+          if (sportMode == SPORT_WALK) activityMessage = "Walking mode";
+          else if (sportMode == SPORT_RUN) activityMessage = "Running mode";
+          else activityMessage = "Cycling mode";
         }
         uiRevision++;
       }
@@ -3285,13 +4840,42 @@ static void quickTap(int x, int y) {
     return;
   }
   if (quickDetail == 7) {
-    if(y>=120 && y<166) {if(!rideStarted)requestRideStart();else toggleRide();}
-    else if(y>=175 && y<221 && rideStarted) {saveActivity();ridePaused=false;welcomeOpen=true;quickOpen=false;}
-    else if(y>=278) quickDetail=0;
-    uiRevision++;return;
+    if (x >= 8 && x <= 232 && y >= 102 && y < 156) {
+      if (!rideStarted) requestRideStart();
+      else toggleRide();
+    } else if (x >= 8 && x <= 232 && y >= 166 && y < 220 && rideStarted) {
+      saveActivity();
+      ridePaused = false;
+      welcomeOpen = true;
+      quickOpen = false;
+    } else if (y >= 278 || y < 34) {
+      quickDetail = 0;
+    }
+    uiRevision++;
+    return;
   }
-  if (quickDetail == 2 && y > 235 && y < 275) {
+  if (quickDetail == 1) {
+    if (tapWifiManager(x, y)) {
+      uiRevision++;
+      return;
+    }
+    if (y < 32) {
+      quickDetail = 0;
+      uiRevision++;
+      return;
+    }
+    uiRevision++;
+    return;
+  }
+  if (quickDetail == 2 && x >= 8 && x <= 232 && y >= 220 && y <= 284) {
     bleRequest(1);
+    bleQuickScanMs = millis();
+    uiRevision++;
+    return;
+  }
+  if (quickDetail == 4 && x >= 8 && x <= 232 && y >= 220 && y <= 284) {
+    antSearchAll();
+    antQuickScanMs = millis();
     uiRevision++;
     return;
   }
@@ -3330,10 +4914,14 @@ static void quickTap(int x, int y) {
             ((y>=360 && y<414) ? 3 : -1)));
   if(col<0 || row<0)return;
   int tile=row*2+col;
-  if (tile == 3) {
+  if (tile == 4) {
     setDarkTheme(!darkTheme);
   } else if (tile == 2) {
     openGpsInspector();
+  } else if (tile == 3) {
+    quickDetail = 4;
+  } else if (tile == 5) {
+    quickDetail = 5;
   } else if (tile == 6) {
     quickOpen = false;
     quickDetail = 0;
@@ -3348,6 +4936,12 @@ static void quickTap(int x, int y) {
     shutdownPending = false;
     uiRevision++;
     return;
+  } else if (tile == 0) {
+    quickDetail = 1;
+    wifiView = WIFI_VIEW_LIST;
+    if (AsyncNavRouting::instance().getScannedCount() == 0) {
+      AsyncNavRouting::instance().requestScanWifi();
+    }
   } else {
     quickDetail = tile + 1;
   }
@@ -3362,7 +4956,6 @@ static uint32_t lastTouchYMs = 0;
 
 bool isScrollingActive() {
   if (welcomeOpen && !quickOpen && (homePage == HOME_MAPS || homePage == HOME_COMPASS)) return true;
-  if (!welcomeOpen && currentScreen == SCR_MAP) return true;
   return (fabsf(scrollVelocity) > 0.2f) || touchScrolling;
 }
 
@@ -3387,9 +4980,18 @@ static void serviceKineticScroll() {
       int next = constrain((int)roundf(appsScroll + scrollVelocity), 0, maxS);
       if (next == appsScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       appsScroll = next;
-    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && settingsPage == SET_MAIN) {
-      int next = constrain((int)roundf(settingsScroll + scrollVelocity), 0, 140);
-      if (next == settingsScroll || next == 0 || next == 140) scrollVelocity = 0.0f;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_WEATHER) {
+      scrollVelocity = 0.0f;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD) {
+      int maxS = (assistView == ASSIST_VIEW_GUIDE) ? ASSIST_GUIDE_MAX_SCROLL : ASSIST_FORM_MAX_SCROLL;
+      int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
+      int next = constrain((int)roundf(sc + scrollVelocity), 0, maxS);
+      if (next == sc || next == 0 || next == maxS) scrollVelocity = 0.0f;
+      sc = next;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT)) {
+      int maxS = (settingsPage == SET_FONT) ? 140 : 200;
+      int next = constrain((int)roundf(settingsScroll + scrollVelocity), 0, maxS);
+      if (next == settingsScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       settingsScroll = next;
     } else if (gpsWaiting || gpsRadarInspector) {
       int next = constrain((int)roundf(gpsScroll + scrollVelocity), 0, 128);
@@ -3485,6 +5087,17 @@ static void pollQuickTouch() {
         } else if (!moved || (abs(dx) < 20 && abs(dy) < 20)) {
           quickTap(startX, startY);
         }
+      } else if (welcomeOpen && !quickOpen && homePage == HOME_WEATHER) {
+        int dx = endX - startX;
+        if (dx < -30 && weatherSubpage == 0) {
+          weatherSubpage = 1;
+          uiRevision++;
+        } else if (dx > 30 && weatherSubpage == 1) {
+          weatherSubpage = 0;
+          uiRevision++;
+        } else if (!moved) {
+          quickTap(endX, endY);
+        }
       } else if (!moved) {
         quickTap(endX, endY);
       }
@@ -3501,7 +5114,15 @@ static void pollQuickTouch() {
     }
     rootGesture=false;sliderGesture=false;mapPanGesture=false;held=false;candidateX=-1;
   };
-  if (!touchReady || millis() - poll < 8) return;
+  if (!touchReady) {
+    static uint32_t lastTouchRetry = 0;
+    if (millis() - lastTouchRetry > 1000) {
+      lastTouchRetry = millis();
+      initQuickTouch();
+    }
+    if (!touchReady) return;
+  }
+  if (millis() - poll < 8) return;
   poll = millis();
 
   // Auto-reset PIN error dots after 1.5 seconds
@@ -3537,9 +5158,34 @@ static void pollQuickTouch() {
     for (int i = 0; i < n; i++) b[i] = touchBus.read();
   }
   if (valid) valid=touchCommand(0xD00002AB);
+  static int s_consecutiveTouchFails = 0;
   if (!valid) {
-    touchReady = false;
-    uiRevision++;
+    s_consecutiveTouchFails++;
+    if (s_consecutiveTouchFails >= 15) {
+      initQuickTouch();
+      s_consecutiveTouchFails = 0;
+    }
+    return;
+  }
+  s_consecutiveTouchFails = 0;
+
+  // Immediate wake-up from screen blanking on glass touch
+  if (screenBlanked) {
+    bool hasContact = (digitalRead(4) == LOW) || (b[2] == 0xFF && (b[3] & 15) > 0);
+    if (hasContact) {
+      screenBlanked = false;
+      analogWrite(5, (brightnessPercent * 255 + 50) / 100);
+      lastTouchActivityMs = millis();
+      lastContact = millis();
+      if (screenLockEnabled) {
+        screenLocked = true;
+        lockScreenMode = LOCK_HERO;
+      } else {
+        screenLocked = false;
+      }
+      uiRevision++;
+      return;
+    }
     return;
   }
   if (b[2] != 0xFF) return;
@@ -3651,7 +5297,9 @@ static void pollQuickTouch() {
         int maxS = getAppsMaxScroll();
         int offset=constrain(startScroll+startY-y,0,maxS);
         if(offset!=appsScroll){appsScroll=offset;uiRevision++;}
-      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && settingsPage == SET_MAIN){
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_WEATHER){
+        // Fixed 2-page weather app: no vertical scrolling
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD){
         uint32_t now = millis();
         if (lastTouchYMs > 0 && now > lastTouchYMs) {
           uint32_t dt = now - lastTouchYMs;
@@ -3662,7 +5310,23 @@ static void pollQuickTouch() {
         }
         lastTouchY = y;
         lastTouchYMs = now;
-        int offset=constrain(startScroll+startY-y,0,140);
+        int maxS = (assistView == ASSIST_VIEW_GUIDE) ? ASSIST_GUIDE_MAX_SCROLL : ASSIST_FORM_MAX_SCROLL;
+        int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
+        int offset = constrain(startScroll + startY - y, 0, maxS);
+        if (offset != sc) { sc = offset; uiRevision++; }
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT)){
+        uint32_t now = millis();
+        if (lastTouchYMs > 0 && now > lastTouchYMs) {
+          uint32_t dt = now - lastTouchYMs;
+          if (dt <= 60) {
+            float v = (float)(lastTouchY - y) / (float)dt * 16.0f;
+            scrollVelocity = 0.45f * scrollVelocity + 0.55f * v;
+          }
+        }
+        lastTouchY = y;
+        lastTouchYMs = now;
+        int maxS = (settingsPage == SET_FONT) ? 140 : 200;
+        int offset=constrain(startScroll+startY-y,0,maxS);
         if(offset!=settingsScroll){settingsScroll=offset;uiRevision++;}
       } else if (quickOpen) {
         uint32_t now = millis();
@@ -3728,11 +5392,12 @@ static void pollQuickTouch() {
     } else if(welcomeOpen && !quickOpen && homePage == HOME_MAPS && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
       sliderGesture=false;
-      double userLat = (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) ? ride.lat : 22.5726;
-      double userLon = (ride.gpsFixed && isfinite(ride.lon) && ride.lon != 0.0) ? ride.lon : 88.4258;
-      bool mapPannedAway = (fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001);
-      bool inButtons = mapSelfLocOpen || (x >= 195 && y <= 145) || (x <= 45 && y >= 245) || (x >= 195 && y >= 245) || (x <= 110 && y >= 32 && y <= 72 && (mapHasDest || mapPannedAway));
-      mapPanGesture = !inButtons;
+      bool hasGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0));
+      bool hasCenter = (isfinite(mapViewerLat) && isfinite(mapViewerLon) && (mapViewerLat != 0.0 || mapViewerLon != 0.0));
+      bool mapPannedAway = hasCenter && (!hasGps || fabs(mapViewerLat - ride.lat) > 0.0001 || fabs(mapViewerLon - ride.lon) > 0.0001);
+      bool inBottomButton = (x >= 46 && x <= 194 && y >= 246 && y <= 288 && (mapHasDest || routeLen > 1 || AsyncNavRouting::instance().isFetchingRoute()));
+      bool inButtons = mapSelfLocOpen || (x >= 195 && y <= 145) || (x <= 45 && y >= 245) || (x >= 195 && y >= 245) || inBottomButton || (x <= 110 && y >= 32 && y <= 72 && (mapHasDest || mapPannedAway));
+      mapPanGesture = !inButtons && hasCenter;
       if (mapPanGesture) {
         startPanLat = mapViewerLat;
         startPanLon = mapViewerLon;
@@ -3740,7 +5405,14 @@ static void pollQuickTouch() {
     } else if(welcomeOpen && !quickOpen && homePage == HOME_APPS && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=appsScroll;
       sliderGesture=false;
-    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && settingsPage == SET_MAIN && y >= 54 && y < 286){
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_WEATHER && y >= 28 && y < 280){
+      rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=weatherScroll;
+      sliderGesture=false;
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD && y >= 28 && y < 290){
+      rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
+      startScroll = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
+      sliderGesture=false;
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT) && y >= 28 && y < 286){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=settingsScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_MAIN && y >= 28 && y < 320){
@@ -3767,68 +5439,185 @@ static void drawQuickSettings() {
   drawCustomIcon(display, 108, 12, 0x8430, CustomIcon::downArrowIcon);
 
   if (quickDetail) {
-    card(6, 32, 228, 254, uiCard());
-    const char* titles[] = {"", "WI-FI", "BLUETOOTH", "GPS", "", "SYSTEM", "CONFIGURE", "ACTIVITY"};
-    CustomIcon headingIcons[]={CustomIcon::systemIcon,CustomIcon::wifiDisconnectedIcon,CustomIcon::bluetoothDisconnectedIcon,CustomIcon::satelliteIcon,CustomIcon::themeSwitcherIcon,CustomIcon::systemIcon,CustomIcon::configureIcon,runningMode?CustomIcon::runIcon:CustomIcon::bikeIcon};
-    drawCustomIcon(display,14,43,uiFg(),headingIcons[quickDetail],20,20);
-    label(40,46,truncateHeading(titles[quickDetail], 16),2);
-    if (quickDetail == 7) {
-      label(16, 76, durationText(), 2);
-      label(16, 102, rideStarted ? (ridePaused ? "PAUSED" : "RECORDING") : "STOPPED");
-      card(16,120,208,44,0x2564);
-      label(32,136,rideStarted?(ridePaused?"RESUME":"PAUSE"):(runningMode?"START RUN":"START RIDE"),1,0xFFFF);
-      card(16,175,208,44,0xF800);label(32,191,"STOP & SAVE",1,0xFFFF);
-      label(16,232,activityMessage);
-      label(16,248,sdOk ? "SD card ready" : "NO SD: RAM ONLY");
-      label(16,264,String(activityPoints)+" FIT points saved");
+    if (quickDetail == 1) {
+      drawWifiManagerScreen();
       return;
     }
-    if (quickDetail == 1) {
-      label(16, 88, "Hotspot: CycloComp");
-      label(16, 108, "Password: cycling1234");
-      label(16, 128, String(WiFi.softAPgetStationNum()) + " clients connected");
-      label(16, 158, "Web: http://192.168.4.1");
-    }
-    if (quickDetail == 2) {
-      label(16, 80, bleReady ? "Bluetooth LE: Ready" : "Hardware not ready");
-      label(16, 101, String(bleCount()) + " sensors connected");
-      label(16, 126, blePhoneConnected() ? (bleCtsSynced() ? "Phone: Connected (Synced)" : "Phone: Connected") : "Phone: Disconnected");
-      label(16, 146, blePhoneConnected() ? "Clock auto-synced via BLE" : "Pair: Settings > Bluetooth");
-      label(16, 176, bleHRReady ? "Heart rate: Ready" : "HR: searching...");
-      label(16, 196, bleCadReady ? "Cadence: Ready" : "Cadence: searching...");
-      label(16, 216, blePowerReady ? "Power: Ready" : "Power: searching...");
-      card(16, 240, 208, 30, 0x2564);
-      label(40, 248, "TAP TO SCAN (5s)", 1, 0xFFFF);
-    }
-    if (quickDetail == 3) {
-      label(16, 88, ride.gpsFixed ? "POSITION LOCKED" : "SEARCHING FOR FIX");
-      label(16, 110, String(startSatellites()) + " satellites reported");
-      label(16, 136, "Lat: " + String(ride.lat,6));
-      label(16, 154, "Lon: " + String(ride.lon,6));
-      label(16, 178, String(ride.speedKmh,1)+" km/h",2);
-      label(16, 206, String(ride.distanceKm,3)+" km recorded");
-      label(16, 228, gpsDataReady?"GPS data received":"GPS hardware not ready");
-      label(16, 248, sdOk?activityMessage:"SD not ready");
-    }
-    if (quickDetail == 5) {
-      extern bool isBaroAvailable;
-      extern bool isBmp581;
-      const char* names[] = {"Touch CST3530", "GPS u-blox M10", "Compass QMC5883L", isBmp581 ? "BMP581 Baro" : "7Semi Baro (0x46)", "Buttons Expander", "SD Card FAT32"};
-      bool ok[] = {touchReady, gpsDataReady, compass.ready && (compass.lastSample == 0 || (millis() - compass.lastSample < 3000)), isBaroAvailable, buttonsOk, sdOk};
-      for (int i = 0; i < 6; i++) {
-        label(14, 76 + i * 27, names[i]);
-        label(14, 88 + i * 27, ok[i] ? "READY" : "OFFLINE / WAITING", 1, ok[i] ? 0x2564 : 0xFA08);
+    uint16_t qCardBg = darkTheme ? 0x18C3 : 0xEF5D;
+    uint16_t qBorder = darkTheme ? 0x2945 : 0xD6BA;
+    int cap2 = textFont(2).cap;
+    int cap0 = textFont(0).cap;
+
+    if (quickDetail == 7) {
+      // Minimal Activity Quick Panel (3 circular capsules)
+      display.fillRoundRect(8, 38, 224, 54, 27, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 38, 224, 54, 27, qBorder);
+      String durStr = durationText();
+      int dw = 24 + 10 + textWidth(durStr, 3);
+      int dx = 8 + (224 - dw) / 2;
+      drawCustomIcon(display, dx, 53, (sportMode == SPORT_WALK ? 0x2EC8 : (sportMode == SPORT_RUN ? ORANGE : TEAL)), currentSportIcon(), 24, 24);
+      label(dx + 34, 38 + (54 - textFont(3).cap) / 2, durStr, 3, uiFg());
+
+      bool actGreen = !rideStarted || ridePaused;
+      uint16_t actBg = actGreen ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x4220 : 0xFFE0);
+      uint16_t actFg = actGreen ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xFEE0 : 0x8C00);
+      display.fillRoundRect(8, 102, 224, 54, 27, actBg);
+      if (!darkTheme) display.drawRoundRect(8, 102, 224, 54, 27, actFg);
+      const char* actLbl = rideStarted ? (ridePaused ? "RESUME" : "PAUSE") : (sportMode == SPORT_WALK ? "START WALK" : (sportMode == SPORT_RUN ? "START RUN" : "START RIDE"));
+      centeredLabel(8, 102 + (54 - cap2) / 2, 224, actLbl, 2, actFg);
+
+      if (rideStarted) {
+        display.fillRoundRect(8, 166, 224, 54, 27, 0xF800);
+        centeredLabel(8, 166 + (54 - cap2) / 2, 224, "STOP & SAVE", 2, 0xFFFF);
+      } else {
+        display.fillRoundRect(8, 166, 224, 54, 27, qCardBg);
+        if (!darkTheme) display.drawRoundRect(8, 166, 224, 54, 27, qBorder);
+        centeredLabel(8, 166 + (54 - cap0) / 2, 224, sdOk ? "SD Ready" : "No SD Card", 0, sdOk ? uiFg() : uiMuted());
       }
-      label(14, 246, sdStatus, 1, uiMuted());
-      label(14, 258, time(nullptr)>=1704067200?"Clock synced (IST)":"Clock: open 192.168.4.1", 1, uiMuted());
+
+      display.fillRoundRect(8, 230, 224, 48, 24, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 230, 224, 48, 24, qBorder);
+      String ptsStr = String(activityPoints) + " pts";
+      centeredLabel(8, 230 + (48 - cap0) / 2, 224, ptsStr, 0, uiMuted());
+      return;
     }
+
+    if (quickDetail == 2) {
+      // Minimal Bluetooth Quick Panel (2x2 Icon Tiles + Scan Pill)
+      bool phoneOk = blePhoneConnected();
+      drawSensorPillTile(8, 38, 108, 78,
+                         phoneOk ? CustomIcon::bluetoothConnectedIcon : CustomIcon::bluetoothDisconnectedIcon,
+                         phoneOk ? (bleCtsSynced() ? "SYNC" : "OK") : "--",
+                         "PHONE", phoneOk, 0x09A5, 0xCFF7, 0x475F, 0x0395);
+
+      drawSensorPillTile(124, 38, 108, 78, CustomIcon::heartRateIcon,
+                         bleHRReady ? String(bleHR) : "--",
+                         bleHRReady ? "BPM" : "HRM",
+                         bleHRReady, 0x3800, 0xFDD0, 0xF800, 0xC800);
+
+      bool scOk = bleSpeedReady || bleCadReady;
+      drawSensorPillTile(8, 126, 108, 78, CustomIcon::speedometerIcon,
+                         bleSpeedReady ? String(bleSpeed, 1) : (bleCadReady ? String(bleCad) : "--"),
+                         bleSpeedReady ? "KM/H" : (bleCadReady ? "RPM" : "SPD/CAD"),
+                         scOk, 0x0A2C, 0xD7FB, 0x3DF7, 0x034E);
+
+      drawSensorPillTile(124, 126, 108, 78, CustomIcon::powerIcon,
+                         blePowerReady ? String(blePower) : "--",
+                         blePowerReady ? "W" : "POWER",
+                         blePowerReady, 0x2900, 0xEEF7, 0xFE64, 0xAC63);
+
+      bool bleScanActive = (bleQuickScanMs > 0 && (millis() - bleQuickScanMs < 5000));
+      uint16_t btnBg = bleScanActive ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x09A5 : 0xCFF7);
+      uint16_t btnFg = bleScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0x475F : 0x0395);
+      display.fillRoundRect(8, 224, 224, 54, 27, btnBg);
+      if (!darkTheme) display.drawRoundRect(8, 224, 224, 54, 27, btnFg);
+      const char* lbl = bleReady ? (bleScanActive ? "SCANNING" : "SCAN BLE") : "BLE OFF";
+      int bw = 20 + 8 + textWidth(lbl, 2);
+      int bx = 8 + (224 - bw) / 2;
+      drawCustomIcon(display, bx, 241, btnFg, CustomIcon::refreshIcon, 20, 20);
+      label(bx + 28, 224 + (54 - cap2) / 2, lbl, 2, btnFg);
+      return;
+    }
+
+    if (quickDetail == 4) {
+      // Minimal ANT+ Quick Panel (2x2 Icon Tiles + Pair Pill)
+      uint32_t now = millis();
+      bool antHrOk  = (antHRMs > 0 && (now - antHRMs < 5000) && antHR > 0);
+      bool antPwrOk = (antPowerMs > 0 && (now - antPowerMs < 5000));
+      bool antSpdOk = (antSpeedMs > 0 && (now - antSpeedMs < 5000));
+      bool antCadOk = (antCadMs > 0 && (now - antCadMs < 5000));
+
+      drawSensorPillTile(8, 38, 108, 78, CustomIcon::heartRateIcon,
+                         antHrOk ? String(antHR) : "--",
+                         antHrOk ? "BPM" : "HRM",
+                         antHrOk, 0x3800, 0xFDD0, 0xF800, 0xC800);
+
+      drawSensorPillTile(124, 38, 108, 78, CustomIcon::powerIcon,
+                         antPwrOk ? String(antPower) : "--",
+                         antPwrOk ? "W" : "POWER",
+                         antPwrOk, 0x2900, 0xEEF7, 0xFE64, 0xAC63);
+
+      drawSensorPillTile(8, 126, 108, 78, CustomIcon::speedometerIcon,
+                         antSpdOk ? String(antSpeed, 1) : "--",
+                         antSpdOk ? "KM/H" : "SPEED",
+                         antSpdOk, 0x0A2C, 0xD7FB, 0x3DF7, 0x034E);
+
+      drawSensorPillTile(124, 126, 108, 78, CustomIcon::bikeIcon,
+                         antCadOk ? String(antCad) : "--",
+                         antCadOk ? "RPM" : "CAD",
+                         antCadOk, 0x2100, 0xFDE7, 0xFA60, 0xD400);
+
+      bool antScanActive = (antQuickScanMs > 0 && (now - antQuickScanMs < 5000));
+      uint16_t btnBg = antScanActive ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x2100 : 0xFDE7);
+      uint16_t btnFg = antScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xFA60 : 0xD400);
+      display.fillRoundRect(8, 224, 224, 54, 27, btnBg);
+      if (!darkTheme) display.drawRoundRect(8, 224, 224, 54, 27, btnFg);
+      const char* lbl = antReady ? (antScanActive ? "SEARCHING" : "PAIR ANT+") : "STANDBY";
+      int bw = 20 + 8 + textWidth(lbl, 2);
+      int bx = 8 + (224 - bw) / 2;
+      drawCustomIcon(display, bx, 241, btnFg, CustomIcon::antIcon, 20, 20);
+      label(bx + 28, 224 + (54 - cap2) / 2, lbl, 2, btnFg);
+      return;
+    }
+
+    if (quickDetail == 5) {
+      // Minimal Hardware Sensors Panel (3x2 Icon Grid, zero verbose text)
+      extern bool isBaroAvailable;
+      struct SysTile { CustomIcon ico; const char* lbl; bool ok; };
+      bool compOk = compass.ready && (compass.lastSample == 0 || (millis() - compass.lastSample < 3000));
+      const SysTile tiles[6] = {
+        {CustomIcon::switchIcon,    "TOUCH",   touchReady},
+        {CustomIcon::satelliteIcon, "GPS",     gpsDataReady},
+        {CustomIcon::compassIcon,   "COMPASS", compOk},
+        {CustomIcon::elevationIcon, "BARO",    isBaroAvailable},
+        {CustomIcon::gradientIcon,  "IMU",     imu.isReady()},
+        {CustomIcon::sdCardIcon,    "SD CARD", sdOk}
+      };
+      for (int i = 0; i < 6; i++) {
+        int col = i % 2;
+        int row = i / 2;
+        int tx = (col == 0) ? 8 : 124;
+        int ty = 38 + row * 82;
+        bool ok = tiles[i].ok;
+        uint16_t tBg = ok ? (darkTheme ? 0x0940 : 0xD753) : qCardBg;
+        uint16_t tFg = ok ? (darkTheme ? 0x7FE0 : 0x2400) : uiMuted();
+        display.fillRoundRect(tx, ty, 108, 74, 26, tBg);
+        if (!darkTheme) display.drawRoundRect(tx, ty, 108, 74, 26, ok ? tFg : qBorder);
+        display.fillCircle(tx + 90, ty + 17, 3, ok ? (darkTheme ? 0x07E0 : 0x2400) : 0xF800);
+        drawCustomIcon(display, tx + (108 - 24) / 2, ty + 14, ok ? tFg : uiFg(), tiles[i].ico, 24, 24);
+        centeredLabel(tx, ty + 46, 108, tiles[i].lbl, 0, ok ? tFg : uiMuted());
+      }
+      return;
+    }
+
+    if (quickDetail == 3) {
+      // Minimal GPS Pill Fallback
+      drawSensorPillTile(8, 38, 224, 96, CustomIcon::satelliteIconLarge,
+                         ride.gpsFixed ? (String(startSatellites()) + " SATS") : "SEARCHING",
+                         ride.gpsFixed ? "LOCKED" : "WAIT FIX",
+                         ride.gpsFixed, 0x0940, 0xD753, 0x7FE0, 0x2400);
+      display.fillRoundRect(8, 144, 224, 54, 27, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 144, 224, 54, 27, qBorder);
+      String coord = ride.gpsFixed ? (String(ride.lat, 4) + ", " + String(ride.lon, 4)) : "--.----, --.----";
+      centeredLabel(8, 144 + (54 - cap0) / 2, 224, coord, 0, ride.gpsFixed ? uiFg() : uiMuted());
+      display.fillRoundRect(8, 208, 224, 54, 27, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 208, 224, 54, 27, qBorder);
+      centeredLabel(8, 208 + (54 - cap2) / 2, 224, String(ride.speedKmh, 1) + " km/h", 2, uiFg());
+      return;
+    }
+
     if (quickDetail == 6) {
-      label(16, 88, "Connect to CycloComp Wi-Fi");
-      label(16, 108, "Password: cycling1234");
-      label(16, 138, "Open 192.168.4.1");
-      label(16, 158, "in your mobile browser");
+      // Minimal Configure AP Pills
+      display.fillRoundRect(8, 52, 224, 54, 27, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 52, 224, 54, 27, qBorder);
+      centeredLabel(8, 52 + (54 - cap2) / 2, 224, "Wi-Fi: CycloComp", 2, uiFg());
+      display.fillRoundRect(8, 118, 224, 54, 27, qCardBg);
+      if (!darkTheme) display.drawRoundRect(8, 118, 224, 54, 27, qBorder);
+      centeredLabel(8, 118 + (54 - cap2) / 2, 224, "Pass: cycling1234", 2, uiMuted());
+      display.fillRoundRect(8, 184, 224, 54, 27, darkTheme ? 0x09A5 : 0xCFF7);
+      centeredLabel(8, 184 + (54 - cap2) / 2, 224, "192.168.4.1", 2, darkTheme ? 0x475F : 0x0395);
+      return;
     }
-    
     return;
   }
 
@@ -3837,8 +5626,9 @@ static void drawQuickSettings() {
 
   // 1. Live Activity Banner Tile (Top, rounded card)
   display.fillRoundRect(8, 30-offset, 224, 68, 20, 0xF800); // Vibrant Coral Red
-  drawCustomIcon(display, 18, 38-offset, 0xFFFF, runningMode ? CustomIcon::runIconLarge : CustomIcon::bikeIconLarge, 24, 24);
-  label(48, 44-offset, runningMode ? "OUTDOOR RUNNING" : "OUTDOOR CYCLING", 1, 0xFFFF);
+  drawCustomIcon(display, 18, 38-offset, 0xFFFF, currentSportIcon(), 24, 24);
+  const char* liveActTitle = (sportMode == SPORT_WALK) ? "OUTDOOR WALKING" : (sportMode == SPORT_RUN ? "OUTDOOR RUNNING" : "OUTDOOR CYCLING");
+  label(48, 44-offset, liveActTitle, 1, 0xFFFF);
   label(18, 68-offset, durationText(), 3, 0xFFFF);
 
   // Play/Pause circular white button on right of banner
@@ -3865,16 +5655,18 @@ static void drawQuickSettings() {
   
   // Row 0: Wi-Fi & Bluetooth (y = 168 - offset)
   int r0Y = 168 - offset;
-  // Tile 0: Wi-Fi Hotspot
+  // Tile 0: Wi-Fi
   {
     int x = 8, y = r0Y;
+    bool isConnected = (WiFi.status() == WL_CONNECTED);
     bool wifiOn = (WiFi.getMode() != WIFI_OFF);
-    uint16_t bg = wifiOn ? (darkTheme ? 0x09A5 : 0xCFF7) : cardBg;
-    uint16_t fg = wifiOn ? (darkTheme ? 0x475F : 0x0395) : uiFg();
+    uint16_t bg = isConnected ? (darkTheme ? 0x09A5 : 0xCFF7) : cardBg;
+    uint16_t fg = isConnected ? (darkTheme ? 0x475F : 0x0395) : uiFg();
     display.fillRoundRect(x, y, 108, 54, 27, bg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, fg, CustomIcon::hotSpotIcon, 28, 28);
-    if (wifiOn) display.fillCircle(x + 108 - 20, y + 16, 3, 0x07E0);
+    CustomIcon wifiIco = isConnected ? CustomIcon::wifiConnectedIcon : CustomIcon::wifiDisconnectedIcon;
+    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, fg, wifiIco, 28, 28);
+    if (isConnected) display.fillCircle(x + 108 - 20, y + 16, 3, 0x07E0);
   }
 
   // Tile 1: Bluetooth (Icon + Connected Count)
@@ -3913,30 +5705,44 @@ static void drawQuickSettings() {
     label(startX + 36, y + 18, satStr, 3, fg);
   }
 
-  // Tile 3: Theme Toggle (Icon Only)
+  // Tile 3: ANT+ (Icon + Connected Sensor Count)
   {
     int x = 124, y = r1Y;
+    uint32_t now = millis();
+    int aCount = 0;
+    if (antHRMs > 0 && (now - antHRMs < 5000)) aCount++;
+    if (antPowerMs > 0 && (now - antPowerMs < 5000)) aCount++;
+    if (antSpeedMs > 0 && (now - antSpeedMs < 5000)) aCount++;
+    if (antCadMs > 0 && (now - antCadMs < 5000)) aCount++;
+    bool active = antReady && (aCount > 0);
+    uint16_t bg = active ? (darkTheme ? 0x0940 : 0xD753) : cardBg;
+    uint16_t fg = active ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+    display.fillRoundRect(x, y, 108, 54, 27, bg);
+    if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
+    String aStr = String(aCount);
+    int numW = textWidth(aStr, 3);
+    int blockW = 24 + 10 + numW;
+    int startX = x + (108 - blockW) / 2;
+    drawCustomIcon(display, startX, y + (54 - 24) / 2, fg, CustomIcon::antIconLarge, 24, 24);
+    label(startX + 34, y + 18, aStr, 3, fg);
+  }
+
+  // Row 2: Theme Toggle & System Diagnostics (y = 296 - offset)
+  int r2Y = 296 - offset;
+  // Tile 4: Theme Toggle (Icon Only)
+  {
+    int x = 8, y = r2Y;
     display.fillRoundRect(x, y, 108, 54, 27, cardBg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
     drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::themeSwitcherIcon, 28, 28);
   }
 
-  // Row 2: System Diagnostics & Configuration (y = 296 - offset)
-  int r2Y = 296 - offset;
-  // Tile 4: System Diagnostics (Icon Only)
-  {
-    int x = 8, y = r2Y;
-    display.fillRoundRect(x, y, 108, 54, 27, cardBg);
-    if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::systemIcon, 28, 28);
-  }
-
-  // Tile 5: Configuration (Icon Only)
+  // Tile 5: System Diagnostics (Icon Only)
   {
     int x = 124, y = r2Y;
     display.fillRoundRect(x, y, 108, 54, 27, cardBg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::configureIcon, 28, 28);
+    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::systemIcon, 28, 28);
   }
 
   // Row 3: Lock Screen & Power Off (y = 360 - offset)

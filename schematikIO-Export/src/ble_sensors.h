@@ -78,6 +78,7 @@ static void ctsNotifyCallback(NimBLERemoteCharacteristic*, uint8_t* p, size_t le
   time_t epoch = 0;
   if (parseCtsTime(p, len, epoch)) {
     timeval tv = {}; tv.tv_sec = epoch; settimeofday(&tv, nullptr);
+    RtcClock::instance().queueSyncFromWorker(epoch);
     ctsSynced = true; ctsLastSyncMs = millis();
     uiRevision++;
     Serial.printf("CTS: Clock updated via notification: epoch %lld\n", (long long)epoch);
@@ -90,6 +91,7 @@ class CtsCharCallbacks : public NimBLECharacteristicCallbacks {
     time_t epoch = 0;
     if (parseCtsTime((const uint8_t*)val.data(), val.length(), epoch)) {
       timeval tv = {}; tv.tv_sec = epoch; settimeofday(&tv, nullptr);
+      RtcClock::instance().queueSyncFromWorker(epoch);
       ctsSynced = true; ctsLastSyncMs = millis();
       uiRevision++;
       Serial.printf("CTS: Clock set by client write: epoch %lld\n", (long long)epoch);
@@ -198,6 +200,7 @@ static void bleWorker(void*){
           time_t epoch=0;
           if(parseCtsTime((const uint8_t*)val.data(),val.length(),epoch)){
             timeval tv={};tv.tv_sec=epoch;settimeofday(&tv,nullptr);
+            RtcClock::instance().queueSyncFromWorker(epoch);
             ctsSynced=true;ctsLastSyncMs=millis();ctsSyncPending=false;success=true;uiRevision++;
             Serial.printf("CTS: Successfully synced time from phone (epoch %lld)!\n",(long long)epoch);
             if(pCtsChar->canNotify())pCtsChar->subscribe(true,ctsNotifyCallback);

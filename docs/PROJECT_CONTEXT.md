@@ -9,8 +9,7 @@
 **SpeedTracer** (internally `CycloComp V2` in web UI/headers) is an ESP32-S3 multi-sport GPS computer and handheld navigator supporting **Cycling (`SPORT_RIDE`)**, **Running (`SPORT_RUN`)**, and **Walking (`SPORT_WALK`)** modes, built on the **Waveshare ESP32-S3-Touch-LCD-2.8** (V2 Rev1.1, 240x320 SPI TFT with capacitive touch) inside a custom 3D-printed enclosure with an external GEPRC M1025Q GPS+Compass puck, external barometer, and 3000mAh Li-Po pack.
 
 - **Workspace Root:** `c:\Users\srpcr\Desktop\Codespace\SpeedTracerProject`
-- **Primary Firmware Project:** `firmware/` (PlatformIO, `esp32-s3-devkitc-1`, Arduino framework)
-- **Export Mirror:** `schematikIO-Export/src/` — **must keep 100% SHA-256 parity** across all 25 source files in `firmware/src/` after every edit.
+- **Primary Firmware Project:** `firmware/` (PlatformIO, `esp32-s3-devkitc-1`, Arduino framework). `firmware/src/` is the single source of truth.
 - **Other Directories:**
   - `docs/` (`README.md`, `architecture/system_architecture.md`, `roadmap/roadmap.md`, `sample/` sample FIT/GPX)
   - `enclosure/` (3D print STLs / 3MF files: `Speedtracer.stl`, `gpstracking1234.stl`, `gps locator*.zip`)
@@ -104,13 +103,7 @@ Careful core isolation keeps real-time radios smooth and prevents SPI/SD/I2C bus
 ## 6. Build, Flash & Serial Verification Workflow
 
 ```powershell
-# 1. Sync firmware/src -> schematikIO-Export/src and verify 25-file SHA-256 parity
-Copy-Item -Path "firmware\src\*" -Destination "schematikIO-Export\src\" -Force
-$src = Get-ChildItem -File "firmware\src"; $dstDir = "schematikIO-Export\src"; $mismatches = 0
-foreach ($f in $src) { $d = Join-Path $dstDir $f.Name; if (-not (Test-Path $d) -or ((Get-FileHash $f.FullName).Hash -ne (Get-FileHash $d).Hash)) { Write-Output "MISMATCH: $($f.Name)"; $mismatches++ } }
-Write-Output "Checked $($src.Count) files, mismatches=$mismatches"
-
-# 2. Compile & Upload to COM4 (PlatformIO)
+# Compile & Upload to COM4 (PlatformIO)
 & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -d firmware -e esp32-s3-devkitc-1 -t upload --upload-port COM4
 ```
 - **Latest Verified Build (`2026-12-13`):** Compiles cleanly with zero warnings (`RAM: 39.7%` = `130,212 / 327,680 B`, `Flash: 61.1%` = `2,042,397 / 3,342,336 B`), flashed to `COM4`.

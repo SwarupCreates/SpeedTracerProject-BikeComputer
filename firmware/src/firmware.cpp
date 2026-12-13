@@ -1132,6 +1132,18 @@ static bool     rideStarted  = false;
 static float    lastLat      = 0, lastLon = 0, lastAltM = 0;
 static float    distAccum    = 0;
 float           distAnchorLat = 0.0f, distAnchorLon = 0.0f;
+static float    lastTrackLat = 0.0f, lastTrackLon = 0.0f;
+static uint32_t lastTrackCommitMs = 0, lastGoodGpsMs = 0;
+static float    pendingSettleLat = 0.0f, pendingSettleLon = 0.0f;
+static uint8_t  gpsSettleCount = 0;
+static bool     trackDropoutPending = false;
+static bool     candTrackValid = false, candTrackBreakSeg = false;
+static float    candTrackLat = 0.0f, candTrackLon = 0.0f, candTrackAlt = 0.0f;
+static uint32_t candTrackSec = 0, candTrackMs = 0;
+static bool     s_gpsQualityOk = false, s_gpsSettledNow = false;
+static uint8_t  baroFailStreak = 0;
+static float    lastBaroAltM = 0.0f;
+static bool     hasLastBaroAlt = false;
 bool            autoPauseEnabled = true;
 bool            autoPaused = false;
 uint32_t        autoPauseStartMs = 0;
@@ -1870,6 +1882,25 @@ static void resetActivityTelemetry() {
   lastLon = 0.0f;
   distAnchorLat = 0.0f;
   distAnchorLon = 0.0f;
+  lastTrackLat = 0.0f;
+  lastTrackLon = 0.0f;
+  lastTrackCommitMs = 0;
+  lastGoodGpsMs = 0;
+  pendingSettleLat = 0.0f;
+  pendingSettleLon = 0.0f;
+  gpsSettleCount = 0;
+  trackDropoutPending = false;
+  candTrackValid = false;
+  candTrackBreakSeg = false;
+  candTrackLat = 0.0f;
+  candTrackLon = 0.0f;
+  candTrackAlt = 0.0f;
+  candTrackSec = 0;
+  candTrackMs = 0;
+  s_gpsQualityOk = false;
+  s_gpsSettledNow = false;
+  lastBaroAltM = 0.0f;
+  hasLastBaroAlt = false;
   s_filteredGpsSpeed = 0.0f;
   s_elevMin = 0.0f;
   s_elevMax = 0.0f;
@@ -1898,15 +1929,10 @@ static bool beginActivityFile() {
   resetActivityTelemetry();
   time_t now=time(nullptr);
   if (gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2024) {
-    struct tm t = {0};
-    t.tm_year = gps.date.year() - 1900;
-    t.tm_mon  = gps.date.month() - 1;
-    t.tm_mday = gps.date.day();
-    t.tm_hour = gps.time.hour();
-    t.tm_min  = gps.time.minute();
-    t.tm_sec  = gps.time.second();
-    time_t gpsEpoch = mktime(&t);
-    if (gpsEpoch >= 1704067200) {
+    int64_t ep = RtcClock::utcCalendarToEpoch(gps.date.year(), gps.date.month(), gps.date.day(),
+                                              gps.time.hour(), gps.time.minute(), gps.time.second());
+    if (ep >= 1704067200LL) {
+      time_t gpsEpoch = (time_t)ep;
       struct timeval tv = { .tv_sec = gpsEpoch, .tv_usec = 0 };
       settimeofday(&tv, nullptr);
       now = gpsEpoch;
@@ -2083,7 +2109,43 @@ static void updateMaxSpeed(float currentSpeed) {
   }
 }
 
+static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg) {
+  if (breakSeg && activityFile) {
+    archiveBreakSegment();
+  }
+  if (activityFile) {
+    float savedAlt = ride.altM;
+    ride.altM = alt;
+    fitPoint(lat, lon);
+    archivePoint(lat, lon);
+    ride.altM = savedAlt;
+  }
+  if (track) {
+    if (trackLen >= MAX_TRACK) {
+      int half = MAX_TRACK / 2;
+      int newHalf = half / 2;
+      for (int i = 1; i < newHalf; i++) track[i] = track[i * 2];
+      int remaining = MAX_TRACK - half;
+      memmove(&track[newHalf], &track[half], remaining * sizeof(TrackPoint));
+      trackLen = newHalf + remaining;
+    }
+    track[trackLen++] = {lat, lon, alt, elapsedSec};
+  }
+  lastTrackLat = lat;
+  lastTrackLon = lon;
+  lastTrackCommitMs = ptMs;
+}
+
+static void flushPendingTrackCandidate() {
+  if (!candTrackValid) return;
+  commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg);
+  candTrackValid = false;
+  candTrackBreakSeg = false;
+  trackDropoutPending = false;
+}
+
 static void saveActivity() {
+  flushPendingTrackCandidate();
   if(activityFile){bool ok=fitFinish();archiveFinish(ok);activityMessage=ok?"Saved "+String(activityPoints)+" FIT points":"FIT save failed";}
   else activityMessage="No open activity to save";
   rideStarted=false;
@@ -3865,14 +3927,14 @@ void loop() {
   static uint32_t clockSyncMs=0;
   if(gps.date.isValid() && gps.time.isValid() && gps.date.age()<2000 && gps.time.age()<2000 &&
      (clockSyncMs==0 || millis()-clockSyncMs>=60000) && gps.date.year()>=2024){
-    struct tm utc={};
-    utc.tm_year=gps.date.year()-1900;utc.tm_mon=gps.date.month()-1;utc.tm_mday=gps.date.day();
-    utc.tm_hour=gps.time.hour();utc.tm_min=gps.time.minute();utc.tm_sec=gps.time.second();
-    // mktime interprets Kolkata local time: add its offset to recover the UTC epoch.
-    time_t epoch=mktime(&utc)+19800;
-    timeval tv={};tv.tv_sec=epoch;settimeofday(&tv,nullptr);clockSyncMs=millis();
-    RtcClock::instance().writeUtc(epoch, true, false);
-    persistSystemTime();
+    int64_t ep = RtcClock::utcCalendarToEpoch(gps.date.year(), gps.date.month(), gps.date.day(),
+                                              gps.time.hour(), gps.time.minute(), gps.time.second());
+    if (ep >= 1704067200LL) {
+      time_t epoch = (time_t)ep;
+      timeval tv={};tv.tv_sec=epoch;settimeofday(&tv,nullptr);clockSyncMs=millis();
+      RtcClock::instance().writeUtc(epoch, true, false);
+      persistSystemTime();
+    }
   }
   RtcClock::instance().pollSntpSync();
   AssistNowService::instance().update(
@@ -3902,16 +3964,54 @@ void loop() {
 
   if (gps.location.isValid() && gps.location.isUpdated()) {
     float nLat = (float)gps.location.lat(), nLon = (float)gps.location.lng();
+    uint32_t nowMs = millis();
 
-    // Check GPS fix quality: accept fixes with PDOP/HDOP < 6.0f, or valid 3D fixes when DOP is unavailable
+    // Strict outdoor fix quality gate: require PDOP/HDOP, hAccM, and >=4 satellites used
     bool goodFixQuality = true;
-    if (geprcGps.lastPvt && (millis() - geprcGps.lastPvt < 3000)) {
-      goodFixQuality = (geprcGps.pdop < 6.0f);
+    if (geprcGps.lastPvt && (nowMs - geprcGps.lastPvt < 3000)) {
+      goodFixQuality = (geprcGps.pdop <= 3.6f) && (geprcGps.hAccM <= 22.0f) && (geprcGps.satellitesUsed >= 4);
     } else if (gps.hdop.isValid() && (gps.hdop.age() < 5000)) {
-      goodFixQuality = (gps.hdop.hdop() < 6.0f);
+      goodFixQuality = (gps.hdop.hdop() <= 3.5f) && (startSatellites() >= 4);
+    } else {
+      goodFixQuality = (startSatellites() >= 4);
     }
 
-    if (ride.gpsFixed && goodFixQuality) {
+    if (!goodFixQuality) {
+      if (lastGoodGpsMs > 0 && (nowMs - lastGoodGpsMs) > 6000UL) {
+        gpsSettleCount = 0;
+        trackDropoutPending = true;
+      }
+    } else {
+      if (lastGoodGpsMs > 0 && (nowMs - lastGoodGpsMs) > 6000UL) {
+        gpsSettleCount = 0;
+        trackDropoutPending = true;
+      }
+      lastGoodGpsMs = nowMs;
+
+      // Re-acquisition settling gate: require 2 consecutive coherent fixes within <=20m after a dropout
+      if (gpsSettleCount == 0) {
+        pendingSettleLat = nLat;
+        pendingSettleLon = nLon;
+        gpsSettleCount = 1;
+      } else if (gpsSettleCount == 1) {
+        float settleM = haversineKm(pendingSettleLat, pendingSettleLon, nLat, nLon) * 1000.0f;
+        if (settleM <= 20.0f) {
+          gpsSettleCount = 2;
+        } else {
+          pendingSettleLat = nLat;
+          pendingSettleLon = nLon;
+        }
+      }
+    }
+    bool gpsSettled = goodFixQuality && (gpsSettleCount >= 2);
+    s_gpsQualityOk = goodFixQuality;
+    s_gpsSettledNow = gpsSettled;
+
+    // Physical movement envelope per sport (rejects indoor/urban multipath teleports & 56-94 km/h walk spikes)
+    float maxSportJumpKmh = (sportMode == SPORT_WALK) ? 15.0f : ((sportMode == SPORT_RUN) ? 28.0f : 75.0f);
+    float maxBurstM       = (sportMode == SPORT_WALK) ? 18.0f : ((sportMode == SPORT_RUN) ? 35.0f : 100.0f);
+
+    if (ride.gpsFixed && gpsSettled) {
       AssistNowService::instance().recordFixLocation(nLat, nLon, gps.altitude.isValid() ? (float)gps.altitude.meters() : 0.0f);
     }
 
@@ -3919,7 +4019,7 @@ void loop() {
     // Protect user manual calibration from indoor GPS drift / multipath noise!
     if (!userAltCalibrated && isBaroAvailable && lastPressurePa >= 30000.0f && lastPressurePa <= 125000.0f && ride.gpsFixed &&
         gps.altitude.isValid() && gps.altitude.age() < 2000 && startSatellites() >= 8 &&
-        ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f))) {
+        ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f))) {
       float gpsAlt = (float)gps.altitude.meters();
       if (gpsAlt >= 5.0f && gpsAlt < 9000.0f) {
         float pTarget = lastPressurePa / powf(1.0f - (gpsAlt / 44330.0f), 5.255f);
@@ -3929,7 +4029,7 @@ void loop() {
       }
     }
 
-    if (rideStarted && !ridePaused && !autoPaused) {
+    if (rideStarted && !ridePaused && !autoPaused && gpsSettled) {
       static uint32_t lastDistCommitMs = 0;
 
       // Anchor holds its position until distance exceeds displacement threshold,
@@ -3937,118 +4037,190 @@ void loop() {
       if (distAnchorLat == 0.0f || distAnchorLon == 0.0f) {
         distAnchorLat = nLat;
         distAnchorLon = nLon;
-        lastDistCommitMs = millis();
+        lastDistCommitMs = nowMs;
         lastAltM = ride.altM;
       } else {
         float delta = haversineKm(distAnchorLat, distAnchorLon, nLat, nLon);
-        uint32_t dtMs = millis() - lastDistCommitMs;
+        uint32_t dtMs = nowMs - lastDistCommitMs;
         float dtSec = dtMs > 0 ? (dtMs / 1000.0f) : 1.0f;
         float impliedSpeedKmh = (dtSec > 0.05f) ? ((delta / dtSec) * 3600.0f) : 0.0f;
 
-        // Current speed check (GPS or BLE sensor)
-        float curSpd = ride.speedKmh > 0.0f ? ride.speedKmh : (gps.speed.isValid() && gps.speed.age() < 3000 ? (float)gps.speed.kmph() : 0.0f);
-        if (!isFootSport() && bleSpeedReady) curSpd = max(curSpd, bleSpeed);
-
-        // Movement conditions:
-        // Accumulate once displaced at least 1.0 meter (0.0010 km) from anchor,
-        // capturing walking steps (~0.5 to 1.5 m/s) and runs/rides cleanly.
-        bool hasMoved = (delta >= 0.0010f && delta < 0.200f && impliedSpeedKmh < 130.0f);
-        float minMotionSpd = (sportMode == SPORT_WALK) ? 0.2f : ((sportMode == SPORT_RUN) ? 0.3f : 0.6f);
-        bool isMotion = (curSpd >= minMotionSpd) || (impliedSpeedKmh >= minMotionSpd);
-
-        if (goodFixQuality && hasMoved && isMotion) {
-          distAccum += delta;
-          ride.distanceKm = distAccum;
+        if (trackDropoutPending && dtSec >= 30.0f && (delta * 1000.0f) >= 40.0f) {
+          // Recovering far from pre-dropout exit across an indoor dead zone: re-anchor cleanly without fake teleport distance
           distAnchorLat = nLat;
           distAnchorLon = nLon;
-          lastDistCommitMs = millis();
+          lastDistCommitMs = nowMs;
+        } else {
+          // Current speed check (GPS or BLE sensor)
+          float curSpd = ride.speedKmh > 0.0f ? ride.speedKmh : (gps.speed.isValid() && gps.speed.age() < 3000 ? (float)gps.speed.kmph() : 0.0f);
+          if (!isFootSport() && bleSpeedReady) curSpd = max(curSpd, bleSpeed);
 
-          // Grade: alt change / horizontal distance (only over >= 5m to avoid division noise)
-          if (delta >= 0.005f) {
-            float altDelta = ride.altM - lastAltM;
-            float rawGrade = (altDelta / (delta * 1000.0f)) * 100.0f;
-            ride.gradePercent = constrain((0.65f * ride.gradePercent) + (0.35f * rawGrade), -30.0f, 30.0f);
-            lastAltM = ride.altM;
-          }
+          bool plausibleJump = (impliedSpeedKmh <= maxSportJumpKmh) && !(dtSec <= 4.5f && (delta * 1000.0f) > maxBurstM);
+          bool hasMoved = (delta >= 0.0010f) && plausibleJump;
+          float minMotionSpd = (sportMode == SPORT_WALK) ? 0.2f : ((sportMode == SPORT_RUN) ? 0.3f : 0.6f);
+          bool isMotion = (curSpd >= minMotionSpd) || (impliedSpeedKmh >= minMotionSpd);
 
-          // Advance route waypoint strictly based on progress along segment (prevent premature elapsed trail at start)
-          if (routeLen > 1 && nav.routeIndex < routeLen - 1) {
-            float p0Lat = route[nav.routeIndex].lat;
-            float p0Lon = route[nav.routeIndex].lon;
-            float p1Lat = route[nav.routeIndex + 1].lat;
-            float p1Lon = route[nav.routeIndex + 1].lon;
+          if (hasMoved && isMotion) {
+            distAccum += delta;
+            ride.distanceKm = distAccum;
+            distAnchorLat = nLat;
+            distAnchorLon = nLon;
+            lastDistCommitMs = nowMs;
 
-            float cosLat = cosf(radians(p0Lat));
-            float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
-            float dy = (p1Lat - p0Lat) * 111320.0f;
-            float segLenSq = dx * dx + dy * dy;
-
-            if (segLenSq > 1.0f) {
-              float ux = (nLon - p0Lon) * (111320.0f * cosLat);
-              float uy = (nLat - p0Lat) * 111320.0f;
-              float t = (ux * dx + uy * dy) / segLenSq;
-              float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
-
-              // Advance to next waypoint only if user has traversed >= 85% of segment and is within 35m corridor
-              if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
-                nav.routeIndex++;
-              }
-            } else {
-              nav.routeIndex++;
+            // Grade: alt change / horizontal distance (only over >= 5m to avoid division noise)
+            if (delta >= 0.005f) {
+              float altDelta = ride.altM - lastAltM;
+              float rawGrade = (altDelta / (delta * 1000.0f)) * 100.0f;
+              ride.gradePercent = constrain((0.65f * ride.gradePercent) + (0.35f * rawGrade), -30.0f, 30.0f);
+              lastAltM = ride.altM;
             }
 
-            int next = min(nav.routeIndex + 1, routeLen - 1);
-            nav.remainDistKm = haversineKm(nLat, nLon, route[next].lat, route[next].lon);
-            for (int k = next; k < routeLen - 1; k++) nav.remainDistKm += haversineKm(route[k].lat, route[k].lon, route[k+1].lat, route[k+1].lon);
-            nav.bearingDeg = bearingTo(nLat, nLon, route[next].lat, route[next].lon);
+            // Advance route waypoint strictly based on progress along segment (prevent premature elapsed trail at start)
+            if (routeLen > 1 && nav.routeIndex < routeLen - 1) {
+              float p0Lat = route[nav.routeIndex].lat;
+              float p0Lon = route[nav.routeIndex].lon;
+              float p1Lat = route[nav.routeIndex + 1].lat;
+              float p1Lon = route[nav.routeIndex + 1].lon;
+
+              float cosLat = cosf(radians(p0Lat));
+              float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
+              float dy = (p1Lat - p0Lat) * 111320.0f;
+              float segLenSq = dx * dx + dy * dy;
+
+              if (segLenSq > 1.0f) {
+                float ux = (nLon - p0Lon) * (111320.0f * cosLat);
+                float uy = (nLat - p0Lat) * 111320.0f;
+                float t = (ux * dx + uy * dy) / segLenSq;
+                float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
+
+                // Advance to next waypoint only if user has traversed >= 85% of segment and is within 35m corridor
+                if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
+                  nav.routeIndex++;
+                }
+              } else {
+                nav.routeIndex++;
+              }
+
+              int next = min(nav.routeIndex + 1, routeLen - 1);
+              nav.remainDistKm = haversineKm(nLat, nLon, route[next].lat, route[next].lon);
+              for (int k = next; k < routeLen - 1; k++) nav.remainDistKm += haversineKm(route[k].lat, route[k].lon, route[k+1].lat, route[k+1].lon);
+              nav.bearingDeg = bearingTo(nLat, nLon, route[next].lat, route[next].lon);
+            }
+          } else if (dtMs > 3000) {
+            // Keep time anchor fresh so dtSec does not explode while stationary
+            lastDistCommitMs = nowMs;
           }
-        } else if (impliedSpeedKmh > 130.0f || delta >= 0.200f) {
-          // Reject multipath teleport jump: reset anchor to current point without accumulating
-          distAnchorLat = nLat;
-          distAnchorLon = nLon;
-          lastDistCommitMs = millis();
-        } else if (dtMs > 3000) {
-          // Keep time anchor fresh so dtSec does not explode while stationary
-          lastDistCommitMs = millis();
         }
       }
     }
-    lastLat = ride.lat = nLat;
-    lastLon = ride.lon = nLon;
-    ride.gpsFixed = gps.location.age() < 3000;
+    if (gpsSettled) {
+      lastLat = ride.lat = nLat;
+      lastLon = ride.lon = nLon;
+    }
+    ride.gpsFixed = gps.location.isValid() && (gps.location.age() < 3000) && goodFixQuality;
 
     // Update nav
-    if (nav.hasDestination) {
+    if (gpsSettled && nav.hasDestination) {
       nav.remainDistKm = haversineKm(nLat, nLon, nav.destLat, nav.destLon);
       nav.bearingDeg   = bearingTo(nLat, nLon, nav.destLat, nav.destLon);
     }
 
-    // Track breadcrumb every 3s while moving
-    if (rideStarted && !ridePaused && !autoPaused && millis() - lastTrackMs > 3000) {
-      lastTrackMs = millis();
-      if(activityFile){fitPoint(nLat,nLon);archivePoint(nLat,nLon);}
-      if (track) {
-        if (trackLen >= MAX_TRACK) {
-          // Decimate older half: discard every 2nd point to compress and make room
-          int half = MAX_TRACK / 2;
-          int newHalf = half / 2;
-          for (int i = 1; i < newHalf; i++) {
-            track[i] = track[i * 2];
-          }
-          int remaining = MAX_TRACK - half;
-          memmove(&track[newHalf], &track[half], remaining * sizeof(TrackPoint));
-          trackLen = newHalf + remaining;
+    // Track breadcrumb every 3s via 1-point lookahead detour & physical-velocity filter
+    if (rideStarted && !ridePaused && !autoPaused && gpsSettled && (nowMs - lastTrackMs > 3000)) {
+      auto isSegmentImpossible = [&](float aLat, float aLon, uint32_t aMs, float bLat, float bLon, uint32_t bMs) -> bool {
+        if (aMs == 0 || bMs <= aMs) return false;
+        float dtS = (bMs - aMs) / 1000.0f;
+        float dM  = haversineKm(aLat, aLon, bLat, bLon) * 1000.0f;
+        float kmh = (dtS > 0.1f) ? ((dM / 1000.0f) / (dtS / 3600.0f)) : 0.0f;
+        if (dtS <= 4.5f && dM > maxBurstM) return true;
+        if (kmh > maxSportJumpKmh) return true;
+        return false;
+      };
+
+      if (lastTrackCommitMs == 0) {
+        lastTrackMs = nowMs;
+        trackDropoutPending = false;
+        commitTrackPoint(nLat, nLon, ride.altM, ride.elapsedSec, nowMs, false);
+      } else if (!candTrackValid) {
+        if (!isSegmentImpossible(lastTrackLat, lastTrackLon, lastTrackCommitMs, nLat, nLon, nowMs)) {
+          float dtPrevS = (nowMs - lastTrackCommitMs) / 1000.0f;
+          float dPrevM  = haversineKm(lastTrackLat, lastTrackLon, nLat, nLon) * 1000.0f;
+          candTrackValid = true;
+          candTrackLat = nLat;
+          candTrackLon = nLon;
+          candTrackAlt = ride.altM;
+          candTrackSec = ride.elapsedSec;
+          candTrackMs = nowMs;
+          candTrackBreakSeg = (trackDropoutPending && dtPrevS >= 30.0f && dPrevM >= 40.0f);
+          lastTrackMs = nowMs;
         }
-        track[trackLen++] = {nLat, nLon, ride.altM, ride.elapsedSec};
+      } else {
+        // Evaluate buffered candidate between last committed track point and incoming point
+        float d_lc = haversineKm(lastTrackLat, lastTrackLon, candTrackLat, candTrackLon) * 1000.0f;
+        float d_cp = haversineKm(candTrackLat, candTrackLon, nLat, nLon) * 1000.0f;
+        float d_lp = haversineKm(lastTrackLat, lastTrackLon, nLat, nLon) * 1000.0f;
+        float dt_lc = max(0.5f, (candTrackMs - lastTrackCommitMs) / 1000.0f);
+        float dt_cp = max(0.5f, (nowMs - candTrackMs) / 1000.0f);
+        float v_lc = (d_lc / 1000.0f) / (dt_lc / 3600.0f);
+        float v_cp = (d_cp / 1000.0f) / (dt_cp / 3600.0f);
+
+        bool detourSpike = (d_lc > 12.0f && d_cp > 12.0f && d_lp < 0.48f * (d_lc + d_cp));
+        bool burstSpike  = (dt_lc <= 4.5f && d_lc > maxBurstM) || (v_lc > maxSportJumpKmh);
+        bool bounceSpike = (v_cp > maxSportJumpKmh && v_lc > (isFootSport() ? 8.0f : 25.0f));
+
+        if (detourSpike || burstSpike || bounceSpike) {
+          // Drop the erratic candidate; test incoming point cleanly against last committed point
+          candTrackValid = false;
+          candTrackBreakSeg = false;
+          if (!isSegmentImpossible(lastTrackLat, lastTrackLon, lastTrackCommitMs, nLat, nLon, nowMs)) {
+            float dtPrevS = (nowMs - lastTrackCommitMs) / 1000.0f;
+            float dPrevM  = haversineKm(lastTrackLat, lastTrackLon, nLat, nLon) * 1000.0f;
+            candTrackValid = true;
+            candTrackLat = nLat;
+            candTrackLon = nLon;
+            candTrackAlt = ride.altM;
+            candTrackSec = ride.elapsedSec;
+            candTrackMs = nowMs;
+            candTrackBreakSeg = (trackDropoutPending && dtPrevS >= 30.0f && dPrevM >= 40.0f);
+            lastTrackMs = nowMs;
+          }
+        } else {
+          // Verified by both neighbors -> commit buffered candidate and promote incoming point
+          commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg);
+          trackDropoutPending = false;
+          candTrackValid = false;
+          candTrackBreakSeg = false;
+          if (!isSegmentImpossible(lastTrackLat, lastTrackLon, lastTrackCommitMs, nLat, nLon, nowMs)) {
+            candTrackValid = true;
+            candTrackLat = nLat;
+            candTrackLon = nLon;
+            candTrackAlt = ride.altM;
+            candTrackSec = ride.elapsedSec;
+            candTrackMs = nowMs;
+          }
+          lastTrackMs = nowMs;
+        }
       }
     }
   } else if (!gps.location.isValid()) {
     ride.gpsFixed = false;
+    s_gpsQualityOk = false;
+    s_gpsSettledNow = false;
   }
 
-  ride.gpsFixed = gps.location.isValid() && gps.location.age() < 3000;
-  float rawGpsSpeed = (ride.gpsFixed && gps.speed.isValid() && gps.speed.age() < 3000) ? (float)gps.speed.kmph() : 0.0f;
-  
+  ride.gpsFixed = gps.location.isValid() && (gps.location.age() < 3000) && s_gpsQualityOk;
+  float maxSportSpeedKmh = (sportMode == SPORT_WALK) ? 15.0f : ((sportMode == SPORT_RUN) ? 28.0f : 75.0f);
+  bool gpsSpeedTrusted = ride.gpsFixed && s_gpsSettledNow &&
+                         (!geprcGps.lastPvt || (millis() - geprcGps.lastPvt >= 3000) || (geprcGps.sAccKmh <= (isFootSport() ? 6.0f : 15.0f)));
+  float rawGpsSpeed = (gpsSpeedTrusted && gps.speed.isValid() && gps.speed.age() < 3000) ? (float)gps.speed.kmph() : 0.0f;
+
+  // Reject impossible sport velocity spikes or huge 1-sample multipath jumps
+  if (rawGpsSpeed > maxSportSpeedKmh) {
+    rawGpsSpeed = s_filteredGpsSpeed;
+  } else if (s_filteredGpsSpeed > 0.0f && fabsf(rawGpsSpeed - s_filteredGpsSpeed) > (isFootSport() ? 8.0f : 20.0f)) {
+    rawGpsSpeed = s_filteredGpsSpeed;
+  }
+
   // GPS noise deadzones:
   // In outdoor ride / walk: stationary jitter up to ~0.35 km/h (walking), 0.6 km/h (running) or 1.2 km/h (cycling)
   float speedDeadzone = (sportMode == SPORT_WALK) ? 0.35f : ((sportMode == SPORT_RUN) ? 0.6f : 1.2f);
@@ -4057,7 +4229,11 @@ void loop() {
   }
 
   // Low-pass EMA filter on GPS speed to reject sudden 1-sample noise spikes
-  if (rawGpsSpeed <= 0.0f) {
+  if (!gpsSpeedTrusted) {
+    // Decay smoothly on brief signal dropout without letting garbage 56-94 km/h spikes leak in
+    s_filteredGpsSpeed *= 0.85f;
+    if (s_filteredGpsSpeed < speedDeadzone) s_filteredGpsSpeed = 0.0f;
+  } else if (rawGpsSpeed <= 0.0f) {
     s_filteredGpsSpeed = 0.0f;
   } else {
     if (s_filteredGpsSpeed <= 0.0f) {
@@ -4068,7 +4244,7 @@ void loop() {
   }
   ride.speedKmh = s_filteredGpsSpeed;
   // Indoors / no-GPS fallback for Walk & Run using live IMU cadence/stride speed
-  if (!ride.gpsFixed && isFootSport() && rideStarted && !ridePaused && !autoPaused &&
+  if ((!ride.gpsFixed || !gpsSpeedTrusted) && isFootSport() && rideStarted && !ridePaused && !autoPaused &&
       imu.isReady() && imu.getCadenceSpm() > 0 && imu.stepSpeedKmh >= 0.5f) {
     ride.speedKmh = imu.stepSpeedKmh;
   }
@@ -4225,10 +4401,11 @@ void loop() {
     }
 
     if(readSuccess){
+      baroFailStreak = 0;
       lastPressurePa = currentPressure;
       // GPS altitude drift calibration:
       // If uncalibrated, snap immediately. Once calibrated, slowly pull towards solid outdoor GPS altitude (sats >= 8, hdop < 1.3)
-      if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f))) {
+      if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f))) {
         float gpsAlt = (float)gps.altitude.meters();
         if (gpsAlt > 0.0f && gpsAlt < 9000.0f) {
           float pTarget = currentPressure / powf(1.0f - (gpsAlt / 44330.0f), 5.255f);
@@ -4238,7 +4415,12 @@ void loop() {
         }
       }
       if (altCalibrated && dynamicSeaLevelPa >= 87000.0f) {
-        ride.altM = 44330.0f * (1.0f - powf(currentPressure / dynamicSeaLevelPa, 0.1903f));
+        float rawBaroAlt = 44330.0f * (1.0f - powf(currentPressure / dynamicSeaLevelPa, 0.1903f));
+        if (!hasLastBaroAlt || fabsf(rawBaroAlt - lastBaroAltM) <= 5.0f) {
+          lastBaroAltM = hasLastBaroAlt ? (0.80f * lastBaroAltM + 0.20f * rawBaroAlt) : rawBaroAlt;
+          hasLastBaroAlt = true;
+          ride.altM = lastBaroAltM;
+        }
       } else if (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 3000) {
         float rawAlt = (float)gps.altitude.meters();
         filteredGpsAlt = (!isfinite(filteredGpsAlt) || filteredGpsAlt == 0.0f) ? rawAlt : (0.80f * filteredGpsAlt + 0.20f * rawAlt);
@@ -4247,9 +4429,12 @@ void loop() {
         ride.altM = NAN;
       }
     } else {
-      isBaroAvailable = false;
-      bmpOk = false;
-      uiRevision++;
+      if (baroFailStreak < 255) baroFailStreak++;
+      if (baroFailStreak >= 10) {
+        isBaroAvailable = false;
+        bmpOk = false;
+        uiRevision++;
+      }
     }
   }
 
@@ -4315,7 +4500,7 @@ void loop() {
       ride.gradePercent = 0.0f;
     }
   }
-  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;nav.remainDistKm=0;lastLat=0;lastLon=0;distAnchorLat=0;distAnchorLon=0;}
+  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
 
   // Speed source
   if (!isFootSport() && sensors.speedPhysical && millis()-externalSensorMs<5000)

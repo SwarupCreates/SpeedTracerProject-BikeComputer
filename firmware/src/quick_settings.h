@@ -699,15 +699,23 @@ static void drawLibrary(){
       }
     }
 
-    // --- ROW 3: Elevation Gain (Left) & Calories (Right) ---
+    // --- ROW 3: Step Count (Walk) / Elevation Gain (Run & Ride) (Left) & Calories (Right) ---
     int row3Y = topY + 188;
-    // 3A. Elevation Gain Card (108x68) - Exact uniform 24x24 icon size
+    // 3A. Step Count (Walk) / Elevation Gain Card (108x68) - Exact uniform 24x24 icon size
     if (row3Y + 68 >= 68 && row3Y < 290) {
       display.fillRoundRect(8, row3Y, 108, 68, 10, uiCard());
       if (!darkTheme) display.drawRoundRect(8, row3Y, 108, 68, 10, 0xD69A);
-      drawCustomIcon(display, 8 + (108 - 24) / 2, row3Y + 9, 0xFDC0, CustomIcon::elevationIcon, 24, 24);
-      String elevStr = previewElevation ? (String((int)previewGain) + "M") : "--M";
-      centeredLabel(8, row3Y + 44, 108, elevStr, 2, uiFg());
+      if (isWalk) {
+        uint32_t savedSteps = archiveSummary["steps"].is<uint32_t>() ? archiveSummary["steps"].as<uint32_t>()
+                            : (archiveSummary["steps"].is<int>() ? (uint32_t)max(0, archiveSummary["steps"].as<int>()) : 0);
+        drawCustomIcon(display, 8 + (108 - 24) / 2, row3Y + 9, 0x2EC8, CustomIcon::msStepsIcon, 24, 24);
+        String stepStr = (savedSteps > 0) ? String(savedSteps) : "--";
+        centeredLabel(8, row3Y + 44, 108, stepStr, 2, uiFg());
+      } else {
+        drawCustomIcon(display, 8 + (108 - 24) / 2, row3Y + 9, 0xFDC0, CustomIcon::elevationIcon, 24, 24);
+        String elevStr = previewElevation ? (String((int)previewGain) + "M") : "--M";
+        centeredLabel(8, row3Y + 44, 108, elevStr, 2, uiFg());
+      }
     }
 
     // 3B. Calories Card (108x68) - Exact uniform 24x24 icon size

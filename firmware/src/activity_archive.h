@@ -11,6 +11,11 @@ static void archiveBegin(){
  samplesFile=SD_MMC.open(companion(activityPath,".csv"),FILE_WRITE);
  if(samplesFile)samplesFile.println("seconds,heart_rate_bpm,speed_kmh,power_w");
 }
+static void archiveBreakSegment(){
+ if(!gpxFile)return;
+ gpxFile.print("</trkseg>\n<trkseg>\n");
+ gpxFile.flush();
+}
 static void archivePoint(double lat,double lon){
  if(!gpxFile)return;
  gpxFile.printf("<trkpt lat=\"%.7f\" lon=\"%.7f\">",lat,lon);

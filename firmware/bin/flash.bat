@@ -1,6 +1,6 @@
 @echo off
 echo ========================================================
-echo  SpeedTracer ESP32-S3 Firmware Flasher (Schematik.io Build)
+echo  SpeedTracer ESP32-S3 Firmware Flasher
 echo ========================================================
 echo.
 echo Make sure your Waveshare ESP32-S3-Touch-LCD-2.8 is plugged in via USB Type-C.

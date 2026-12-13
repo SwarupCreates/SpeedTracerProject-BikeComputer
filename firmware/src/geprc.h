@@ -48,9 +48,17 @@ class GeprcGps {
     if (nmeaIdx < sizeof(nmeaBuf) - 1) nmeaBuf[nmeaIdx++] = (char)c;
   }
   int32_t i32(int n){uint32_t v=uint32_t(p[n])|uint32_t(p[n+1])<<8|uint32_t(p[n+2])<<16|uint32_t(p[n+3])<<24;return (int32_t)v;}
+  uint32_t u32(int n){return uint32_t(p[n])|uint32_t(p[n+1])<<8|uint32_t(p[n+2])<<16|uint32_t(p[n+3])<<24;}
   void sentence(TinyGPSPlus &gps,const char* s){uint8_t ck=0;gps.encode('$');for(const char*c=s;*c;c++){ck^=*c;gps.encode(*c);}char tail[8];snprintf(tail,sizeof(tail),"*%02X\r\n",ck);for(char*c=tail;*c;c++)gps.encode(*c);}
   void publish(TinyGPSPlus &gps){
-    if(len!=92 || cls!=1 || id!=7 || !(p[21]&1) || p[20]<2 || p[20]>4)return;
+    if(len!=92 || cls!=1 || id!=7)return;
+    fixType = p[20];
+    hAccM = u32(40) * 0.001f;
+    sAccKmh = u32(68) * 0.0036f;
+    pdop = (p[76] + 256 * p[77]) * 0.01f;
+    lastPvt = millis();
+    // Require valid gnssFixOK + 2D/3D fix + >=4 SVs + <=60m horizontal accuracy so indoor reflections never hijack TinyGPSPlus
+    if(!(p[21]&1) || p[20]<2 || p[20]>4 || p[23]<4 || hAccM > 60.0f)return;
     double lat=i32(28)*1e-7,lon=i32(24)*1e-7;
     if(lat==0.0 && lon==0.0)return;
     double al=fabs(lat),ao=fabs(lon);
@@ -60,10 +68,9 @@ class GeprcGps {
     snprintf(s,sizeof(s),"GPRMC,%s,A,%010.5f,%c,%011.5f,%c,%.3f,%.3f,%s,,,A",tm,la,lat<0?'S':'N',lo,lon<0?'W':'E',fmax(0.0,i32(60)/514.444),i32(64)*1e-5,dt);sentence(gps,s);
     // NAV-PVT provides pDOP, not hDOP: use a separate pDOP gate below.
     snprintf(s,sizeof(s),"GPGGA,%s,%010.5f,%c,%011.5f,%c,1,%02u,,%.3f,M,0,M,,",tm,la,lat<0?'S':'N',lo,lon<0?'W':'E',p[23],i32(36)*0.001);sentence(gps,s);
-    pdop=(p[76]+256*p[77])*0.01f;lastPvt=millis();
   }
 public:
-  float pdop=99;uint32_t lastPvt=0,lastMessage=0,lastStatus=0,lastGsvMs=0,lastNavPvtMs=0;uint8_t satellitesUsed=0,satellitesInView=0;
+  float pdop=99,hAccM=999.0f,sAccKmh=999.0f;uint8_t fixType=0;uint32_t lastPvt=0,lastMessage=0,lastStatus=0,lastGsvMs=0,lastNavPvtMs=0;uint8_t satellitesUsed=0,satellitesInView=0;
   uint32_t mgaAckOkCount=0, mgaAckFailCount=0, lastMgaAckMs=0;
   uint8_t lastMgaAckInfoCode=0;
   bool assistInjectActive=false;

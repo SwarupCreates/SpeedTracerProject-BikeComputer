@@ -1,15 +1,14 @@
 """
 Download official Erik Flowers Weather Icons & Google Material Symbols Rounded SVGs
 into icons/weather/ and icons/material/, convert them into 8-bit anti-aliased LVGL
-alpha masks (0..255), update custom_icon_masks.h in both firmware/src and
-schematikIO-Export/src, and emit a visual preview sheet.
+alpha masks (0..255), update firmware/src/custom_icon_masks.h, and emit a visual
+preview sheet.
 """
 
 import concurrent.futures
 import hashlib
 import io
 import os
-import shutil
 import urllib.request
 import resvg_py
 from PIL import Image, ImageDraw
@@ -69,6 +68,7 @@ MATERIAL_ICONS = [
     ("directions_bike",       "directions_bike_48px.svg",        "msBikeIcon",             32),
     ("directions_run",        "directions_run_48px.svg",         "msRunIcon",              32),
     ("directions_walk",       "directions_walk_48px.svg",        "msWalkIcon",             32),
+    ("steps",                 "steps_fill1_48px.svg",            "msStepsIcon",            24),
     ("footprint",             "footprint_fill1_48px.svg",        "msFootprintIcon",        24),
     ("play_arrow",            "play_arrow_fill1_48px.svg",       "msPlayIcon",             24),
     ("pause",                 "pause_fill1_48px.svg",            "msPauseIcon",            24),
@@ -296,7 +296,6 @@ def main():
 
     # Patch firmware/src/custom_icon_masks.h cleanly (idempotent: strips prior generated section if re-run)
     fw_path = os.path.join(ROOT, "firmware", "src", "custom_icon_masks.h")
-    ex_path = os.path.join(ROOT, "schematikIO-Export", "src", "custom_icon_masks.h")
 
     with open(fw_path, "r", encoding="utf-8") as f:
         src = f.read()
@@ -379,11 +378,9 @@ def main():
 
     with open(fw_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(src)
-    shutil.copyfile(fw_path, ex_path)
 
     print(f"Total CustomIcon entries: {len(enum_items)} (65 base + {len(new_masks)} new Weather & Material)")
     print("SHA256 firmware :", hashlib.sha256(open(fw_path, "rb").read()).hexdigest())
-    print("SHA256 export   :", hashlib.sha256(open(ex_path, "rb").read()).hexdigest())
 
 
 if __name__ == "__main__":

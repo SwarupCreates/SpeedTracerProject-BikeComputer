@@ -20,6 +20,7 @@
 #include "rtc_clock.h"
 #include "qmi8658.h"
 #include "boot_logo.h"
+#include "web_assets.h"
 #include "smooth_fonts.h"
 #include <esp_sleep.h>
 #include <esp_heap_caps.h>
@@ -112,6 +113,7 @@ struct RideData {
   float    distanceKm   = 0;
   float    altM         = NAN;
   float    elevationGainM = 0;
+  float    elevationLossM = 0;
   float    gradePercent = 0;
   float    lat          = 0, lon = 0;
   int      cadenceRpm   = 0;
@@ -1124,9 +1126,12 @@ Screen  currentScreen = SCR_DASH;
 uint8_t mapZoom       = 2;    // 1–5
 
 // Ride accumulators
-static uint64_t hrSum=0, powerSum=0;
-static uint32_t hrSamples=0, powerSamples=0, statsMs=0;
-static int hrMax=0;
+static uint64_t hrSum=0, powerSum=0, footCadSum=0, bikeCadSum=0;
+static uint32_t hrSamples=0, powerSamples=0, footCadSamples=0, bikeCadSamples=0, statsMs=0;
+static int hrMax=0, hrMin=255, footCadMax=0, bikeCadMax=0;
+static float bikeTotalCycles=0.0f;
+static bool altHadValid=false;
+static uint32_t s_lastFitNoGpsMs=0, s_lastFitStepSeen=0;
 static uint32_t rideStartMs  = 0;
 static bool     rideStarted  = false;
 static float    lastLat      = 0, lastLon = 0, lastAltM = 0;
@@ -1853,7 +1858,7 @@ static String paceText(float kmh){
   return String(mm) + ":" + (ss < 10 ? "0" : "") + String(ss);
 }
 static float s_filteredGpsSpeed = 0.0f;
-static float s_elevMin = 0.0f, s_elevMax = 0.0f;
+static float s_elevMin = 0.0f, s_elevMax = 0.0f, s_descMin = 0.0f, s_descMax = 0.0f;
 static bool s_elevInit = false;
 static float s_dashArcSpeed = 0.0f;
 static uint32_t s_dashArcLastMs = 0;
@@ -1904,9 +1909,22 @@ static void resetActivityTelemetry() {
   s_filteredGpsSpeed = 0.0f;
   s_elevMin = 0.0f;
   s_elevMax = 0.0f;
+  s_descMin = 0.0f;
+  s_descMax = 0.0f;
   s_elevInit = false;
+  altHadValid = false;
+  hrSum = powerSum = footCadSum = bikeCadSum = 0;
+  hrSamples = powerSamples = footCadSamples = bikeCadSamples = 0;
+  hrMax = 0;
+  hrMin = 255;
+  footCadMax = 0;
+  bikeCadMax = 0;
+  bikeTotalCycles = 0.0f;
+  s_lastFitNoGpsMs = 0;
+  s_lastFitStepSeen = 0;
   ride.distanceKm = 0.0f;
   ride.elevationGainM = 0.0f;
+  ride.elevationLossM = 0.0f;
   ride.elapsedSec = 0;
   ride.speedKmh = 0.0f;
   ride.avgSpeedKmh = 0.0f;
@@ -2971,8 +2989,281 @@ static void drawSplash() {
  delay(1800);
 }
 
-static const char page[] PROGMEM=R"HTML(<!doctype html><meta name="viewport" content="width=device-width"><title>CycloComp</title><style>body{font:16px system-ui;background:#101c28;color:white;max-width:600px;margin:30px auto;padding:16px}input,button,textarea{padding:12px;margin:5px;max-width:90%}pre{white-space:pre-wrap}</style><h1>CycloComp V2</h1><p>Prototype: coordinate guidance, not road routing. Estimates are not measured fitness data.</p><h2>Clock (India)</h2><p>After each power-up, open this page to set the clock from this phone/computer, or wait for real GPS time. The clock does not guess the time.</p><button onclick="syncClock()">Sync time now</button><p id="clockMsg">Clock not yet synced</p><h2>Display</h2><button onclick="post('/ui',{quick:true})">Quick settings</button><button onclick="post('/ui',{quick:false})">Close settings</button><button onclick="post('/ui',{screen:0})">Dashboard</button><button onclick="post('/ui',{screen:2})">Metrics</button><button onclick="post('/ui',{screen:1})">Map</button><button onclick="post('/ui',{dark:false})">Light</button><button onclick="post('/ui',{dark:true})">Dark</button><h2>Bluetooth sensors</h2><p>Wake your sensors. Scan, then select your own sensor. Supports standard BLE heart rate, speed/cadence and cycling power; up to three saved sensors. ANT+ and proprietary profiles are not supported.</p><button onclick="bleAction('scan')">Scan for sensors</button><div id="bleList"></div><p id="bleMsg"></p><h2>Destination</h2><input id="coord" placeholder="latitude, longitude"><button onclick="nav()">Navigate</button><h2>Calculated fitness estimates</h2><p>VO2 estimate = 15.3 x maximumHR / restingHR (adult population estimate). Enter your measured restingHR and known maximumHR. Calories use the HR-based Keytel equation: enter ageYears, mass in kg and calorieSex (1 male equation, 2 female equation). No profile means unavailable; no HR means no calorie accumulation. Estimates are not medical measurements.</p><h2>Configuration JSON</h2><textarea id="conf">{"gearRatio":2.94,"wheelCircumM":2.096,"mass":75,"targetDistanceKm":50,"vo2maxManual":0}</textarea><button onclick="post('/config',JSON.parse(conf.value))">Save</button><h2>Route JSON</h2><input type="file" id="route"><button onclick="upload()">Load route</button><p>Array of {"lat":number,"lon":number}, max 512 points.</p><a href="/export">Download current GPX preview (max 1024 points)</a><p><a href="/log">Download full SD ride CSV</a></p><pre id="out"></pre><script>async function syncClock(){try{let r=await fetch('/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})});clockMsg.textContent=await r.text()}catch(e){clockMsg.textContent='Sync failed. Check CycloComp Wi-Fi connection.'}}syncClock();setInterval(syncClock,60000);async function bleAction(action,index=-1){let r=await fetch('/ble',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,index})});bleMsg.textContent=await r.text()}async function bleRefresh(){try{let d=await(await fetch('/ble')).json();bleList.replaceChildren();let title=document.createElement('p');title.textContent=d.ready?(d.busy?'Bluetooth busy...':'Bluetooth ready'):'Hardware not ready';bleList.append(title);for(let x of (d.found||[])){let b=document.createElement('button');b.textContent='Connect '+x.name+' '+x.address;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}for(let x of (d.saved||[])){if(!x.address)continue;let p=document.createElement('p');p.textContent=x.name+': '+(x.connected?'Connected':x.status);let b=document.createElement('button');b.textContent='Forget';b.onclick=()=>bleAction('forget',x.slot);p.append(b);bleList.append(p)}}catch(e){}}setInterval(bleRefresh,2500);bleRefresh();async function post(p,d){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});out.textContent=await r.text()}function nav(){let a=coord.value.split(',').map(Number);if(a.length===2&&a.every(Number.isFinite))post('/nav',{lat:a[0],lon:a[1]})}async function upload(){if(route.files[0])post('/upload',JSON.parse(await route.files[0].text()))}setInterval(async()=>{try{out.textContent=JSON.stringify(await(await fetch('/status')).json(),null,2)}catch(e){}},2000)</script>)HTML";
-static void handleRoot(){server.send_P(200,"text/html",page);}
+static void handleBannerJpg() {
+  server.sendHeader("Cache-Control", "public, max-age=86400");
+  server.send_P(200, "image/jpeg", (const char*)WEB_BANNER_JPG, WEB_BANNER_JPG_LEN);
+}
+
+static void handleRoot() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  server.sendContent_P(PSTR("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>SpeedTracer</title><style>"));
+  server.sendContent_P(WEB_COMMON_CSS);
+  server.sendContent_P(PSTR("</style></head><body><div class='wrap'><div class='banner-card'><img src='/banner.jpg' alt='SpeedTracer'></div>"));
+  server.sendContent_P(PSTR("<div class='stat-grid'>"
+    "<div class='stat'><div class='k'>Speed</div><div class='v' id='stSpd'>--</div></div>"
+    "<div class='stat'><div class='k'>GPS Sats</div><div class='v' id='stSat'>--</div></div>"
+    "<div class='stat'><div class='k'>Battery</div><div class='v' id='stBat'>--</div></div>"
+    "</div>"));
+  server.sendContent_P(PSTR("<div class='pill-row'><a class='btn btn-full btn-orange' href='/activities'>"));
+  server.sendContent_P(SVG_DOWNLOAD);
+  server.sendContent_P(PSTR(" Export Activities (.FIT / .GPX)</a></div>"));
+
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  server.sendContent_P(SVG_CLOCK);
+  server.sendContent_P(PSTR(" Clock &amp; Time Sync</div><p class='mut' id='clockMsg'>Tap to sync phone time to RTC.</p>"
+    "<button class='btn btn-full btn-ghost' onclick='syncClock()'>Sync Time Now</button></div>"));
+
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  server.sendContent_P(SVG_TUNE);
+  server.sendContent_P(PSTR(" Display &amp; Quick Controls</div><div class='actions' style='margin-bottom:8px'>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:0})\">Dash</button>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:1})\">Map</button>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:2})\">Metrics</button>"
+    "</div><div class='actions'>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{dark:false})\">Light</button>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{dark:true})\">Dark</button>"
+    "<button class='btn btn-ghost' onclick=\"post('/ui',{quick:true})\">Drawer</button></div></div>"));
+
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  server.sendContent_P(SVG_BT);
+  server.sendContent_P(PSTR(" BLE Sensors</div><p class='mut' id='bleMsg'>Heart rate, cadence, and power meters.</p>"
+    "<button class='btn btn-full btn-blue' onclick=\"bleAction('scan')\">Scan for BLE Sensors</button>"
+    "<div id='bleList' style='margin-top:8px'></div></div>"));
+
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  server.sendContent_P(SVG_PIN);
+  server.sendContent_P(PSTR(" Navigation &amp; Route</div>"
+    "<input id='coord' placeholder='Destination: lat, lon'>"
+    "<button class='btn btn-full btn-ghost' onclick='nav()'>Set Destination</button>"
+    "<div style='height:10px'></div><input type='file' id='route'>"
+    "<button class='btn btn-full btn-ghost' onclick='upload()'>Upload Route JSON</button>"
+    "<div class='actions' style='margin-top:10px'>"
+    "<a class='btn btn-ghost' href='/export'>Live GPX</a>"
+    "<a class='btn btn-ghost' href='/log'>Ride CSV</a></div></div>"));
+
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  server.sendContent_P(SVG_MAP);
+  server.sendContent_P(PSTR(" Device Configuration</div>"
+    "<textarea id='conf' rows='3'>{\"gearRatio\":2.94,\"wheelCircumM\":2.096,\"mass\":75,\"targetDistanceKm\":50,\"vo2maxManual\":0}</textarea>"
+    "<button class='btn btn-full btn-ghost' onclick='post(\"/config\",JSON.parse(conf.value))'>Save Config</button></div>"
+    "<pre id='out'>Loading telemetry...</pre></div>"));
+
+  server.sendContent_P(PSTR("<script>"
+    "async function syncClock(){try{let r=await fetch('/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})});clockMsg.textContent=await r.text()}catch(e){clockMsg.textContent='Sync failed.'}}syncClock();"
+    "async function bleAction(a,i=-1){let r=await fetch('/ble',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a,index:i})});bleMsg.textContent=await r.text()}"
+    "async function bleRefresh(){try{let d=await(await fetch('/ble')).json();bleList.replaceChildren();"
+    "let p=document.createElement('p');p.className='mut';p.textContent=d.ready?(d.busy?'Scanning BLE...':'Bluetooth ready'):'BLE offline';bleList.append(p);"
+    "for(let x of (d.found||[])){let b=document.createElement('button');b.className='btn btn-full btn-ghost';b.style.marginBottom='6px';b.textContent='Connect '+x.name;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}"
+    "for(let x of (d.saved||[])){if(!x.address)continue;let row=document.createElement('div');row.className='actions';row.style.marginBottom='6px';"
+    "let lbl=document.createElement('span');lbl.className='mut';lbl.textContent=x.name+' ('+(x.connected?'Connected':x.status)+')';"
+    "let b=document.createElement('button');b.className='btn btn-ghost';b.textContent='Forget';b.onclick=()=>bleAction('forget',x.slot);row.append(lbl,b);bleList.append(row)}}catch(e){}}"
+    "setInterval(bleRefresh,2500);bleRefresh();"
+    "async function post(p,d){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});out.textContent=await r.text()}"
+    "function nav(){let a=coord.value.split(',').map(Number);if(a.length===2&&a.every(Number.isFinite))post('/nav',{lat:a[0],lon:a[1]})}"
+    "async function upload(){if(route.files[0])post('/upload',JSON.parse(await route.files[0].text()))}"
+    "setInterval(async()=>{try{let j=await(await fetch('/status')).json();stSpd.textContent=(j.speedKmh||0).toFixed(1)+' km/h';stSat.textContent=j.gpsFixed?'FIX':'WAIT';stBat.textContent=(j.batteryPercent!==null&&j.batteryPercent!==undefined)?j.batteryPercent+'%':'--';out.textContent=JSON.stringify(j,null,2)}catch(e){}},2000);"
+    "</script></body></html>"));
+}
+
+static String urlEncodeParam(const String& s) {
+  String out;
+  const char* hex = "0123456789ABCDEF";
+  for (size_t i = 0; i < s.length(); i++) {
+    uint8_t c = (uint8_t)s[i];
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '/') out += (char)c;
+    else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+  }
+  return out;
+}
+
+static String htmlEsc(const String& s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
+
+static void handleActivitiesPage() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  server.sendContent_P(PSTR("<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><title>SpeedTracer Activities</title><style>"));
+  server.sendContent_P(WEB_COMMON_CSS);
+  server.sendContent_P(PSTR("</style></head><body><div class='wrap'><div class='banner-card'><img src='/banner.jpg' alt='SpeedTracer'></div>"
+    "<div class='top-bar'><h2 class='top-title'>Saved Activities</h2><a class='btn btn-ghost' href='/'>"));
+  server.sendContent_P(SVG_BACK);
+  server.sendContent_P(PSTR(" Portal</a></div><p class='mut'>Tap <b>Download .FIT</b> or <b>.GPX</b>, then open in <b>Staupload</b> to upload to Strava.</p>"));
+
+  if (!sdOk) {
+    server.sendContent("<div class='card'>SD card unavailable.</div></div></body></html>");
+    return;
+  }
+
+  struct ActEntry { String base; bool hasFit; bool hasGpx; bool hasCsv; };
+  const int MAX_ENT = 24;
+  ActEntry entries[MAX_ENT];
+  int cnt = 0;
+
+  File dir = SD_MMC.open("/activities", FILE_READ);
+  if (dir && dir.isDirectory()) {
+    while (true) {
+      File f = dir.openNextFile();
+      if (!f) break;
+      if (!f.isDirectory()) {
+        String n = f.name();
+        int sl = n.lastIndexOf('/'); if (sl >= 0) n = n.substring(sl + 1);
+        String low = n; low.toLowerCase();
+        String base = "";
+        int kind = 0;
+        if (low.endsWith(".fit")) { base = n.substring(0, n.length() - 4); kind = 1; }
+        else if (low.endsWith(".gpx")) { base = n.substring(0, n.length() - 4); kind = 2; }
+        else if (low.endsWith(".csv")) { base = n.substring(0, n.length() - 4); kind = 3; }
+        if (kind > 0 && base.length() > 0) {
+          int idx = -1;
+          for (int i = 0; i < cnt; i++) if (entries[i].base == base) { idx = i; break; }
+          if (idx < 0 && cnt < MAX_ENT) {
+            idx = cnt++;
+            entries[idx].base = base;
+            entries[idx].hasFit = entries[idx].hasGpx = entries[idx].hasCsv = false;
+          }
+          if (idx >= 0) {
+            if (kind == 1) entries[idx].hasFit = true;
+            if (kind == 2) entries[idx].hasGpx = true;
+            if (kind == 3) entries[idx].hasCsv = true;
+          }
+        }
+      }
+      f.close();
+    }
+    dir.close();
+  }
+
+  // Sort reverse alphabetically so newest dated activities appear first
+  for (int i = 0; i < cnt - 1; i++) {
+    for (int j = i + 1; j < cnt; j++) {
+      if (entries[j].base > entries[i].base) {
+        ActEntry tmp = entries[i]; entries[i] = entries[j]; entries[j] = tmp;
+      }
+    }
+  }
+
+  for (int i = 0; i < cnt; i++) {
+    String sumPath = "/activities/" + entries[i].base + ".summary.json";
+    String sp = "ride";
+    float dkm = 0.0f;
+    uint32_t sec = 0, steps = 0;
+    bool hasSum = false;
+    File sf = SD_MMC.open(sumPath, FILE_READ);
+    if (sf) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, sf)) {
+        hasSum = true;
+        sp = doc["sport"] | "ride";
+        dkm = doc["distanceKm"] | 0.0f;
+        sec = doc["seconds"] | 0;
+        steps = doc["steps"] | 0;
+      }
+      sf.close();
+    } else {
+      String lb = entries[i].base; lb.toLowerCase();
+      if (lb.startsWith("walk")) sp = "walk";
+      else if (lb.startsWith("run")) sp = "run";
+    }
+    String badgeCls = (sp == "walk") ? "bg-walk" : ((sp == "run") ? "bg-run" : "bg-ride");
+    const char* badgeSvg = (sp == "walk") ? SVG_WALK : ((sp == "run") ? SVG_RUN : SVG_BIKE);
+    String titleNice = entries[i].base;
+    titleNice.replace("_", " ");
+
+    server.sendContent("<div class='card'><div class='act-head'><div class='badge " + badgeCls + "'>");
+    server.sendContent_P(badgeSvg);
+    server.sendContent("</div><div style='min-width:0;flex:1'><div class='act-title'>" + htmlEsc(titleNice) + "</div>");
+    if (hasSum) {
+      String meta = "<div class='act-meta'><span>" + String(dkm, 2) + " km</span><span>";
+      server.sendContent(meta);
+      server.sendContent_P(SVG_CLOCK);
+      server.sendContent(" " + String(sec / 60) + " min</span>");
+      if (steps > 0) {
+        server.sendContent("<span>");
+        server.sendContent_P(SVG_STEPS);
+        server.sendContent(" " + String(steps) + "</span>");
+      }
+      server.sendContent("</div>");
+    }
+    server.sendContent("</div></div><div class='actions'>");
+    if (entries[i].hasFit) {
+      server.sendContent("<a class='btn btn-orange' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".fit") + "'>");
+      server.sendContent_P(SVG_DOWNLOAD);
+      server.sendContent(" Download .FIT</a>");
+    }
+    if (entries[i].hasGpx) {
+      server.sendContent("<a class='btn btn-blue' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".gpx") + "'>.GPX</a>");
+    }
+    if (entries[i].hasCsv) {
+      server.sendContent("<a class='btn btn-ghost' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".csv") + "'>.CSV</a>");
+    }
+    server.sendContent("</div></div>");
+  }
+  if (cnt == 0) server.sendContent("<div class='card'>No saved activities found on SD card.</div>");
+
+  // Also list /routes/*.gpx
+  File rdir = SD_MMC.open("/routes", FILE_READ);
+  if (rdir && rdir.isDirectory()) {
+    bool hdrSent = false;
+    while (true) {
+      File f = rdir.openNextFile();
+      if (!f) break;
+      if (!f.isDirectory()) {
+        String n = f.name();
+        int sl = n.lastIndexOf('/'); if (sl >= 0) n = n.substring(sl + 1);
+        String low = n; low.toLowerCase();
+        if (low.endsWith(".gpx") || low.endsWith(".fit")) {
+          if (!hdrSent) { server.sendContent("<div class='top-bar' style='margin-top:16px'><h3 style='margin:0'>Saved Routes</h3></div>"); hdrSent = true; }
+          String p = "/routes/" + n;
+          String niceR = n; niceR.replace("_", " ");
+          server.sendContent("<div class='card'><div class='act-head'><div class='badge bg-route'>");
+          server.sendContent_P(SVG_ROUTE);
+          server.sendContent("</div><div class='act-title'>" + htmlEsc(niceR) + "</div></div><div class='actions'><a class='btn btn-blue' href='/download?path=" + urlEncodeParam(p) + "'>");
+          server.sendContent_P(SVG_DOWNLOAD);
+          server.sendContent(" Download</a></div></div>");
+        }
+      }
+      f.close();
+    }
+    rdir.close();
+  }
+
+  server.sendContent("</div></body></html>");
+}
+
+static void handleDownloadFile() {
+  String path = server.arg("path");
+  if ((!path.startsWith("/activities/") && !path.startsWith("/routes/")) || path.indexOf("..") >= 0) {
+    server.send(403, "text/plain", "Forbidden path");
+    return;
+  }
+  if (!sdOk || !SD_MMC.exists(path)) {
+    server.send(404, "text/plain", "File not found");
+    return;
+  }
+  File f = SD_MMC.open(path, FILE_READ);
+  if (!f) {
+    server.send(500, "text/plain", "Failed to open file");
+    return;
+  }
+  int sl = path.lastIndexOf('/');
+  String fname = (sl >= 0) ? path.substring(sl + 1) : path;
+  String low = fname; low.toLowerCase();
+  const char* mime = low.endsWith(".gpx") ? "application/gpx+xml" : (low.endsWith(".csv") ? "text/csv" : "application/octet-stream");
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + fname + "\"");
+  server.streamFile(f, mime);
+  f.close();
+}
 
 static void handleStatus() {
   JsonDocument doc;
@@ -3314,7 +3605,8 @@ void setup() {
   if(!WiFi.softAP("CycloComp", "cycling1234")) Serial.println("Wi-Fi unavailable: AP initialization failed");
   WiFi.setSleep(true); // Enable modem sleep to drop idle Wi-Fi current by ~80mA
 
-  server.on("/",       HTTP_GET,  handleRoot);
+  server.on("/",           HTTP_GET,  handleRoot);
+  server.on("/banner.jpg", HTTP_GET,  handleBannerJpg);
   server.on("/time",   HTTP_POST, [](){
     JsonDocument d;
     if(deserializeJson(d, server.arg("plain")) || !d["epoch"].is<int64_t>()){ server.send(400, "text/plain", "Invalid time"); return; }
@@ -3340,6 +3632,8 @@ void setup() {
   server.on("/config", HTTP_POST, handleConfig);
   server.on("/sensor", HTTP_POST, handleSensor);
   server.on("/export", HTTP_GET,  handleExportGPX);
+  server.on("/activities", HTTP_GET, handleActivitiesPage);
+  server.on("/download", HTTP_GET, handleDownloadFile);
   server.on("/log",    HTTP_GET,  [](){
     File f = SD_MMC.open("/ride.csv", "r"); if(!f){ server.send(404, "text/plain", "No SD log"); return; }
     server.sendHeader("Content-Disposition", "attachment; filename=ride.csv"); server.streamFile(f, "text/csv"); f.close();
@@ -3861,7 +4155,7 @@ void loop() {
   }
   // Power-aware Wi-Fi control (keep SoftAP & background scans off during offline workouts and GPS cold start)
   bool wifiUiOpen = (quickOpen && quickDetail == 1) ||
-                    (welcomeOpen && !quickOpen && (homePage == HOME_MAPS || homePage == HOME_WEATHER));
+                    (welcomeOpen && !quickOpen && (homePage == HOME_MAPS || homePage == HOME_WEATHER || archiveShareOpen));
   wifi_mode_t curWifiMode = WiFi.getMode();
   bool staActive = (curWifiMode & WIFI_MODE_STA) && (WiFi.status() == WL_CONNECTED);
   bool apHasClients = (curWifiMode & WIFI_MODE_AP) && (WiFi.softAPgetStationNum() > 0);
@@ -4072,12 +4366,16 @@ void loop() {
             distAnchorLon = nLon;
             lastDistCommitMs = nowMs;
 
-            // Grade: alt change / horizontal distance (only over >= 5m to avoid division noise)
-            if (delta >= 0.005f) {
-              float altDelta = ride.altM - lastAltM;
-              float rawGrade = (altDelta / (delta * 1000.0f)) * 100.0f;
-              ride.gradePercent = constrain((0.65f * ride.gradePercent) + (0.35f * rawGrade), -30.0f, 30.0f);
-              lastAltM = ride.altM;
+            // Grade: alt change / horizontal distance (only over >= 5m and when altitude is valid)
+            if (delta >= 0.005f && altitudeAvailable()) {
+              if (!isfinite(lastAltM)) {
+                lastAltM = ride.altM;
+              } else {
+                float altDelta = ride.altM - lastAltM;
+                float rawGrade = (altDelta / (delta * 1000.0f)) * 100.0f;
+                ride.gradePercent = constrain((0.65f * ride.gradePercent) + (0.35f * rawGrade), -30.0f, 30.0f);
+                lastAltM = ride.altM;
+              }
             }
 
             // Advance route waypoint strictly based on progress along segment (prevent premature elapsed trail at start)
@@ -4252,6 +4550,22 @@ void loop() {
   if ((!ride.gpsFixed || !gpsSpeedTrusted) && isFootSport() && rideStarted && !ridePaused && !autoPaused &&
       imu.isReady() && imu.getCadenceSpm() > 0 && imu.stepSpeedKmh >= 0.5f) {
     ride.speedKmh = imu.stepSpeedKmh;
+  }
+
+  // Fallback FIT record during prolonged GPS dropout or indoor workout when live non-GPS sensors are active
+  if (rideStarted && !ridePaused && !autoPaused && activityFile) {
+    uint32_t fNowMs = millis();
+    bool recentGpsFit = (lastTrackCommitMs > 0 && (fNowMs - lastTrackCommitMs) < 3800UL) ||
+                        (candTrackValid && (fNowMs - candTrackMs) < 3800UL);
+    if (!recentGpsFit && (fNowMs - s_lastFitNoGpsMs) >= 3000UL && (lastTrackCommitMs == 0 || (fNowMs - lastTrackCommitMs) >= 4000UL)) {
+      bool footLive = isFootSport() && imu.isReady() && (ride.stepCadenceSpm > 0 || ride.stepCount != s_lastFitStepSeen);
+      bool rideLive = !isFootSport() && (bleSpeedReady || bleCadReady || blePowerReady);
+      if (bleHRReady || footLive || rideLive) {
+        fitPoint(NAN, NAN);
+        s_lastFitNoGpsMs = fNowMs;
+        s_lastFitStepSeen = ride.stepCount;
+      }
+    }
   }
 
   // Auto-Pause & Auto-Resume Detection (3-tier filter with speed hysteresis, temporal & spatial confirmation)
@@ -4472,26 +4786,37 @@ void loop() {
     }
   }
 
-  // 2.5m climb hysteresis filter on ride.altM to eliminate noise accumulation
+  // Symmetric 2.5m climb/descent hysteresis filter on ride.altM to eliminate noise accumulation
   if (rideStarted && !ridePaused && !autoPaused && altitudeAvailable() && ride.altM > -100.0f) {
+    altHadValid = true;
     if (!s_elevInit) {
-      s_elevMin = s_elevMax = ride.altM;
+      s_elevMin = s_elevMax = s_descMin = s_descMax = ride.altM;
       s_elevInit = true;
     } else {
       if (ride.altM < s_elevMin) {
-        s_elevMin = ride.altM;
-        s_elevMax = ride.altM;
+        s_elevMin = s_elevMax = ride.altM;
       } else if (ride.altM > s_elevMax) {
         if (ride.altM - s_elevMin >= 2.5f) {
           ride.elevationGainM += (ride.altM - s_elevMin);
-          s_elevMin = ride.altM;
-          s_elevMax = ride.altM;
+          s_elevMin = s_elevMax = ride.altM;
         } else {
           s_elevMax = ride.altM;
         }
       } else if (s_elevMax - ride.altM >= 2.0f) {
-        s_elevMin = ride.altM;
-        s_elevMax = ride.altM;
+        s_elevMin = s_elevMax = ride.altM;
+      }
+
+      if (ride.altM > s_descMax) {
+        s_descMax = s_descMin = ride.altM;
+      } else if (ride.altM < s_descMin) {
+        if (s_descMax - ride.altM >= 2.5f) {
+          ride.elevationLossM += (s_descMax - ride.altM);
+          s_descMax = s_descMin = ride.altM;
+        } else {
+          s_descMin = ride.altM;
+        }
+      } else if (ride.altM - s_descMin >= 2.0f) {
+        s_descMax = s_descMin = ride.altM;
       }
     }
   }
@@ -4529,14 +4854,25 @@ void loop() {
   if(millis()-statsMs>=1000){uint32_t dt=millis()-statsMs;statsMs=millis();
     if(rideStarted && !ridePaused && !autoPaused){
       updateMaxSpeed(ride.speedKmh);
-      if(samplesFile){samplesFile.print(ride.elapsedSec);samplesFile.print(',');if(bleHRReady)samplesFile.print(bleHR);samplesFile.print(',');if(speedAvailable())samplesFile.print(ride.speedKmh,2);samplesFile.print(',');if(!isFootSport()&&(blePowerReady||antPowerMs))samplesFile.print(ride.powerW);samplesFile.println();}
-      if(bleHRReady&&cfg.massConfirmed&&cfg.ageYears>=18&&cfg.ageYears<=80&&cfg.calorieSex&&dt<=2000){
+      archiveWriteCsvSample();
+      if(bleHRReady&&bleHR>0&&cfg.massConfirmed&&cfg.ageYears>=18&&cfg.ageYears<=80&&cfg.calorieSex&&dt<=2000){
         float kj=cfg.calorieSex==1 ? -55.0969f+0.6309f*bleHR+0.1988f*cfg.riderMassKg+0.2017f*cfg.ageYears : -20.4022f+0.4472f*bleHR-0.1263f*cfg.riderMassKg+0.074f*cfg.ageYears;
         calorieEstimate+=max(0.0f,kj/4.184f)*dt/60000.0f;calorieSeconds+=dt/1000;
       }
+      if(bleHRReady && bleHR > 0 && bleHR < 255){hrSum+=bleHR;hrSamples++;hrMax=max(hrMax,(int)bleHR);hrMin=min(hrMin,(int)bleHR);}
+      if(!isFootSport() && blePowerReady && blePower >= 0){powerSum+=blePower;powerSamples++;}
+      if(isFootSport() && imu.isReady() && ride.stepCadenceSpm > 0){
+        footCadSum += (uint64_t)ride.stepCadenceSpm;
+        footCadSamples++;
+        if(ride.stepCadenceSpm > footCadMax) footCadMax = ride.stepCadenceSpm;
+      }
+      if(!isFootSport() && (bleCadReady || (sensors.cadencePhysical && millis()-externalSensorMs<5000)) && ride.cadenceRpm > 0){
+        bikeCadSum += (uint64_t)ride.cadenceRpm;
+        bikeCadSamples++;
+        if(ride.cadenceRpm > bikeCadMax) bikeCadMax = ride.cadenceRpm;
+        if(dt <= 2000) bikeTotalCycles += ((float)ride.cadenceRpm * (float)dt) / 60000.0f;
+      }
     }
-    if(rideStarted && !ridePaused && !autoPaused && bleHRReady){hrSum+=bleHR;hrSamples++;hrMax=max(hrMax,(int)bleHR);}
-    if(rideStarted && !isFootSport() && !ridePaused && !autoPaused && blePowerReady){powerSum+=blePower;powerSamples++;}
   }
 
   // Ride timer

@@ -372,6 +372,7 @@ static void drawGlobalNav();
 #include "route_archive.h"
 #include "weather_service.h"
 int archiveScroll=0;
+bool archiveShareOpen=false;
 const int ARCHIVE_MAX_SCROLL=370;
 // Dedicated activity/route library, independent of the general file browser.
 String libraryNames[4],libraryPaths[4],librarySelection,libraryMessage;
@@ -446,6 +447,7 @@ static void loadAndStitchSelectedRoute() {
 
 static bool isLibrary(){return homePage==HOME_ACTIVITY || homePage==HOME_RIDES || homePage==HOME_ROUTES;}
 static void loadLibrary(){
+  archiveShareOpen=false;
   libraryCount=0;libraryMore=false;libraryMessage="";librarySelection="";
   if(!sdOk){libraryMessage="SD card unavailable";return;}
   int found=0;
@@ -592,6 +594,56 @@ static void drawLibrary(){
       }
 
       statusBar(true, false);
+      display.fillRect(0, 290, 240, 30, uiBg());
+      drawGlobalNav();
+      return;
+    }
+
+    // Past Activity / Ride History: Wireless Export Overlay or Vertical Report
+    if (archiveShareOpen) {
+      String fnShare = librarySelection;
+      int shSlash = fnShare.lastIndexOf('/');
+      if (shSlash >= 0) fnShare = fnShare.substring(shSlash + 1);
+      fnShare.replace(".fit", ""); fnShare.replace(".gpx", ""); fnShare.replace(".csv", "");
+
+      uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+      uint16_t cardBorder = darkTheme ? 0x2945 : 0xD6BA;
+      uint16_t stravaOrange = 0xFA80;
+
+      display.fillRect(0, 0, 240, 290, uiBg());
+      statusBar(true, false);
+
+      // Header Pill
+      drawCustomIcon(display, 14, 34, stravaOrange, CustomIcon::msCloudUploadIcon, 24, 24);
+      label(44, 38, "Phone Wi-Fi Export", 2, uiFg());
+
+      // File Preview Pill
+      display.fillRoundRect(8, 66, 224, 34, 17, cardBg);
+      display.drawRoundRect(8, 66, 224, 34, 17, cardBorder);
+      centeredLabel(12, 77, 216, truncateHeading(fnShare, 22), 0, uiFg());
+
+      // Connection Card (Hotspot URL if STA connected, + Built-in AP URL)
+      bool staConn = (WiFi.status() == WL_CONNECTED);
+      display.fillRoundRect(8, 108, 224, 114, 20, cardBg);
+      display.drawRoundRect(8, 108, 224, 114, 20, cardBorder);
+      if (staConn) {
+        String staUrl = "http://" + WiFi.localIP().toString() + "/activities";
+        centeredLabel(12, 118, 216, "SAME WI-FI / HOTSPOT URL", 1, 0x2EC8);
+        centeredLabel(12, 134, 216, fitBrowserText(staUrl, 214), 0, uiFg());
+        display.drawFastHLine(24, 154, 192, cardBorder);
+        centeredLabel(12, 162, 216, "OR AP: CycloComp / cycling1234", 1, uiMuted());
+        centeredLabel(12, 178, 216, "http://192.168.4.1/activities", 0, darkTheme ? 0x5EFB : 0x0395);
+      } else {
+        centeredLabel(12, 120, 216, "JOIN WI-FI: CycloComp", 0, uiFg());
+        centeredLabel(12, 140, 216, "PASS: cycling1234", 0, uiMuted());
+        centeredLabel(12, 164, 216, "http://192.168.4.1/activities", 0, darkTheme ? 0x5EFB : 0x0395);
+      }
+      centeredLabel(12, 200, 216, "Download .FIT -> Open in Staupload", 1, stravaOrange);
+
+      // Done Pill Button (y=232..282)
+      display.fillRoundRect(8, 232, 224, 50, 25, stravaOrange);
+      centeredLabel(8, 249, 224, "Done", 2, 0xFFFF);
+
       display.fillRect(0, 290, 240, 30, uiBg());
       drawGlobalNav();
       return;
@@ -866,7 +918,20 @@ static void libraryTap(int x,int y){
       return;
     } else {
       // Past Activity / Ride History Details
+      if (archiveShareOpen) {
+        if (x >= 8 && x <= 232 && y >= 232 && y <= 284) {
+          archiveShareOpen = false;
+          uiRevision++;
+        }
+        return;
+      }
       int topY = 70 - archiveScroll;
+      int btnY = topY + 534;
+      if (x >= 8 && x <= 232 && y >= btnY && y < btnY + 48) {
+        archiveShareOpen = true;
+        uiRevision++;
+        return;
+      }
       int mapY = topY;
       if (x >= 8 && x <= 116 && y >= mapY && y < mapY + 104) {
         String gpxPath = companion(librarySelection, ".gpx");
@@ -1178,7 +1243,9 @@ static void globalBack(){
       }
     }
     else if(isLibrary()){
-      if(librarySelection.length()){
+      if(archiveShareOpen){
+        archiveShareOpen = false;
+      }else if(librarySelection.length()){
         if(prevActivitySelection.length()){
           drawLoadingScreen("Loading Activity...", "Please wait!", prevActivityPage);
           homePage = prevActivityPage;
@@ -5042,7 +5109,7 @@ static void serviceKineticScroll() {
       int next = constrain((int)roundf(quickScroll + scrollVelocity), 0, 140);
       if (next == quickScroll || next == 0 || next == 140) scrollVelocity = 0.0f;
       quickScroll = next;
-    } else if (isLibrary() && librarySelection.length()) {
+    } else if (isLibrary() && librarySelection.length() && !archiveShareOpen) {
       int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
       int next = constrain((int)roundf(archiveScroll + scrollVelocity), 0, maxS);
       if (next == archiveScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
@@ -5333,9 +5400,11 @@ static void pollQuickTouch() {
           }
           lastTouchY = y;
           lastTouchYMs = now;
-          int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
-          int offset=constrain(startScroll+startY-y,0,maxS);
-          if(offset!=archiveScroll){archiveScroll=offset;uiRevision++;}
+          if (!archiveShareOpen) {
+            int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
+            int offset=constrain(startScroll+startY-y,0,maxS);
+            if(offset!=archiveScroll){archiveScroll=offset;uiRevision++;}
+          }
         }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_MAPS){
         if (mapPanGesture) {

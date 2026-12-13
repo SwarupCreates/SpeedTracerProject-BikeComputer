@@ -1849,6 +1849,11 @@ extern bool ridePaused;
 #include "activity_fit.h"
 static void resetMaxSpeedTracker();
 static void resetFusedHeading();
+static String formatCompactSteps(uint32_t steps) {
+  if (steps < 1000UL) return String(steps);
+  return String((float)steps / 1000.0f, 2) + "K";
+}
+
 static String paceText(float kmh){
   if(kmh < 0.5f) return "--:--";
   unsigned seconds = lroundf(3600.0f / kmh);
@@ -2332,13 +2337,13 @@ static void drawDashScreen() {
     // Left: Steps Pill (w = 124, h = 44, R = 22)
     uint16_t walkPillBg = darkTheme ? 0x18C3 : 0xEF5D;
     display.fillRoundRect(17, 201, 124, 44, 22, walkPillBg);
-    String stepStr = imu.isReady() ? String(ride.stepCount) : String("--");
-    int fontSz = (stepStr.length() > 4) ? 3 : 4;
+    String stepStr = imu.isReady() ? formatCompactSteps(ride.stepCount) : String("--");
+    int fontSz = (textWidth(stepStr, 4) <= 84) ? 4 : ((textWidth(stepStr, 3) <= 84) ? 3 : 2);
     int stepTextW = textWidth(stepStr, fontSz);
     int stepBlockW = 24 + 6 + stepTextW;
     int stepStartX = 17 + (124 - stepBlockW) / 2;
     drawCustomIcon(display, stepStartX, 211, imu.isReady() ? 0x2EC8 : mutedCol, CustomIcon::walkIconLarge, 24, 24);
-    label(stepStartX + 30, (fontSz == 4 ? 209 : 213), stepStr, fontSz, imu.isReady() ? fgCol : mutedCol);
+    label(stepStartX + 30, 201 + (44 - textFont(fontSz).cap) / 2, stepStr, fontSz, imu.isReady() ? fgCol : mutedCol);
 
     // Right: Dynamic Stride Length in Metres
     label(222 - textWidth("STRIDE", 1), 205, "STRIDE", 1, mutedCol);
@@ -2487,8 +2492,8 @@ static void drawMetricsScreen() {
 
   display.fillRoundRect(124, 166, 108, 54, 27, cardBg);
   if (isFootSport()) {
-    String stepStr = imu.isReady() ? String(ride.stepCount) : String("--");
-    int stSize = (stepStr.length() >= 4) ? 2 : 3;
+    String stepStr = imu.isReady() ? formatCompactSteps(ride.stepCount) : String("--");
+    int stSize = (textWidth(stepStr, 3) <= 68) ? 3 : 2;
     int stW = textWidth(stepStr, stSize);
     int iconSz = (sportMode == SPORT_WALK) ? 24 : 26;
     uint16_t iconCol = imu.isReady() ? ((sportMode == SPORT_WALK) ? 0x2EC8 : 0xFEE0) : mutedCol;
@@ -2496,7 +2501,7 @@ static void drawMetricsScreen() {
     int stBlockW = iconSz + 6 + stW;
     int stStartX = 124 + (108 - stBlockW) / 2;
     drawCustomIcon(display, stStartX, 193 - iconSz / 2, iconCol, stIcon, iconSz, iconSz);
-    label(stStartX + iconSz + 6, (stSize == 2) ? 187 : 183, stepStr, stSize, imu.isReady() ? fgCol : mutedCol);
+    label(stStartX + iconSz + 6, 166 + (54 - textFont(stSize).cap) / 2, stepStr, stSize, imu.isReady() ? fgCol : mutedCol);
   } else {
     String pwrStr = blePowerReady ? String(ride.powerW) : "--";
     int pwrTextW = textWidth(pwrStr, 3);
@@ -3756,8 +3761,8 @@ static void handleSerialTransfer() {
     }
     WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon, true, true);
     const WeatherData& w = WeatherService::instance().getData();
-    Serial.printf("OK:WEATHER valid=%d temp=%.1f feels=%.1f code=%d daily=%d\n",
-                  (int)w.valid, w.curTemp, w.curFeelsLike, w.curWeatherCode, w.dailyCount);
+    Serial.printf("OK:WEATHER valid=%d loc='%s' temp=%.1f feels=%.1f code=%d daily=%d\n",
+                  (int)w.valid, w.locationName, w.curTemp, w.curFeelsLike, w.curWeatherCode, w.dailyCount);
     return;
   }
   if (line == "CMD:SYS_INFO") {
@@ -3786,6 +3791,12 @@ static void handleSerialTransfer() {
     Serial.printf("ALT_CALIBRATED:%d\n", (int)altCalibrated);
     Serial.printf("FREE_HEAP:%lu\n", (unsigned long)ESP.getFreeHeap());
     Serial.printf("FREE_PSRAM:%lu\n", (unsigned long)ESP.getFreePsram());
+    Serial.printf("SCREEN_TIMEOUT_S:%d\n", screenTimeoutSec);
+    Serial.printf("SCREEN_BLANKED:%d\n", (int)screenBlanked);
+    Serial.printf("SCREEN_LOCKED:%d\n", (int)screenLocked);
+    Serial.printf("RIDE_STARTED:%d\n", (int)rideStarted);
+    Serial.printf("TOUCH_READY:%d TP_INT:%d IDLE_MS:%lu\n", (int)touchReady, digitalRead(4),
+                  (unsigned long)(lastTouchActivityMs ? (millis() - lastTouchActivityMs) : 0));
     return;
   }
   if (line == "CMD:IMU") {
@@ -4166,25 +4177,7 @@ void loop() {
                        !apHasClients;
   AsyncNavRouting::instance().setWorkoutQuietRadio(wantQuietWifi);
 
-  // Adaptive CPU scaling (keeps APB_CLK=80MHz for SPI/UART/I2C/BLE stability) & smart loop pacing
-  static uint32_t s_lowPowerCpuEnterMs = 0;
-  static bool s_cpuLowFreq = false;
-  bool wantLowCpu = (screenBlanked || (screenLocked && lockScreenMode == LOCK_HERO)) &&
-                    !isScrollingActive() && !AsyncNavRouting::instance().isFetchingRoute();
-  if (wantLowCpu) {
-    if (s_lowPowerCpuEnterMs == 0) s_lowPowerCpuEnterMs = millis();
-    if (!s_cpuLowFreq && (millis() - s_lowPowerCpuEnterMs >= 1000UL)) {
-      setCpuFrequencyMhz(160);
-      s_cpuLowFreq = true;
-    }
-  } else {
-    s_lowPowerCpuEnterMs = 0;
-    if (s_cpuLowFreq) {
-      setCpuFrequencyMhz(240);
-      s_cpuLowFreq = false;
-    }
-  }
-
+  // Keep CPU at steady 240 MHz so I2C touch / LEDC backlight / UI wake transitions never glitch
   uint32_t loopDelayMs = 4;
   if (screenBlanked || (screenLocked && lockScreenMode == LOCK_HERO)) {
     loopDelayMs = 10;
@@ -4893,11 +4886,7 @@ void loop() {
   if (rmtLt.pressed || rmtRt.pressed || rmtUp.pressed || rmtDn.pressed) {
     lastTouchActivityMs = millis();
     if (screenBlanked) {
-      screenBlanked = false;
-      analogWrite(5, (brightnessPercent * 255 + 50) / 100);
-      screenLocked = true;
-      lockScreenMode = LOCK_HERO;
-      uiRevision++;
+      wakeScreenFromSleep();
       rmtLt.pressed = rmtRt.pressed = rmtUp.pressed = rmtDn.pressed = false;
       return;
     }
@@ -4942,8 +4931,8 @@ void loop() {
   pollQuickTouch();
   serviceKineticScroll();
 
-  // Event-driven display refresh (60fps only for active animations/gestures; ~30Hz only during dash arc ease; <=2Hz steady)
-  if (millis() - lastDispMs >= 16) {
+  // Event-driven display refresh (halted completely while screenBlanked so LCD SPI sleeps without halting processes)
+  if (!screenBlanked && millis() - lastDispMs >= 16) {
     lastDispMs = millis();
 
     float arcMinSpd = (sportMode == SPORT_WALK) ? 0.5f : ((sportMode == SPORT_RUN) ? 0.6f : 0.8f);
@@ -4969,6 +4958,7 @@ void loop() {
     struct UIState {
       uint32_t radarTick;
       uint32_t blinkTick;
+      uint32_t minuteTick;
       uint32_t uiRev;
       uint32_t elapsedSec;
       uint32_t stepCount;
@@ -4978,6 +4968,7 @@ void loop() {
       uint16_t hrVal;
       uint8_t screen, zoom, theme, ble, wifiMode, wifiStatus, gpsFixed, gpsReady, sats;
       uint8_t aPaused, rPaused, endConf, batPct, batChg, batPhase;
+      uint8_t locked, lockMode, lockM3, blanked;
       int8_t ctrlSlider;
     };
     int cHeading = (compass.ready && isfinite(compass.heading)) ? (int)roundf(compass.heading) : ride.heading;
@@ -5006,6 +4997,7 @@ void loop() {
     UIState curState = {
       (uint32_t)(needFastUi ? (millis() / 16) : (arcAnimating ? (millis() / 30) : 0)),
       (uint32_t)(needBlink ? (millis() / 500) : 0),
+      (uint32_t)(time(nullptr) / 60),
       uiRevision,
       ride.elapsedSec,
       ride.stepCount,
@@ -5018,6 +5010,7 @@ void loop() {
       (uint8_t)autoPaused, (uint8_t)ridePaused, (uint8_t)(activityEndConfirm ? (activityShortDiscardConfirm ? 2 : 1) : 0),
       (uint8_t)batteryPercent, (uint8_t)batteryCharging,
       (uint8_t)(batteryCharging ? ((millis() / 300) % 5) : 0),
+      (uint8_t)screenLocked, (uint8_t)lockScreenMode, (uint8_t)lockMetric3, (uint8_t)screenBlanked,
       (int8_t)controlSliderOffset
     };
     static UIState prevState = {};

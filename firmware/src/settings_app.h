@@ -51,6 +51,7 @@ enum SettingsSubpage {
   SET_LANGUAGE,
   SET_TIME_REGION,
   SET_SECURITY,
+  SET_LOCK_METRIC,
   SET_RESET,
   SET_POWER,
   SET_BATTERY
@@ -64,6 +65,24 @@ enum LockScreenMode {
 };
 
 static LockScreenMode lockScreenMode = LOCK_HERO;
+
+enum LockMetric3 : uint8_t {
+  LOCK_M3_TIME = 0,
+  LOCK_M3_SPEED,
+  LOCK_M3_AVG_SPD,
+  LOCK_M3_HR,
+  LOCK_M3_ELEV,
+  LOCK_M3_GAIN,
+  LOCK_M3_CADENCE,
+  LOCK_M3_STEPS,
+  LOCK_M3_CALORIES,
+  LOCK_M3_GRADE,
+  LOCK_M3_POWER,
+  LOCK_M3_STRIDE,
+  NUM_LOCK_METRICS
+};
+
+static uint8_t lockMetric3 = LOCK_M3_TIME;
 
 // Security / Screen Lock State
 static bool screenLockEnabled = false;
@@ -108,6 +127,8 @@ static void initSecuritySettings() {
       screenLockPin = p.getString("lock_pin", "1234");
       screenTimeoutSec = p.getInt("timeout_s", 60);
       lockscreenDarkOnly = p.getBool("lock_dark", true);
+      lockMetric3 = p.getUChar("lock_m3", LOCK_M3_TIME);
+      if (lockMetric3 >= NUM_LOCK_METRICS) lockMetric3 = LOCK_M3_TIME;
       p.end();
     }
     if (screenLockPin.length() != 4) screenLockPin = "1234";
@@ -126,6 +147,7 @@ static void saveSecuritySettings() {
     p.putString("lock_pin", screenLockPin);
     p.putInt("timeout_s", screenTimeoutSec);
     p.putBool("lock_dark", lockscreenDarkOnly);
+    p.putUChar("lock_m3", lockMetric3);
     p.end();
   }
 }
@@ -340,9 +362,112 @@ static void drawSmoothClock56(int startY, int hour, int min, uint16_t fg) {
   }
 }
 
-// Frame 14: Lock Screen Hero (Clock, Date, Up Chevron, Lock Button, "Swipe up to unlock")
+static const char* getLockMetricOptionName(uint8_t m) {
+  switch (m) {
+    case LOCK_M3_TIME:     return "Time Elapsed";
+    case LOCK_M3_SPEED:    return "Live Speed / Pace";
+    case LOCK_M3_AVG_SPD:  return "Avg Speed / Pace";
+    case LOCK_M3_HR:       return "Heart Rate";
+    case LOCK_M3_ELEV:     return "Elevation";
+    case LOCK_M3_GAIN:     return "Elevation Gain";
+    case LOCK_M3_CADENCE:  return "Cadence / SPM";
+    case LOCK_M3_STEPS:    return "Steps";
+    case LOCK_M3_CALORIES: return "Calories";
+    case LOCK_M3_GRADE:    return "Slope Grade";
+    case LOCK_M3_POWER:    return "Power";
+    case LOCK_M3_STRIDE:   return "Stride Length";
+    default:               return "Time Elapsed";
+  }
+}
+
+static const char* getLockMetricShortName(uint8_t m) {
+  switch (m) {
+    case LOCK_M3_TIME:     return "TIME";
+    case LOCK_M3_SPEED:    return "SPD";
+    case LOCK_M3_AVG_SPD:  return "AVG";
+    case LOCK_M3_HR:       return "HR";
+    case LOCK_M3_ELEV:     return "ELEV";
+    case LOCK_M3_GAIN:     return "GAIN";
+    case LOCK_M3_CADENCE:  return "CAD";
+    case LOCK_M3_STEPS:    return "STEPS";
+    case LOCK_M3_CALORIES: return "KCAL";
+    case LOCK_M3_GRADE:    return "GRADE";
+    case LOCK_M3_POWER:    return "PWR";
+    case LOCK_M3_STRIDE:   return "STRIDE";
+    default:               return "TIME";
+  }
+}
+
+static void getLockMetric3Display(uint8_t m, String& outLbl, String& outVal, uint16_t& outCol) {
+  outCol = uiFg();
+  switch (m) {
+    case LOCK_M3_SPEED:
+      outLbl = isFootSport() ? "LIVE PACE (MIN/KM)" : "LIVE SPEED (KM/H)";
+      outVal = speedAvailable() ? (isFootSport() ? paceText(ride.speedKmh) : String(ride.speedKmh, 1)) : "--";
+      outCol = darkTheme ? 0x475F : 0x0395;
+      break;
+    case LOCK_M3_AVG_SPD:
+      outLbl = isFootSport() ? "AVG PACE (MIN/KM)" : "AVG SPEED (KM/H)";
+      outVal = (ride.elapsedSec > 0) ? (isFootSport() ? paceText(ride.avgSpeedKmh) : String(ride.avgSpeedKmh, 1)) : "--";
+      break;
+    case LOCK_M3_HR:
+      outLbl = "HEART RATE (BPM)";
+      outVal = (bleHRReady && bleHR > 0) ? String(bleHR) : "--";
+      outCol = (bleHRReady && bleHR > 0) ? 0xF800 : uiMuted();
+      break;
+    case LOCK_M3_ELEV:
+      outLbl = "ELEVATION";
+      outVal = altitudeAvailable() ? (String((int)lroundf(ride.altM)) + " M") : "--";
+      outCol = TEAL;
+      break;
+    case LOCK_M3_GAIN:
+      outLbl = "ELEVATION GAIN";
+      outVal = altHadValid ? (String((int)lroundf(ride.elevationGainM)) + " M") : "--";
+      outCol = 0xFDC0;
+      break;
+    case LOCK_M3_CADENCE:
+      outLbl = isFootSport() ? "CADENCE (SPM)" : "CADENCE (RPM)";
+      if (isFootSport()) {
+        outVal = (imu.isReady() && ride.stepCadenceSpm > 0) ? String(ride.stepCadenceSpm) : "--";
+      } else {
+        bool cadOk = (bleCadReady || (sensors.cadencePhysical && millis() - externalSensorMs < 5000)) && ride.cadenceRpm > 0;
+        outVal = cadOk ? String(ride.cadenceRpm) : "--";
+      }
+      break;
+    case LOCK_M3_STEPS:
+      outLbl = "TOTAL STEPS";
+      outVal = imu.isReady() ? formatCompactSteps(ride.stepCount) : "--";
+      outCol = imu.isReady() ? 0x2EC8 : uiMuted();
+      break;
+    case LOCK_M3_CALORIES:
+      outLbl = "CALORIES (KCAL)";
+      outVal = (calorieSeconds > 0) ? String((int)calorieEstimate) : "--";
+      outCol = (calorieSeconds > 0) ? ORANGE : uiMuted();
+      break;
+    case LOCK_M3_GRADE:
+      outLbl = "SLOPE GRADE";
+      outVal = gradeAvailableForRecord() ? (String((int)lroundf(ride.gradePercent)) + "%") : "--";
+      break;
+    case LOCK_M3_POWER:
+      outLbl = "POWER (WATTS)";
+      outVal = (!isFootSport() && blePowerReady) ? String(ride.powerW) : "--";
+      outCol = (!isFootSport() && blePowerReady) ? 0xFEE0 : uiMuted();
+      break;
+    case LOCK_M3_STRIDE:
+      outLbl = "STRIDE LENGTH";
+      outVal = (imu.isReady() && ride.strideLengthM > 0.1f) ? (String(ride.strideLengthM, 2) + "m") : "--";
+      outCol = imu.isReady() ? 0x2EC8 : uiMuted();
+      break;
+    case LOCK_M3_TIME:
+    default:
+      outLbl = "TIME ELAPSED";
+      outVal = durationText();
+      break;
+  }
+}
+
+// Frame 14: Lock Screen Hero (Shifts clock up during live activity to display 3 live metrics cleanly)
 static void drawLockHeroScreen() {
-  uint16_t bg = uiBg();
   uint16_t fg = uiFg();
   uint16_t muted = uiMuted();
   uint16_t cardBg = uiCard();
@@ -377,15 +502,62 @@ static void drawLockHeroScreen() {
     dateStr = "Waiting for time sync";
   }
 
-  // Large 56px smooth digital clock centered at Y = 60 (or "--:--" until synced)
-  if (timeValid) {
-    drawSmoothClock56(60, h12, local.tm_min, fg);
-  } else {
-    centeredLabel(0, 66, 240, "--:--", 4, muted);
-  }
+  int clockY = rideStarted ? 38 : 60;
+  int dateY = rideStarted ? 88 : 112;
 
-  // Date subtitle centered at Y = 112 (size 0 = 12px smooth font, 8px below clock)
-  centeredLabel(0, 112, 240, dateStr.c_str(), 0, fg);
+  if (timeValid) {
+    drawSmoothClock56(clockY, h12, local.tm_min, fg);
+  } else {
+    centeredLabel(0, clockY + 6, 240, "--:--", 4, muted);
+  }
+  centeredLabel(0, dateY, 240, dateStr.c_str(), 0, fg);
+
+  if (rideStarted) {
+    bool isPausedState = (ridePaused || autoPaused);
+    uint16_t sportCol = isPausedState ? 0xFA60 : ((sportMode == SPORT_WALK) ? 0x2EC8 : ((sportMode == SPORT_RUN) ? ORANGE : TEAL));
+    const char* statusLbl = isPausedState ? "PAUSED" : ((sportMode == SPORT_WALK) ? "WALKING" : ((sportMode == SPORT_RUN) ? "RUNNING" : "CYCLING"));
+    int lw = textWidth(statusLbl, 1);
+    int badgeW = 16 + 6 + lw;
+    int bx = (240 - badgeW) / 2;
+    drawCustomIcon(display, bx, 110, sportCol, currentSportSmallIcon(), 16, 16);
+    label(bx + 22, 113, statusLbl, 1, sportCol);
+
+    // Slot 1 (Top-Left Card): SPEED (Ride) / PACE (Run) / STEPS (Walk)
+    display.fillRoundRect(8, 138, 108, 72, 22, cardBg);
+    const char* m1Lbl = (sportMode == SPORT_WALK) ? "STEPS" : ((sportMode == SPORT_RUN) ? "PACE" : "SPEED");
+    String m1Val;
+    uint16_t m1Col = fg;
+    if (sportMode == SPORT_WALK) {
+      m1Val = imu.isReady() ? formatCompactSteps(ride.stepCount) : "--";
+      m1Col = imu.isReady() ? 0x2EC8 : muted;
+    } else if (sportMode == SPORT_RUN) {
+      m1Val = speedAvailable() ? paceText(ride.speedKmh) : "--:--";
+      m1Col = speedAvailable() ? fg : muted;
+    } else {
+      m1Val = speedAvailable() ? String(ride.speedKmh, 1) : "--";
+      m1Col = speedAvailable() ? fg : muted;
+    }
+    centeredLabel(8, 150, 108, m1Lbl, 1, muted);
+    int m1Sz = (textWidth(m1Val, 4) <= 94) ? 4 : ((textWidth(m1Val, 3) <= 94) ? 3 : 2);
+    centeredLabel(8, 138 + 34 + (28 - textFont(m1Sz).cap) / 2, 108, m1Val, m1Sz, m1Col);
+
+    // Slot 2 (Top-Right Card): DISTANCE
+    display.fillRoundRect(124, 138, 108, 72, 22, cardBg);
+    centeredLabel(124, 150, 108, "DIST (KM)", 1, muted);
+    String distVal = String(ride.distanceKm, 2);
+    int dSz = (textWidth(distVal, 4) <= 94) ? 4 : 3;
+    centeredLabel(124, 138 + 34 + (28 - textFont(dSz).cap) / 2, 108, distVal, dSz, fg);
+
+    // Slot 3 (Bottom Full-Width Customisable Card)
+    display.fillRoundRect(8, 220, 224, 78, 24, cardBg);
+    String m3Lbl, m3Val;
+    uint16_t m3Col = fg;
+    getLockMetric3Display(lockMetric3, m3Lbl, m3Val, m3Col);
+    centeredLabel(8, 234, 224, m3Lbl, 1, muted);
+    int m3Sz = (textWidth(m3Val, 4) <= 198) ? 4 : 3;
+    centeredLabel(8, 220 + 36 + (30 - textFont(m3Sz).cap) / 2, 224, m3Val, m3Sz, m3Col);
+    return;
+  }
 
   // Inverted downArrow chevron (up-arrow ^) above lock button centered at X = 108 (w = 24), Y = 200
   drawCustomIconFlippedV(display, 108, 200, muted, CustomIcon::downArrowIcon);
@@ -458,17 +630,19 @@ static void tapLockScreen(int x, int y) {
   }
 
   if (lockScreenMode == LOCK_HERO) {
-    // Only taps on circular lock button (cx = 120, cy = 246, radius = 36)
-    int dx = x - 120, dy = y - 246;
-    if (dx * dx + dy * dy <= 36 * 36) {
-      if (screenLockEnabled) {
-        lockScreenMode = LOCK_KEYPAD;
-        pinInput = "";
-        pinError = false;
-      } else {
-        screenLocked = false;
+    if (!rideStarted) {
+      // Only taps on circular lock button (cx = 120, cy = 246, radius = 36)
+      int dx = x - 120, dy = y - 246;
+      if (dx * dx + dy * dy <= 36 * 36) {
+        if (screenLockEnabled) {
+          lockScreenMode = LOCK_KEYPAD;
+          pinInput = "";
+          pinError = false;
+        } else {
+          screenLocked = false;
+        }
+        uiRevision++;
       }
-      uiRevision++;
     }
     return;
   }
@@ -754,20 +928,38 @@ static void drawSettingsApp() {
       label(58, 121, "Dark Lock", 2, uiFg());
       drawToggleSwitch(168, 102 + 27, lockscreenDarkOnly);
 
-      // Row 3 (y = 166, 224x54, R = 27): Change PIN
+      // Row 3 (y = 166, 224x54, R = 27): Customisable 3rd Lock Metric Picker
       display.fillRoundRect(8, 166, 224, 54, 27, uiCard());
-      drawCustomIcon(display, 22, 181, uiFg(), CustomIcon::configureIconLarge, 24, 24);
-      label(58, 185, "Change PIN", 2, uiFg());
-      drawCustomIcon(display, 206, 185, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+      drawCustomIcon(display, 22, 181, TEAL, CustomIcon::speedometerIcon, 24, 24);
+      label(58, 185, "3rd Metric", 2, uiFg());
+      const char* m3Short = getLockMetricShortName(lockMetric3);
+      int m3W = textWidth(m3Short, 1);
+      label(200 - m3W, 188, m3Short, 1, TEAL);
+      drawCustomIcon(display, 208, 185, uiMuted(), CustomIcon::goNextIcon, 16, 16);
 
-      // Row 4 (y = 230, 224x54, R = 27): Lock Now
+      // Row 4 (y = 230): Two 108x54 pills: Change PIN (Left) | Lock Now (Right)
+      display.fillRoundRect(8, 230, 108, 54, 27, uiCard());
+      drawCustomIcon(display, 24, 245, uiFg(), CustomIcon::configureIconLarge, 24, 24);
+      label(58, 249, "PIN", 2, uiFg());
+
       uint16_t lkBg = darkTheme ? 0x3800 : 0xFDD0;
-      display.fillRoundRect(8, 230, 224, 54, 27, lkBg);
-      if (!darkTheme) display.drawRoundRect(8, 230, 224, 54, 27, 0xF800);
-      int lw = 24 + 8 + textWidth("Lock Now", 2);
-      int lx = 8 + (224 - lw) / 2;
-      drawCustomIcon(display, lx, 245, 0xF800, CustomIcon::lockIconLarge, 24, 24);
-      label(lx + 32, 249, "Lock Now", 2, 0xF800);
+      display.fillRoundRect(124, 230, 108, 54, 27, lkBg);
+      if (!darkTheme) display.drawRoundRect(124, 230, 108, 54, 27, 0xF800);
+      drawCustomIcon(display, 140, 245, 0xF800, CustomIcon::lockIconLarge, 24, 24);
+      label(172, 249, "Lock", 2, 0xF800);
+    }
+  }
+  else if (settingsPage == SET_LOCK_METRIC) {
+    display.fillRect(0, 26, 240, 264, uiBg());
+    for (int i = 0; i < NUM_LOCK_METRICS; i++) {
+      int y = 38 - settingsScroll + i * 64;
+      if (y + 54 <= 26 || y >= 286) continue;
+      bool sel = (lockMetric3 == i);
+      uint16_t bg = sel ? (darkTheme ? 0x0940 : 0xD753) : uiCard();
+      uint16_t fg = sel ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+      display.fillRoundRect(8, y, 224, 54, 27, bg);
+      if (!darkTheme && sel) display.drawRoundRect(8, y, 224, 54, 27, fg);
+      label(24, y + 19, getLockMetricOptionName(i), 2, fg);
     }
   }
   else if (settingsPage == SET_RESET) {
@@ -918,19 +1110,38 @@ static void tapSettings(int x, int y) {
         saveSecuritySettings();
         uiRevision++;
       }
-      // Row 3 (y = 166..220): Change PIN
+      // Row 3 (y = 166..220): Customisable 3rd Lockscreen Metric Picker
       else if (x >= 8 && x <= 232 && y >= 166 && y < 220) {
-        settingChangePin = true;
-        pinInput = "";
-        secMessage = "";
+        settingsPage = SET_LOCK_METRIC;
+        settingsScroll = 0;
         uiRevision++;
       }
-      // Row 4 (y = 230..284): Lock Now
-      else if (x >= 8 && x <= 232 && y >= 230 && y < 284) {
-        screenLocked = true;
-        lockScreenMode = LOCK_HERO;
-        pinInput = "";
-        pinError = false;
+      // Row 4 (y = 230..284): Change PIN (Left) | Lock Now (Right)
+      else if (y >= 230 && y < 284) {
+        if (x >= 8 && x < 118) {
+          settingChangePin = true;
+          pinInput = "";
+          secMessage = "";
+          uiRevision++;
+        } else if (x >= 122 && x <= 232) {
+          screenLocked = true;
+          lockScreenMode = LOCK_HERO;
+          pinInput = "";
+          pinError = false;
+          uiRevision++;
+        }
+      }
+    }
+  }
+  else if (settingsPage == SET_LOCK_METRIC) {
+    if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
+      int yScrolled = y - 38 + settingsScroll;
+      int item = yScrolled / 64;
+      if (item >= 0 && item < NUM_LOCK_METRICS && (yScrolled % 64) < 54) {
+        lockMetric3 = (uint8_t)item;
+        saveSecuritySettings();
+        settingsPage = SET_SECURITY;
+        settingsScroll = 0;
         uiRevision++;
       }
     }

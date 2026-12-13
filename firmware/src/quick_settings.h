@@ -165,6 +165,24 @@ static void drawScreenHeader(const char* title, CustomIcon icon, bool showBack =
 }
 
 #include "settings_app.h"
+static uint32_t s_screenBlankStartMs = 0;
+static void wakeScreenFromSleep(const char* reason = "touch") {
+  if (!screenBlanked) return;
+  screenBlanked = false;
+  s_screenBlankStartMs = 0;
+  setCpuFrequencyMhz(240);
+  brightnessPercent = constrain(brightnessPercent, 5, 100);
+  analogWrite(5, (brightnessPercent * 255 + 50) / 100);
+  lastTouchActivityMs = millis();
+  if (screenLockEnabled && !screenLocked) {
+    screenLocked = true;
+    lockScreenMode = LOCK_HERO;
+    pinInput = "";
+    pinError = false;
+  }
+  uiRevision++;
+  Serial.printf("[WAKE] via %s (locked=%d)\n", reason ? reason : "unknown", (int)screenLocked);
+}
 
 static String storageSize(uint64_t n){
   if(n>=1073741824ULL)return String((double)n/1073741824.0,1)+"GB";
@@ -761,7 +779,7 @@ static void drawLibrary(){
         uint32_t savedSteps = archiveSummary["steps"].is<uint32_t>() ? archiveSummary["steps"].as<uint32_t>()
                             : (archiveSummary["steps"].is<int>() ? (uint32_t)max(0, archiveSummary["steps"].as<int>()) : 0);
         drawCustomIcon(display, 8 + (108 - 24) / 2, row3Y + 9, 0x2EC8, CustomIcon::msStepsIcon, 24, 24);
-        String stepStr = (savedSteps > 0) ? String(savedSteps) : "--";
+        String stepStr = (savedSteps > 0) ? formatCompactSteps(savedSteps) : "--";
         centeredLabel(8, row3Y + 44, 108, stepStr, 2, uiFg());
       } else {
         drawCustomIcon(display, 8 + (108 - 24) / 2, row3Y + 9, 0xFDC0, CustomIcon::elevationIcon, 24, 24);
@@ -1233,6 +1251,7 @@ static void globalBack(){
       if (settingsPage != SET_MAIN) {
         if (settingChangePin) { settingChangePin = false; pinInput = ""; secMessage = ""; }
         else if (settingFormatConfirm) { settingFormatConfirm = false; }
+        else if (settingsPage == SET_LOCK_METRIC) { settingsPage = SET_SECURITY; settingsScroll = 0; }
         else if (settingsPage == SET_FONT) { settingsPage = SET_THEME; settingsScroll = 0; }
         else if (settingsPage == SET_APPS_LAYOUT) { settingsPage = SET_THEME; }
         else if (settingsPage == SET_THEME) { settingsPage = SET_MAIN; settingsScroll = 0; }
@@ -2577,12 +2596,15 @@ static void drawWeatherApp() {
 
   const WeatherData& wData = WeatherService::instance().getData();
 
-  // If no valid data, attempt fetch only with real GPS fix, otherwise load SD cache
-  if (!wData.valid && !WeatherService::instance().isFetching()) {
-    if (WiFi.status() == WL_CONNECTED && ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0f) {
+  // Load SD cache immediately if needed, then fetch fresh weather + locality when online
+  if (!wData.valid) {
+    WeatherService::instance().loadFromSdCache();
+  }
+  if (!WeatherService::instance().isFetching() && WiFi.status() == WL_CONNECTED && WeatherService::instance().isDataStale()) {
+    if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f)) {
       WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
-    } else {
-      WeatherService::instance().loadFromSdCache();
+    } else if (WeatherService::instance().hasSavedCoords()) {
+      WeatherService::instance().fetchWeather(WeatherService::instance().savedLat(), WeatherService::instance().savedLon());
     }
   }
 
@@ -2638,7 +2660,13 @@ static void drawWeatherApp() {
       // 4C. Card 3: WIND (Bottom-Left: X=8, Y=202)
       display.fillRoundRect(8, 202, 108, 68, 16, uiCard());
       drawMetricHdr(8, 212, CustomIcon::wiStrongWindIcon, uiMuted(), "WIND");
-      centeredLabel(8, 226, 108, String((int)roundf(wData.curWindSpeed)) + " km/h", 3, uiFg());
+      String windVal = String((int)roundf(wData.curWindSpeed));
+      int windValW = textWidth(windVal, 3);
+      int windUnitW = textWidth("km/h", 1);
+      int windTotW = windValW + 3 + windUnitW;
+      int windX = 8 + (108 - windTotW) / 2;
+      label(windX, 226, windVal, 3, uiFg());
+      label(windX + windValW + 3, 226 + textFont(3).cap - textFont(1).cap, "km/h", 1, uiMuted());
       const char* dirStr = WeatherService::getWindDirFriendly(wData.curWindDir);
       centeredLabel(8, 251, 108, dirStr, 1, uiMuted());
 
@@ -3353,12 +3381,37 @@ static void pollPowerUi() {
     s_fullChargeStartMs = 0;
   }
 
-  static bool armed=false, fired=false;
+  static bool armed=false, fired=false, wasPressed=false;
   static uint32_t down=0;
   bool pressed=digitalRead(6)==LOW;
-  if(!pressed){armed=true;down=0;fired=false;}
+  if(!pressed){
+    if(armed && wasPressed && !fired && !shutdownDialog && !shutdownPending && down>0 && (millis()-down>=35)){
+      lastTouchActivityMs=millis();
+      if(screenBlanked){
+        wakeScreenFromSleep("pwr");
+      } else if(!screenLocked){
+        screenLocked=true;
+        lockScreenMode=LOCK_HERO;
+        pinInput=""; pinError=false;
+        uiRevision++;
+      } else {
+        if(!screenLockEnabled){
+          screenLocked=false;
+        } else if(lockScreenMode==LOCK_HERO){
+          lockScreenMode=LOCK_KEYPAD;
+          pinInput=""; pinError=false;
+        } else {
+          lockScreenMode=LOCK_HERO;
+          pinInput=""; pinError=false;
+        }
+        uiRevision++;
+      }
+    }
+    armed=true;down=0;fired=false;wasPressed=false;
+  }
   if(shutdownPending){if(!pressed)enterPowerOff();return;}
   if(armed && pressed && !fired) {
+    wasPressed=true;
     if(!down) down=millis();
     if(millis()-down>=1500){shutdownDialog=true;countdownStart=0;gpsWaiting=false;gpsRadarInspector=false;fired=true;uiRevision++;}
   }
@@ -3374,9 +3427,9 @@ static bool touchCommand(uint32_t c) {
 
 static void initQuickTouch() {
   static bool busStarted = false;
-  if (busStarted && !touchReady) {
+  if (busStarted) {
     touchBus.end();
-    busStarted=false;
+    busStarted = false;
   }
   if (!busStarted) busStarted = touchBus.begin(1, 3, 400000);
   if (!busStarted) {
@@ -3385,11 +3438,11 @@ static void initQuickTouch() {
     return;
   }
   touchBus.setTimeOut(20);
-  pinMode(4, INPUT);
+  pinMode(4, INPUT_PULLUP);
   pinMode(2, OUTPUT);
   digitalWrite(2, LOW); delay(10);
   digitalWrite(2, HIGH); delay(10);
-  pinMode(4, INPUT);
+  pinMode(4, INPUT_PULLUP);
   uint8_t info[50];
   touchReady = false;
   for (int retry = 0; retry < 5 && !touchReady; retry++) {
@@ -3743,7 +3796,19 @@ bool drawLifecycleScreen() {
       time_t now = time(nullptr);
       struct tm l;
       localtime_r(&now, &l);
-      state = "lock_hero:" + String(l.tm_hour) + ":" + String(l.tm_min) + ":" + String(uiRevision);
+      if (rideStarted) {
+        char lbuf[128];
+        snprintf(lbuf, sizeof(lbuf), "lock_hero_act:%d:%d:%u:%d:%lu:%lu:%d:%d:%d:%d:%d:%d:%u:%u",
+                 l.tm_hour, l.tm_min, (unsigned)uiRevision, (int)sportMode,
+                 (unsigned long)ride.elapsedSec, (unsigned long)ride.stepCount,
+                 (int)(ride.speedKmh * 10.0f), (int)(ride.distanceKm * 100.0f),
+                 (int)roundf(ride.altM), bleHRReady ? bleHR : 0,
+                 blePowerReady ? ride.powerW : 0, (int)roundf(ride.elevationGainM),
+                 (unsigned)((ridePaused || autoPaused) ? 1 : 0), (unsigned)lockMetric3);
+        state = lbuf;
+      } else {
+        state = "lock_hero:" + String(l.tm_hour) + ":" + String(l.tm_min) + ":" + String(uiRevision);
+      }
     } else {
       state = "lock_keypad:" + pinInput + ":" + String(pinError) + ":" + String(uiRevision);
     }
@@ -4753,8 +4818,12 @@ static void quickTap(int x, int y) {
           if (!WeatherService::instance().getData().valid) {
             WeatherService::instance().loadFromSdCache();
           }
-          if (WiFi.status() == WL_CONNECTED && ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f) && (!WeatherService::instance().getData().valid || WeatherService::instance().isDataStale())) {
-            WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
+          if (WiFi.status() == WL_CONNECTED && (!WeatherService::instance().getData().valid || WeatherService::instance().isDataStale())) {
+            if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f)) {
+              WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
+            } else if (WeatherService::instance().hasSavedCoords()) {
+              WeatherService::instance().fetchWeather(WeatherService::instance().savedLat(), WeatherService::instance().savedLon());
+            }
           }
           uiRevision++;
         }
@@ -5127,8 +5196,8 @@ static void serviceKineticScroll() {
       int next = constrain((int)roundf(sc + scrollVelocity), 0, maxS);
       if (next == sc || next == 0 || next == maxS) scrollVelocity = 0.0f;
       sc = next;
-    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT)) {
-      int maxS = (settingsPage == SET_FONT) ? 140 : 200;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC)) {
+      int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 200);
       int next = constrain((int)roundf(settingsScroll + scrollVelocity), 0, maxS);
       if (next == settingsScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       settingsScroll = next;
@@ -5254,6 +5323,80 @@ static void pollQuickTouch() {
     }
     rootGesture=false;sliderGesture=false;mapPanGesture=false;held=false;candidateX=-1;
   };
+  if (millis() - poll < 8) return;
+  poll = millis();
+
+  // Auto Screen Timeout: turns display off from LockScreen or any other screen when NO live activity is active
+  if (screenTimeoutSec > 0 && !rideStarted && !screenBlanked) {
+    if (lastTouchActivityMs == 0) lastTouchActivityMs = millis();
+    if (millis() - lastTouchActivityMs >= (uint32_t)screenTimeoutSec * 1000UL) {
+      screenBlanked = true;
+      s_screenBlankStartMs = millis();
+      analogWrite(5, 0); // Turn off LCD backlight completely
+      if (screenLockEnabled && !screenLocked) {
+        screenLocked = true;
+        lockScreenMode = LOCK_HERO;
+        pinInput = "";
+        pinError = false;
+      }
+      uiRevision++;
+      Serial.printf("[SLEEP] screen blanked after %ds (locked=%d)\n", screenTimeoutSec, (int)screenLocked);
+      return;
+    }
+  }
+
+  // Wake ONLY on genuine finger-down packet (full CST3530 checksum + touch-down bit) or sustained TP_INT >= 45ms
+  if (screenBlanked) {
+    static uint32_t s_sleepPollMs = 0;
+    static uint32_t s_intLowSinceMs = 0;
+    if (millis() - s_screenBlankStartMs < 350UL) {
+      s_intLowSinceMs = 0;
+      return;
+    }
+    bool intLow = (digitalRead(4) == LOW);
+    if (!intLow) {
+      s_intLowSinceMs = 0;
+    } else if (s_intLowSinceMs == 0) {
+      s_intLowSinceMs = millis();
+    }
+    if (!intLow && (millis() - s_sleepPollMs < 80UL)) return;
+    s_sleepPollMs = millis();
+
+    bool genuineTouch = false;
+    if (touchCommand(0xD0070000)) {
+      uint8_t sb[32] = {0};
+      int n = touchBus.requestFrom((uint8_t)0x58, (uint8_t)32);
+      for (int i = 0; i < n && i < 32; i++) sb[i] = touchBus.read();
+      touchCommand(0xD00002AB);
+      if (n == 32 && sb[2] == 0xFF) {
+        int cnt = sb[3] & 15, kys = sb[3] >> 4;
+        if (cnt == 1 && (kys + cnt) * 5 + 4 <= 32) {
+          uint16_t s = 0x55;
+          for (int j = 4; j < 4 + (kys + cnt) * 5; j++) s += sb[j];
+          int idx = kys * 5;
+          if (s == (uint16_t)(sb[0] | (sb[1] << 8)) && (sb[idx + 8] >> 4) > 0) {
+            int tx = sb[idx + 4] | ((sb[idx + 7] & 15) << 8);
+            int ty = sb[idx + 5] | ((sb[idx + 7] & 240) << 4);
+            if (tx >= 0 && tx < DISP_W && ty >= 0 && ty < DISP_H) genuineTouch = true;
+          }
+        }
+      }
+    } else if (intLow && s_intLowSinceMs > 0 && (millis() - s_intLowSinceMs >= 45UL)) {
+      // Touch chip in deep I2C standby while human holds glass >=45ms: re-init and wake
+      initQuickTouch();
+      genuineTouch = true;
+    }
+
+    if (genuineTouch) {
+      s_intLowSinceMs = 0;
+      held = true;
+      rootGesture = false;
+      lastContact = millis();
+      wakeScreenFromSleep(intLow ? "touch_int" : "touch_i2c");
+    }
+    return;
+  }
+
   if (!touchReady) {
     static uint32_t lastTouchRetry = 0;
     if (millis() - lastTouchRetry > 1000) {
@@ -5262,29 +5405,11 @@ static void pollQuickTouch() {
     }
     if (!touchReady) return;
   }
-  if (millis() - poll < 8) return;
-  poll = millis();
 
   // Auto-reset PIN error dots after 1.5 seconds
   if (screenLocked && lockScreenMode == LOCK_KEYPAD && pinError) {
     if (millis() - pinErrorMs >= 1500) {
       pinError = false;
-      uiRevision++;
-    }
-  }
-
-  // Auto Screen Timeout (inhibited when an activity is actively ongoing)
-  if (screenTimeoutSec > 0 && !rideStarted && !screenBlanked) {
-    if (lastTouchActivityMs == 0) lastTouchActivityMs = millis();
-    if (millis() - lastTouchActivityMs >= (uint32_t)screenTimeoutSec * 1000UL) {
-      screenBlanked = true;
-      analogWrite(5, 0); // Turn off LCD backlight
-      if (screenLockEnabled) {
-        screenLocked = true;
-        lockScreenMode = LOCK_HERO;
-      } else {
-        screenLocked = false;
-      }
       uiRevision++;
     }
   }
@@ -5308,26 +5433,6 @@ static void pollQuickTouch() {
     return;
   }
   s_consecutiveTouchFails = 0;
-
-  // Immediate wake-up from screen blanking on glass touch
-  if (screenBlanked) {
-    bool hasContact = (digitalRead(4) == LOW) || (b[2] == 0xFF && (b[3] & 15) > 0);
-    if (hasContact) {
-      screenBlanked = false;
-      analogWrite(5, (brightnessPercent * 255 + 50) / 100);
-      lastTouchActivityMs = millis();
-      lastContact = millis();
-      if (screenLockEnabled) {
-        screenLocked = true;
-        lockScreenMode = LOCK_HERO;
-      } else {
-        screenLocked = false;
-      }
-      uiRevision++;
-      return;
-    }
-    return;
-  }
   if (b[2] != 0xFF) return;
   int count = b[3] & 15, keys = b[3] >> 4;
   if (!count) { release(); return; }
@@ -5351,18 +5456,6 @@ static void pollQuickTouch() {
   y=DISP_H-1-y;
   lastContact = millis();
   lastTouchActivityMs = millis();
-  if (screenBlanked) {
-    screenBlanked = false;
-    analogWrite(5, (brightnessPercent * 255 + 50) / 100);
-    if (screenLockEnabled) {
-      screenLocked = true;
-      lockScreenMode = LOCK_HERO;
-    } else {
-      screenLocked = false;
-    }
-    uiRevision++;
-    return;
-  }
   if(rootGesture){
     endX=x;endY=y;
     if(abs(y-startY)>5 || abs(x-startX)>5){
@@ -5456,7 +5549,7 @@ static void pollQuickTouch() {
         int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
         int offset = constrain(startScroll + startY - y, 0, maxS);
         if (offset != sc) { sc = offset; uiRevision++; }
-      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT)){
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC)){
         uint32_t now = millis();
         if (lastTouchYMs > 0 && now > lastTouchYMs) {
           uint32_t dt = now - lastTouchYMs;
@@ -5467,7 +5560,7 @@ static void pollQuickTouch() {
         }
         lastTouchY = y;
         lastTouchYMs = now;
-        int maxS = (settingsPage == SET_FONT) ? 140 : 200;
+        int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 200);
         int offset=constrain(startScroll+startY-y,0,maxS);
         if(offset!=settingsScroll){settingsScroll=offset;uiRevision++;}
       } else if (quickOpen) {
@@ -5554,7 +5647,7 @@ static void pollQuickTouch() {
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
       startScroll = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
       sliderGesture=false;
-    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT) && y >= 28 && y < 286){
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC) && y >= 28 && y < 286){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=settingsScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_MAIN && y >= 28 && y < 320){

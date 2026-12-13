@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
 #include <Adafruit_GFX.h>
@@ -36,7 +37,7 @@ struct WeatherData {
   int todayRainProb;
   float todayRainSum;
   float todayUvIndex;
-  char locationName[28];
+  char locationName[32];
   DailyForecast daily[7];
   int dailyCount;
 };
@@ -50,6 +51,13 @@ private:
   TaskHandle_t m_taskHandle;
   float m_pendingLat;
   float m_pendingLon;
+  bool m_hasSavedCoords;
+  float m_savedLat;
+  float m_savedLon;
+  bool m_geoValid;
+  float m_geoLat;
+  float m_geoLon;
+  char m_geoName[32];
 
   WeatherService()
     : m_fetching(false),
@@ -57,9 +65,16 @@ private:
       m_lastSdAttemptMs(0),
       m_taskHandle(nullptr),
       m_pendingLat(0.0f),
-      m_pendingLon(0.0f) {
+      m_pendingLon(0.0f),
+      m_hasSavedCoords(false),
+      m_savedLat(0.0f),
+      m_savedLon(0.0f),
+      m_geoValid(false),
+      m_geoLat(0.0f),
+      m_geoLon(0.0f) {
     memset(&m_data, 0, sizeof(m_data));
     m_data.locationName[0] = '\0';
+    m_geoName[0] = '\0';
   }
 
 public:
@@ -70,6 +85,9 @@ public:
 
   const WeatherData& getData() const { return m_data; }
   bool isFetching() const { return m_fetching; }
+  bool hasSavedCoords() const { return m_hasSavedCoords; }
+  float savedLat() const { return m_savedLat; }
+  float savedLon() const { return m_savedLon; }
 
   static const char* getWeatherDesc(int code) {
     switch (code) {
@@ -253,12 +271,117 @@ public:
     return parseJsonDoc(doc, true);
   }
 
-  bool saveToSdCache(const String& payload) {
+  bool saveToSdCacheDoc(JsonDocument& doc) {
+    extern bool sdOk;
+    if (!sdOk) return false;
+    if (m_data.locationName[0] != '\0') doc["savedLocationName"] = m_data.locationName;
+    if (m_hasSavedCoords) {
+      doc["savedLat"] = m_savedLat;
+      doc["savedLon"] = m_savedLon;
+    }
     File f = SD_MMC.open("/weather.json", FILE_WRITE);
     if (!f) return false;
-    f.print(payload);
+    serializeJson(doc, f);
     f.close();
     return true;
+  }
+
+  static void copyCleanLoc(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0) return;
+    if (!src || !src[0]) { dst[0] = '\0'; return; }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 1 < dstSize; i++) {
+      unsigned char c = (unsigned char)src[i];
+      if (c >= 32 && c < 127) dst[j++] = (char)c;
+    }
+    while (j > 0 && dst[j - 1] == ' ') j--;
+    dst[j] = '\0';
+  }
+
+  bool reverseGeocodeLocation(float lat, float lon) {
+    if (m_geoValid && m_geoName[0] != '\0' &&
+        fabsf(lat - m_geoLat) < 0.004f && fabsf(lon - m_geoLon) < 0.004f) {
+      strncpy(m_data.locationName, m_geoName, sizeof(m_data.locationName) - 1);
+      m_data.locationName[sizeof(m_data.locationName) - 1] = '\0';
+      return true;
+    }
+
+    char resolved[32] = {0};
+
+    // Primary: Photon OSM reverse geocoder (compact JSON returning neighbourhood/locality/city)
+    {
+      WiFiClientSecure client;
+      client.setInsecure();
+      client.setTimeout(5);
+      HTTPClient http;
+      char geoUrl[160];
+      snprintf(geoUrl, sizeof(geoUrl), "https://photon.komoot.io/reverse?lat=%.5f&lon=%.5f", lat, lon);
+      if (http.begin(client, geoUrl)) {
+        http.setTimeout(5000);
+        http.setUserAgent("SpeedTracer-ESP32/1.0");
+        int code = http.GET();
+        if (code == HTTP_CODE_OK) {
+          String payload = http.getString();
+          JsonDocument gdoc;
+          if (!deserializeJson(gdoc, payload)) {
+            JsonVariant props = gdoc["features"][0]["properties"];
+            if (props.is<JsonObject>()) {
+              const char* keys[] = {"locality", "suburb", "town", "village", "district", "city", "county", "state"};
+              for (const char* k : keys) {
+                const char* val = props[k] | "";
+                if (val[0] != '\0') {
+                  copyCleanLoc(resolved, sizeof(resolved), val);
+                  if (resolved[0] != '\0') break;
+                }
+              }
+            }
+          }
+        }
+        http.end();
+      }
+    }
+
+    // Fallback: BigDataCloud plain HTTP reverse geocoder
+    if (resolved[0] == '\0') {
+      HTTPClient http;
+      char bdcUrl[180];
+      snprintf(bdcUrl, sizeof(bdcUrl),
+               "http://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.4f&longitude=%.4f&localityLanguage=en",
+               lat, lon);
+      if (http.begin(bdcUrl)) {
+        http.setTimeout(5000);
+        http.setUserAgent("SpeedTracer-ESP32/1.0");
+        int code = http.GET();
+        if (code == HTTP_CODE_OK) {
+          String payload = http.getString();
+          JsonDocument bdoc;
+          if (!deserializeJson(bdoc, payload)) {
+            const char* keys[] = {"locality", "city", "principalSubdivision"};
+            for (const char* k : keys) {
+              const char* val = bdoc[k] | "";
+              if (val[0] != '\0') {
+                copyCleanLoc(resolved, sizeof(resolved), val);
+                if (resolved[0] != '\0') break;
+              }
+            }
+          }
+        }
+        http.end();
+      }
+    }
+
+    if (resolved[0] != '\0') {
+      strncpy(m_data.locationName, resolved, sizeof(m_data.locationName) - 1);
+      m_data.locationName[sizeof(m_data.locationName) - 1] = '\0';
+      strncpy(m_geoName, resolved, sizeof(m_geoName) - 1);
+      m_geoName[sizeof(m_geoName) - 1] = '\0';
+      m_geoLat = lat;
+      m_geoLon = lon;
+      m_geoValid = true;
+      Serial.printf("WeatherService: Resolved locality '%s'\n", m_data.locationName);
+      return true;
+    }
+    return false;
   }
 
   bool parseJsonDoc(JsonDocument& doc, bool isOffline) {
@@ -317,15 +440,28 @@ public:
       }
     }
 
+    if (doc["savedLocationName"].is<const char*>()) {
+      copyCleanLoc(m_data.locationName, sizeof(m_data.locationName), doc["savedLocationName"].as<const char*>());
+    }
+    if (doc["savedLat"].is<float>() && doc["savedLon"].is<float>()) {
+      float slat = doc["savedLat"].as<float>();
+      float slon = doc["savedLon"].as<float>();
+      if (isfinite(slat) && isfinite(slon) && (slat != 0.0f || slon != 0.0f)) {
+        m_savedLat = slat;
+        m_savedLon = slon;
+        m_hasSavedCoords = true;
+      }
+    }
+
     m_data.valid = true;
     m_data.isOfflineCache = isOffline;
-    m_data.lastFetchMs = millis();
+    if (!isOffline) m_data.lastFetchMs = millis();
     m_data.lastFetchEpoch = 0; // populated if time() is valid
     return true;
   }
 
   bool isDataStale() const {
-    if (!m_data.valid) return true;
+    if (!m_data.valid || m_data.isOfflineCache || m_data.locationName[0] == '\0') return true;
     return (millis() - m_data.lastFetchMs > 1800000UL); // 30 minutes
   }
 
@@ -368,7 +504,7 @@ public:
     BaseType_t res = xTaskCreatePinnedToCore(
       weatherTaskEntry,
       "weatherFetch",
-      8192,
+      10240,
       this,
       1,
       &m_taskHandle,
@@ -387,12 +523,19 @@ public:
   void executeFetch() {
     float lat = m_pendingLat;
     float lon = m_pendingLon;
+    m_savedLat = lat;
+    m_savedLon = lon;
+    m_hasSavedCoords = true;
 
-    // Format coordinate-based label unless regional match
-    snprintf(m_data.locationName, sizeof(m_data.locationName), "%.2f%c, %.2f%c",
-             fabsf(lat), (lat >= 0.0f) ? 'N' : 'S',
-             fabsf(lon), (lon >= 0.0f) ? 'E' : 'W');
-    m_data.locationName[sizeof(m_data.locationName) - 1] = '\0';
+    // Default coordinate label only if both live geocoder services fail
+    if (m_data.locationName[0] == '\0' || (m_geoValid && (fabsf(lat - m_geoLat) >= 0.004f || fabsf(lon - m_geoLon) >= 0.004f))) {
+      snprintf(m_data.locationName, sizeof(m_data.locationName), "%.2f%c, %.2f%c",
+               fabsf(lat), (lat >= 0.0f) ? 'N' : 'S',
+               fabsf(lon), (lon >= 0.0f) ? 'E' : 'W');
+      m_data.locationName[sizeof(m_data.locationName) - 1] = '\0';
+    }
+
+    reverseGeocodeLocation(lat, lon);
 
     char url[512];
     snprintf(url, sizeof(url),
@@ -419,11 +562,11 @@ public:
         if (!err) {
           ok = parseJsonDoc(doc, false);
           if (ok) {
-            saveToSdCache(payload);
+            saveToSdCacheDoc(doc);
             extern uint32_t uiRevision;
             uiRevision++; // Trigger immediate screen repaint on UI thread
-            Serial.printf("WeatherService: Successfully parsed weather! Temp: %.1fC, Code: %d, Daily: %d days\n",
-                          m_data.curTemp, m_data.curWeatherCode, m_data.dailyCount);
+            Serial.printf("WeatherService: Successfully parsed weather! Loc: '%s', Temp: %.1fC, Code: %d, Daily: %d days\n",
+                          m_data.locationName, m_data.curTemp, m_data.curWeatherCode, m_data.dailyCount);
           }
         } else {
           Serial.printf("WeatherService: JSON deserialization error: %s\n", err.c_str());

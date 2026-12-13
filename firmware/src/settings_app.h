@@ -578,7 +578,7 @@ static void drawSettingsApp() {
       CustomIcon::themeSwitcherIcon,
       CustomIcon::languageIcon,
       CustomIcon::historyIcon,
-      CustomIcon::lockIcon,
+      CustomIcon::lockIconLarge,
       CustomIcon::batteryFullIcon,
       CustomIcon::powerIcon,
       CustomIcon::refreshIcon
@@ -591,6 +591,8 @@ static void drawSettingsApp() {
       display.fillRoundRect(8, y, 224, 54, 27, uiCard());
       if (icons[i] == CustomIcon::batteryFullIcon) {
         drawCustomIcon(display, 22, y + 21, uiFg(), icons[i], 24, 12);
+      } else if (icons[i] == CustomIcon::themeSwitcherIcon) {
+        drawCrispThemeIcon(34, y + 27, uiFg());
       } else {
         drawCustomIcon(display, 22, y + 15, uiFg(), icons[i], 24, 24);
       }
@@ -601,7 +603,7 @@ static void drawSettingsApp() {
   else if (settingsPage == SET_THEME) {
     // 1. Dark Mode Toggle Card (y = 38, h = 54, R = 27)
     display.fillRoundRect(8, 38, 224, 54, 27, uiCard());
-    drawCustomIcon(display, 22, 38 + 15, uiFg(), CustomIcon::themeSwitcherIcon, 24, 24);
+    drawCrispThemeIcon(34, 38 + 27, uiFg());
     label(62, 38 + 19, "Dark Mode", 2, uiFg());
 
     // Toggle pill
@@ -623,7 +625,7 @@ static void drawSettingsApp() {
 
     // 4. Info Card (y = 230, h = 54, R = 27)
     display.fillRoundRect(8, 230, 224, 54, 27, uiCard());
-    drawCustomIcon(display, 22, 230 + 15, 0x34C2, CustomIcon::configureIcon, 24, 24);
+    drawCustomIcon(display, 22, 230 + 15, 0x34C2, CustomIcon::configureIconLarge, 24, 24);
     label(62, 230 + 14, "Active Font", 1, uiFg());
     label(62, 230 + 30, SYSTEM_FONT_NAMES[activeFontId], 0, 0x34C2);
   }
@@ -733,7 +735,7 @@ static void drawSettingsApp() {
       uint16_t pinFg = screenLockEnabled ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
       display.fillRoundRect(8, 38, 108, 54, 27, pinBg);
       if (!darkTheme && screenLockEnabled) display.drawRoundRect(8, 38, 108, 54, 27, pinFg);
-      drawCustomIcon(display, 20, 53, pinFg, CustomIcon::lockIcon, 24, 24);
+      drawCustomIcon(display, 20, 53, pinFg, CustomIcon::lockIconLarge, 24, 24);
       drawToggleSwitch(54, 38 + 27, screenLockEnabled);
 
       // Right Pill: Screen Timeout Preset
@@ -743,18 +745,18 @@ static void drawSettingsApp() {
       for (int i = 0; i < NUM_TIMEOUT_PRESETS; i++) {
         if (TIMEOUT_PRESETS[i] == screenTimeoutSec) { tShort = kShortTimeouts[i]; break; }
       }
-      drawCustomIcon(display, 140, 54, 0xFA40, CustomIcon::brightnessIcon, 22, 22);
+      drawCrispBrightnessIcon(151, 65, 0xFA40);
       label(170, 57, tShort, 2, uiFg());
 
       // Row 2 (y = 102, 224x54, R = 27): Dark Lockscreen Toggle
       display.fillRoundRect(8, 102, 224, 54, 27, uiCard());
-      drawCustomIcon(display, 22, 117, uiFg(), CustomIcon::themeSwitcherIcon, 24, 24);
+      drawCrispThemeIcon(34, 129, uiFg());
       label(58, 121, "Dark Lock", 2, uiFg());
       drawToggleSwitch(168, 102 + 27, lockscreenDarkOnly);
 
       // Row 3 (y = 166, 224x54, R = 27): Change PIN
       display.fillRoundRect(8, 166, 224, 54, 27, uiCard());
-      drawCustomIcon(display, 22, 181, uiFg(), CustomIcon::configureIcon, 24, 24);
+      drawCustomIcon(display, 22, 181, uiFg(), CustomIcon::configureIconLarge, 24, 24);
       label(58, 185, "Change PIN", 2, uiFg());
       drawCustomIcon(display, 206, 185, uiMuted(), CustomIcon::goNextIcon, 16, 16);
 
@@ -764,7 +766,7 @@ static void drawSettingsApp() {
       if (!darkTheme) display.drawRoundRect(8, 230, 224, 54, 27, 0xF800);
       int lw = 24 + 8 + textWidth("Lock Now", 2);
       int lx = 8 + (224 - lw) / 2;
-      drawCustomIcon(display, lx, 245, 0xF800, CustomIcon::lockIcon, 24, 24);
+      drawCustomIcon(display, lx, 245, 0xF800, CustomIcon::lockIconLarge, 24, 24);
       label(lx + 32, 249, "Lock Now", 2, 0xF800);
     }
   }

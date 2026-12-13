@@ -483,14 +483,16 @@ static void loadArchive(String path){
 
 static void previewDraw(int y, int h, bool showControls = true) {
   if (y + h <= 28 || y >= 290) return;
-  const int cardX = 6, cardW = 228;
+  const int cardX = showControls ? 8 : 6;
+  const int cardW = showControls ? 224 : 228;
+  const int cardR = showControls ? 20 : 8;
   const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xF79D;
-  display.fillRoundRect(cardX, y, cardW, h, 8, terrainBg);
-  if (!darkTheme) display.drawRoundRect(cardX, y, cardW, h, 8, 0xD69A);
+  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xD69A;
+  display.fillRoundRect(cardX, y, cardW, h, cardR, terrainBg);
+  display.drawRoundRect(cardX, y, cardW, h, cardR, mapBorder);
 
   if (previewLen < 2) {
-    label(14, y + 6, "ROUTE PREVIEW", 1, 0x4208);
-    centeredLabel(cardX, y + h / 2, cardW, "GPX route unavailable", 1, uiMuted());
+    centeredLabel(cardX, y + h / 2 - 4, cardW, "No GPX Route", 1, uiMuted());
     return;
   }
 
@@ -782,8 +784,22 @@ static void previewDraw(int y, int h, bool showControls = true) {
     drawFinishNodeIcon(display, ex - 10, ey - 10);
   }
 
-  // Draw clean rounded card border over map layers to frame map neatly
-  if (!darkTheme) display.drawRoundRect(cardX, y, cardW, h, 8, 0xD69A);
+  // Erase vector bleed on rounded corners and re-stroke clean AA border
+  if (showControls) {
+    for (int dy = 0; dy < cardR; dy++) {
+      for (int dx = 0; dx < cardR; dx++) {
+        if ((cardR - 1 - dx) * (cardR - 1 - dx) + (cardR - 1 - dy) * (cardR - 1 - dy) > cardR * cardR) {
+          display.drawPixel(cardX + dx, y + dy, uiBg());
+          display.drawPixel(cardX + cardW - 1 - dx, y + dy, uiBg());
+          display.drawPixel(cardX + dx, y + h - 1 - dy, uiBg());
+          display.drawPixel(cardX + cardW - 1 - dx, y + h - 1 - dy, uiBg());
+        }
+      }
+    }
+    display.drawRoundRect(cardX, y, cardW, h, cardR, mapBorder);
+  } else if (!darkTheme) {
+    display.drawRoundRect(cardX, y, cardW, h, cardR, 0xD69A);
+  }
 
   if (!showControls) {
     label(14, y + 6, "ROUTE MAP", 1, 0x4208);
@@ -800,49 +816,41 @@ static void previewDraw(int y, int h, bool showControls = true) {
     return;
   }
 
-  // --- HEADER & HINTS ON CARD ---
-  // Top-left route text removed to keep map canvas clean; zoom level is shown above map
-  if (previewZoomLevel == 0) {
-    label(14, y + h - 14, "Tap + to inspect turns", 1, uiMuted());
-  } else {
-    label(14, y + h - 14, "Drag to pan along route", 1, uiMuted());
-  }
+  // --- FLOATING CIRCULAR MAP CONTROLS (+ / - / Start / End) ---
+  const int ctrlCx = cardX + cardW - 20; // 212
+  const int ctrlR  = 14;
+  uint16_t ctrlBg = uiCard();
+  uint16_t ctrlBorder = darkTheme ? 0x39E7 : 0xC618;
 
-  // --- ZOOM & NAVIGATION BUTTONS (+ / - / Start / End) at top-right corner ---
-  int btnW = 28, btnH = 26;
-  int btnX = cardX + cardW - btnW - 5; // 201
-  int iconOffX = btnX + (btnW - 20) / 2; // 205
-  int iconOffY = (btnH - 20) / 2;        // 3
+  // 1. Plus (+)
+  int cPlusY = y + 24;
+  display.fillCircle(ctrlCx, cPlusY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cPlusY, ctrlR, ctrlBorder);
+  uint16_t plusCol = (previewZoomLevel < 4) ? uiFg() : uiMuted();
+  display.drawFastHLine(ctrlCx - 5, cPlusY, 11, plusCol);
+  display.drawFastHLine(ctrlCx - 5, cPlusY + 1, 11, plusCol);
+  display.drawFastVLine(ctrlCx, cPlusY - 5, 11, plusCol);
+  display.drawFastVLine(ctrlCx - 1, cPlusY - 5, 11, plusCol);
 
-  // 1. Plus Button (+)
-  int btnPlusY = y + 6;
-  display.fillRoundRect(btnX, btnPlusY, btnW, btnH, 4, (previewZoomLevel < 4) ? 0xFFFF : 0xE71C);
-  display.drawRoundRect(btnX, btnPlusY, btnW, btnH, 4, 0xCE79);
-  uint16_t plusCol = (previewZoomLevel < 4) ? 0x0000 : 0x8410;
-  display.drawFastHLine(btnX + 8, btnPlusY + 12, 12, plusCol);
-  display.drawFastHLine(btnX + 8, btnPlusY + 13, 12, plusCol);
-  display.drawFastVLine(btnX + 13, btnPlusY + 7, 12, plusCol);
-  display.drawFastVLine(btnX + 14, btnPlusY + 7, 12, plusCol);
+  // 2. Minus (-)
+  int cMinusY = y + 58;
+  display.fillCircle(ctrlCx, cMinusY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cMinusY, ctrlR, ctrlBorder);
+  uint16_t minusCol = (previewZoomLevel > 0) ? uiFg() : uiMuted();
+  display.drawFastHLine(ctrlCx - 5, cMinusY, 11, minusCol);
+  display.drawFastHLine(ctrlCx - 5, cMinusY + 1, 11, minusCol);
 
-  // 2. Minus Button (-)
-  int btnMinusY = btnPlusY + 28;
-  display.fillRoundRect(btnX, btnMinusY, btnW, btnH, 4, (previewZoomLevel > 0) ? 0xFFFF : 0xE71C);
-  display.drawRoundRect(btnX, btnMinusY, btnW, btnH, 4, 0xCE79);
-  uint16_t minusCol = (previewZoomLevel > 0) ? 0x0000 : 0x8410;
-  display.drawFastHLine(btnX + 8, btnMinusY + 12, 12, minusCol);
-  display.drawFastHLine(btnX + 8, btnMinusY + 13, 12, minusCol);
+  // 3. Snap to Start
+  int cStartY = y + 92;
+  display.fillCircle(ctrlCx, cStartY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cStartY, ctrlR, ctrlBorder);
+  drawStartNodeIcon(display, ctrlCx - 10, cStartY - 10);
 
-  // 3. Snap to Start Point Button
-  int btnStartY = btnMinusY + 28;
-  display.fillRoundRect(btnX, btnStartY, btnW, btnH, 4, 0xFFFF);
-  display.drawRoundRect(btnX, btnStartY, btnW, btnH, 4, 0xCE79);
-  drawStartNodeIcon(display, iconOffX, btnStartY + iconOffY);
-
-  // 4. Snap to End Point Button
-  int btnEndY = btnStartY + 28;
-  display.fillRoundRect(btnX, btnEndY, btnW, btnH, 4, 0xFFFF);
-  display.drawRoundRect(btnX, btnEndY, btnW, btnH, 4, 0xCE79);
-  drawFinishNodeIcon(display, iconOffX, btnEndY + iconOffY);
+  // 4. Snap to End
+  int cEndY = y + 126;
+  display.fillCircle(ctrlCx, cEndY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cEndY, ctrlR, ctrlBorder);
+  drawFinishNodeIcon(display, ctrlCx - 10, cEndY - 10);
 }
 
 static void archiveGraph(String path,int y,int col,const char* title,const char* subtitle=nullptr){

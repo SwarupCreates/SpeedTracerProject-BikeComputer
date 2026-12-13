@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 #include <SD_MMC.h>
 #include <Adafruit_GFX.h>
+#include "icons.h"
 
 struct DailyForecast {
   char dateStr[12];     // "2026-11-12"
@@ -170,114 +171,56 @@ public:
     return days[w];
   }
 
-  static void drawConditionIcon(Adafruit_GFX& display, int cx, int cy, int sz, int code, bool darkTheme = true) {
-    uint16_t c_sun = 0xFDE0;        // Vibrant Gold / Yellow
-    uint16_t c_cloud = darkTheme ? 0xCE79 : 0xDEFB; // Silver grey
-    uint16_t c_cloud_top = darkTheme ? 0xE73C : 0xFFFF;
-    uint16_t c_dark_cloud = darkTheme ? 0x4A69 : 0x738E; // Dark Storm Cloud
-    uint16_t c_rain = 0x05BF;       // Electric Blue / Cyan
-    uint16_t c_lightning = 0xFFE0;  // Vivid Yellow
-    uint16_t c_snow = 0xFFFF;       // Pure White
-    uint16_t c_mist = 0x9CD3;       // Slate Cyan
-
-    if (code == 0) { // Clear Sky
-      int r = sz * 30 / 100;
-      display.fillCircle(cx, cy, r, c_sun);
-      for (int a = 0; a < 360; a += 45) {
-        float rad = a * 0.0174533f;
-        int x1 = cx + (int)roundf(cosf(rad) * (r + 2));
-        int y1 = cy + (int)roundf(sinf(rad) * (r + 2));
-        int x2 = cx + (int)roundf(cosf(rad) * (r + sz * 16 / 100));
-        int y2 = cy + (int)roundf(sinf(rad) * (r + sz * 16 / 100));
-        display.drawLine(x1, y1, x2, y2, c_sun);
-      }
-    } else if (code == 1 || code == 2) { // Mainly Clear / Partly Cloudy
-      int sr = sz * 22 / 100;
-      int scx = cx - sz * 22 / 100;
-      int scy = cy - sz * 20 / 100;
-      display.fillCircle(scx, scy, sr, c_sun);
-      int r = sr;
-      for (int a = 225; a <= 360; a += 45) {
-        float rad = a * 0.0174533f;
-        int x1 = scx + (int)roundf(cosf(rad) * (r + 1));
-        int y1 = scy + (int)roundf(sinf(rad) * (r + 1));
-        int x2 = scx + (int)roundf(cosf(rad) * (r + sz * 12 / 100));
-        int y2 = scy + (int)roundf(sinf(rad) * (r + sz * 12 / 100));
-        display.drawLine(x1, y1, x2, y2, c_sun);
-      }
-      // Cloud in front
-      int r1 = sz * 13 / 100;
-      int r2 = sz * 18 / 100;
-      int r3 = sz * 12 / 100;
-      display.fillCircle(cx - sz * 15 / 100, cy + sz * 7 / 100, r1, c_cloud);
-      display.fillCircle(cx + sz * 3 / 100, cy - sz * 4 / 100, r2, c_cloud_top);
-      display.fillCircle(cx + sz * 18 / 100, cy + sz * 5 / 100, r3, c_cloud);
-      display.fillRect(cx - sz * 15 / 100, cy, sz * 33 / 100, sz * 16 / 100, c_cloud);
-    } else if (code == 3) { // Overcast
-      int r1 = sz * 14 / 100;
-      int r2 = sz * 19 / 100;
-      int r3 = sz * 13 / 100;
-      display.fillCircle(cx - sz * 15 / 100, cy + sz * 5 / 100, r1, c_cloud);
-      display.fillCircle(cx + sz * 3 / 100, cy - sz * 6 / 100, r2, c_cloud_top);
-      display.fillCircle(cx + sz * 18 / 100, cy + sz * 4 / 100, r3, c_cloud);
-      display.fillRect(cx - sz * 15 / 100, cy - 1, sz * 33 / 100, sz * 16 / 100, c_cloud);
-    } else if (code == 45 || code == 48) { // Fog / Mist
-      int hw = sz * 35 / 100;
-      display.drawFastHLine(cx - hw, cy - sz * 15 / 100, hw * 2, c_mist);
-      display.drawFastHLine(cx - hw - 2, cy - sz * 15 / 100 + 1, hw * 2 + 4, c_mist);
-      display.drawFastHLine(cx - hw + 4, cy, hw * 2 - 8, c_mist);
-      display.drawFastHLine(cx - hw + 4, cy + 1, hw * 2 - 8, c_mist);
-      display.drawFastHLine(cx - hw, cy + sz * 15 / 100, hw * 2, c_mist);
-      display.drawFastHLine(cx - hw, cy + sz * 15 / 100 + 1, hw * 2, c_mist);
-    } else if (code == 95 || code == 96 || code == 99) { // Thunderstorm
-      int r1 = sz * 14 / 100;
-      int r2 = sz * 18 / 100;
-      int r3 = sz * 13 / 100;
-      display.fillCircle(cx - sz * 15 / 100, cy - sz * 6 / 100, r1, c_dark_cloud);
-      display.fillCircle(cx + sz * 3 / 100, cy - sz * 16 / 100, r2, c_dark_cloud);
-      display.fillCircle(cx + sz * 18 / 100, cy - sz * 6 / 100, r3, c_dark_cloud);
-      display.fillRect(cx - sz * 15 / 100, cy - sz * 8 / 100, sz * 33 / 100, sz * 14 / 100, c_dark_cloud);
-      // Lightning bolt
-      int bx = cx;
-      display.drawLine(bx + sz * 2 / 100, cy + sz * 4 / 100, bx - sz * 6 / 100, cy + sz * 16 / 100, c_lightning);
-      display.drawLine(bx + sz * 3 / 100, cy + sz * 4 / 100, bx - sz * 5 / 100, cy + sz * 16 / 100, c_lightning);
-      display.drawLine(bx - sz * 6 / 100, cy + sz * 16 / 100, bx + sz * 2 / 100, cy + sz * 16 / 100, c_lightning);
-      display.drawLine(bx + sz * 2 / 100, cy + sz * 16 / 100, bx - sz * 6 / 100, cy + sz * 34 / 100, c_lightning);
-      display.drawLine(bx + sz * 3 / 100, cy + sz * 16 / 100, bx - sz * 5 / 100, cy + sz * 34 / 100, c_lightning);
-    } else if ((code >= 71 && code <= 77) || code == 85 || code == 86) { // Snow
-      int r1 = sz * 14 / 100;
-      int r2 = sz * 18 / 100;
-      int r3 = sz * 13 / 100;
-      display.fillCircle(cx - sz * 15 / 100, cy - sz * 6 / 100, r1, c_cloud);
-      display.fillCircle(cx + sz * 3 / 100, cy - sz * 16 / 100, r2, c_cloud_top);
-      display.fillCircle(cx + sz * 18 / 100, cy - sz * 6 / 100, r3, c_cloud);
-      display.fillRect(cx - sz * 15 / 100, cy - sz * 8 / 100, sz * 33 / 100, sz * 14 / 100, c_cloud);
-      // Snowflake dots
-      display.fillCircle(cx - sz * 12 / 100, cy + sz * 16 / 100, 2, c_snow);
-      display.fillCircle(cx + sz * 4 / 100, cy + sz * 24 / 100, 2, c_snow);
-      display.fillCircle(cx + sz * 16 / 100, cy + sz * 14 / 100, 2, c_snow);
-    } else { // Rain / Drizzle / Showers (default fallback)
-      int r1 = sz * 14 / 100;
-      int r2 = sz * 18 / 100;
-      int r3 = sz * 13 / 100;
-      display.fillCircle(cx - sz * 15 / 100, cy - sz * 6 / 100, r1, c_cloud);
-      display.fillCircle(cx + sz * 3 / 100, cy - sz * 16 / 100, r2, c_cloud_top);
-      display.fillCircle(cx + sz * 18 / 100, cy - sz * 6 / 100, r3, c_cloud);
-      display.fillRect(cx - sz * 15 / 100, cy - sz * 8 / 100, sz * 33 / 100, sz * 14 / 100, c_cloud);
-      // Slanted rain drops
-      display.drawLine(cx - sz * 14 / 100, cy + sz * 12 / 100, cx - sz * 18 / 100, cy + sz * 26 / 100, c_rain);
-      display.drawLine(cx - sz * 13 / 100, cy + sz * 12 / 100, cx - sz * 17 / 100, cy + sz * 26 / 100, c_rain);
-      display.drawLine(cx + sz * 2 / 100, cy + sz * 12 / 100, cx - sz * 2 / 100, cy + sz * 26 / 100, c_rain);
-      display.drawLine(cx + sz * 3 / 100, cy + sz * 12 / 100, cx - sz * 1 / 100, cy + sz * 26 / 100, c_rain);
-      display.drawLine(cx + sz * 18 / 100, cy + sz * 12 / 100, cx + sz * 14 / 100, cy + sz * 26 / 100, c_rain);
-      display.drawLine(cx + sz * 19 / 100, cy + sz * 12 / 100, cx + sz * 15 / 100, cy + sz * 26 / 100, c_rain);
+  static CustomIcon getConditionIcon(int code) {
+    switch (code) {
+      case 0:  return CustomIcon::wiDaySunnyIcon;
+      case 1:  return CustomIcon::wiDaySunnyOvercastIcon;
+      case 2:  return CustomIcon::wiDayCloudyIcon;
+      case 3:  return CustomIcon::wiCloudyIcon;
+      case 45:
+      case 48: return CustomIcon::wiFogIcon;
+      case 51:
+      case 53:
+      case 55: return CustomIcon::wiSprinkleIcon;
+      case 56:
+      case 57:
+      case 66:
+      case 67: return CustomIcon::wiRainMixIcon;
+      case 61:
+      case 63:
+      case 65: return CustomIcon::wiRainIcon;
+      case 71:
+      case 73:
+      case 75:
+      case 77: return CustomIcon::wiSnowIcon;
+      case 80:
+      case 81:
+      case 82: return CustomIcon::wiShowersIcon;
+      case 85:
+      case 86: return CustomIcon::wiDaySnowIcon;
+      case 95: return CustomIcon::wiThunderstormIcon;
+      case 96:
+      case 99: return CustomIcon::wiStormShowersIcon;
+      default: return CustomIcon::wiDayCloudyIcon;
     }
   }
 
+  static void drawConditionIcon(Adafruit_GFX& display, int cx, int cy, int sz, int code, bool darkTheme = true) {
+    uint16_t col = getWeatherColor(code);
+    if (!darkTheme) {
+      if (code == 0 || code == 1) col = 0xEA60;            // Rich amber-gold for daylight bg
+      else if (code == 2 || code == 3) col = 0x5AEB;       // Crisp slate grey on light cards
+      else if (code == 45 || code == 48) col = 0x3C76;     // Deep slate cyan
+      else if ((code >= 71 && code <= 77) || code == 85 || code == 86) col = 0x4DFD; // Ice blue snow
+      else if (code == 95 || code == 96 || code == 99) col = 0xDC80; // Deep storm amber
+    }
+    if (sz <= 0) sz = 32;
+    drawCustomIcon(display, cx - sz / 2, cy - sz / 2, col, getConditionIcon(code), sz, sz);
+  }
+
   static void drawWaterDroplet(Adafruit_GFX& display, int cx, int cy, int size, uint16_t color) {
-    int r = size / 3;
-    display.fillCircle(cx, cy + r / 2, r, color);
-    display.fillTriangle(cx, cy - size / 2, cx - r, cy + r / 2, cx + r, cy + r / 2, color);
+    if (size <= 0) size = 20;
+    drawCustomIcon(display, cx - size / 2, cy - size / 2, color, CustomIcon::wiRaindropIcon, size, size);
   }
 
   static void drawWindVector(Adafruit_GFX& display, int cx, int cy, int size, int deg, uint16_t color) {

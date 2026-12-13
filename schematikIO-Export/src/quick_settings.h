@@ -14,9 +14,14 @@ extern int controlSliderStartX;
 uint32_t pauseStart = 0;
 int quickDetail = 0;
 int quickScroll=0;
-int brightnessPercent=100;
+extern int brightnessPercent;
 static void setBrightnessFromTouch(int x){
-  brightnessPercent=constrain(5+(x-56)*95/146,5,100);
+  int nextB = constrain(5+(x-56)*95/146,5,100);
+  if (nextB != brightnessPercent) {
+    brightnessPercent = nextB;
+    s_brightnessDirtyMs = millis();
+    if (s_brightnessDirtyMs == 0) s_brightnessDirtyMs = 1;
+  }
   // GPIO5 is the board's active-high backlight; PWM keeps power controls untouched.
   analogWrite(5,(brightnessPercent*255+50)/100);
   uiRevision++;
@@ -517,66 +522,77 @@ static void drawLibrary(){
       String title = (slash >= 0) ? librarySelection.substring(slash + 1) : librarySelection;
       title.replace(".gpx", ""); title.replace(".fit", ""); title.replace(".csv", "");
       title.replace("_", " ");
-      String headTitle = truncateHeading(title, 16);
+      String headTitle = truncateHeading(title, 13);
       int topY = 34 - archiveScroll;
+      uint16_t rCardBorder = darkTheme ? 0x2945 : 0xD69A;
 
-      // Header
-      if (topY + 18 >= 28 && topY < 290) label(10, topY, headTitle, 2, uiFg());
-      if (topY + 36 >= 28 && topY < 290) {
-        const char* zoomSub = (previewZoomLevel == 0) ? "Overview" :
-                              (previewZoomLevel == 1) ? "1x District (~1.4km)" :
-                              (previewZoomLevel == 2) ? "2x Area (~800m)" :
-                              (previewZoomLevel == 3) ? "3x Neighborhood (~450m)" : "4x Street Detail (Max)";
-        label(10, topY + 19, zoomSub, 1, previewZoomLevel == 0 ? uiMuted() : TEAL);
+      // Clean Minimal Icon + Title + Zoom Pill Header
+      if (topY + 24 >= 28 && topY < 290) {
+        drawCustomIcon(display, 12, topY, 0xFA40, CustomIcon::routeMapIconLarge, 24, 24);
+        label(42, topY + 3, headTitle, 2, uiFg());
+        const char* zTxt = (previewZoomLevel == 0) ? "ALL" :
+                           (previewZoomLevel == 1) ? "1X" :
+                           (previewZoomLevel == 2) ? "2X" :
+                           (previewZoomLevel == 3) ? "3X" : "4X";
+        uint16_t zBg = (previewZoomLevel == 0) ? uiCard() : (darkTheme ? 0x09A5 : 0xCFF7);
+        uint16_t zFg = (previewZoomLevel == 0) ? uiMuted() : (darkTheme ? 0x475F : 0x0395);
+        display.fillRoundRect(186, topY, 46, 24, 12, zBg);
+        if (!darkTheme && previewZoomLevel == 0) display.drawRoundRect(186, topY, 46, 24, 12, rCardBorder);
+        centeredLabel(186, topY + 7, 46, zTxt, 1, zFg);
       }
 
-      // 1. Prominent Large Route Map Preview Card (180px tall!)
-      int mapY = topY + 34;
-      previewDraw(mapY, 180, true);
+      // 1. Floating Rounded Map Viewport Card (224x156, R=20)
+      int mapY = topY + 32;
+      previewDraw(mapY, 156, true);
 
-      // 2. Metrics 2x2 Grid (below map)
-      int row1Y = mapY + 188;
-      if (row1Y + 36 >= 28 && row1Y < 290) {
-        card(6, row1Y, 111, 36, uiCard());
-        label(14, row1Y + 5, "DISTANCE", 1, uiMuted());
-        label(14, row1Y + 20, String(previewKm, 2) + " km", 1, uiFg());
+      auto drawRouteStatPill = [&](int px, int py, CustomIcon ico, int icoSz, uint16_t icoCol, const String& val) {
+        if (py + 54 <= 28 || py >= 290) return;
+        display.fillRoundRect(px, py, 108, 54, 27, uiCard());
+        if (!darkTheme) display.drawRoundRect(px, py, 108, 54, 27, rCardBorder);
+        int vw = textWidth(val, 2);
+        int gap = 6;
+        int totalW = icoSz + gap + vw;
+        int sx = px + max(8, (108 - totalW) / 2);
+        drawCustomIcon(display, sx, py + (54 - icoSz) / 2, icoCol, ico, icoSz, icoSz);
+        label(sx + icoSz + gap, py + 19, val, 2, uiFg());
+      };
 
-        card(123, row1Y, 111, 36, uiCard());
-        label(131, row1Y + 5, "EST. TIME", 1, uiMuted());
-        int tMin = (int)round((previewKm / 20.0f) * 60.0f);
-        String tStr = (tMin >= 60 ? (String(tMin / 60) + "h " + String(tMin % 60) + "m") : (String(tMin) + " min")) + " @ 20k";
-        label(131, row1Y + 20, tStr, 1, uiFg());
-      }
+      // 2. Two Minimal Icon-Based Stat Pill Rows (108x54, R=27)
+      int row1Y = mapY + 164;
+      String distPillStr = (previewKm >= 100.0f) ? (String((int)round(previewKm)) + "KM") : (String(previewKm, 1) + "KM");
+      int tMin = (int)round((previewKm / 20.0f) * 60.0f);
+      String timePillStr = (tMin >= 60) ? (String(tMin / 60) + "h" + String(tMin % 60) + "m") : (String(tMin) + "m");
+      drawRouteStatPill(8,   row1Y, CustomIcon::routeMapIconLarge, 20, TEAL, distPillStr);
+      drawRouteStatPill(124, row1Y, CustomIcon::speedometerIcon,   20, darkTheme ? 0x475F : 0x03D4, timePillStr);
 
-      int row2Y = row1Y + 42;
-      if (row2Y + 36 >= 28 && row2Y < 290) {
-        card(6, row2Y, 111, 36, uiCard());
-        label(14, row2Y + 5, "ELEV GAIN", 1, uiMuted());
-        label(14, row2Y + 20, previewElevation ? (String(previewGain, 0) + " m up") : "--", 1, uiFg());
+      int row2Y = row1Y + 62;
+      String gainPillStr = previewElevation ? (String((int)round(previewGain)) + "M") : "--M";
+      float showGain = (archiveSummary["elevationGainM"].is<float>() && archiveSummary["elevationGainM"].as<float>() > 0.0f)
+                   ? archiveSummary["elevationGainM"].as<float>()
+                   : previewGain;
+      float grad = (previewKm > 0.01f && previewElevation) ? ((showGain / (previewKm * 1000.0f)) * 100.0f) : 0.0f;
+      String gradPillStr = (grad > 0.0f) ? (String(grad, 1) + "%") : "--%";
+      drawRouteStatPill(8,   row2Y, CustomIcon::elevationIcon,     18, 0xFDC0, gainPillStr);
+      drawRouteStatPill(124, row2Y, CustomIcon::gradientIconLarge, 20, 0x2EC8, gradPillStr);
 
-        card(123, row2Y, 111, 36, uiCard());
-        label(131, row2Y + 5, "AVG GRADIENT", 1, uiMuted());
-        float showGain = (archiveSummary["elevationGainM"].is<float>() && archiveSummary["elevationGainM"].as<float>() > 0.0f)
-                     ? archiveSummary["elevationGainM"].as<float>()
-                     : previewGain;
-        float grad = (previewKm > 0.01f && previewElevation) ? ((showGain / (previewKm * 1000.0f)) * 100.0f) : 0.0f;
-        label(131, row2Y + 20, (grad > 0.0f ? ("+" + String(grad, 1) + "%") : String("--")), 1, uiFg());
-      }
-
-      // 3. Confirm & Start Route Action Button
-      int btnY = row2Y + 42;
-      if (btnY + 34 >= 28 && btnY < 290) {
-        card(6, btnY, 228, 34, TEAL);
-        const char* btnLabel = (prevActivityPage == HOME_MAPS) ? "LOAD INTO MAP" : "CONFIRM & START ROUTE";
-        centeredLabel(6, btnY + 9, 228, btnLabel, 1, WHITE);
+      // 3. Big Action Pill Button (224x54, R=27)
+      int btnY = row2Y + 62;
+      if (btnY + 54 > 28 && btnY < 290) {
+        display.fillRoundRect(8, btnY, 224, 54, 27, 0x335F);
+        display.drawRoundRect(8, btnY, 224, 54, 27, 0x5C1F);
+        const char* btnLabel = (prevActivityPage == HOME_MAPS) ? "Load Route" : "Start Route";
+        int lw = textWidth(btnLabel, 2);
+        int totalW = 18 + 8 + lw;
+        int sx = 8 + (224 - totalW) / 2;
+        drawCustomIcon(display, sx, btnY + 18, 0xFFFF, CustomIcon::directionIcon, 18, 18);
+        label(sx + 26, btnY + 19, btnLabel, 2, 0xFFFF);
       }
       if (libraryMessage.length() && btnY - 14 >= 28 && btnY - 14 < 290) {
-        label(10, btnY - 14, fitBrowserText(libraryMessage, 218), 1, 0xF800);
+        centeredLabel(8, btnY - 14, 224, fitBrowserText(libraryMessage, 218), 1, 0xF800);
       }
 
-// Scrollbar removed per user design request
-
       statusBar(true, false);
+      display.fillRect(0, 290, 240, 30, uiBg());
       drawGlobalNav();
       return;
     }
@@ -763,13 +779,11 @@ static void libraryTap(int x,int y){
     bool routes=homePage==HOME_ROUTES;
     if(routes){
       int topY = 34 - archiveScroll;
-      int mapY = topY + 34;
-      int row1Y = mapY + 188;
-      int row2Y = row1Y + 42;
-      int btnY = row2Y + 42;
+      int mapY = topY + 32;
+      int btnY = mapY + 164 + 62 + 62;
 
-      // 1. Zoom + Button Tap
-      if (x >= 194 && x <= 234 && y >= mapY + 4 && y < mapY + 32) {
+      // 1. Zoom + Circular Button Tap (cy = mapY + 24)
+      if (x >= 190 && x <= 234 && y >= mapY + 8 && y < mapY + 41) {
         if (previewZoomLevel < 4) {
           if (previewZoomLevel == 0 && previewLen > 0) {
             previewPanLat = preview[0].lat;
@@ -782,8 +796,8 @@ static void libraryTap(int x,int y){
         return;
       }
 
-      // 2. Zoom - Button Tap
-      if (x >= 194 && x <= 234 && y >= mapY + 32 && y < mapY + 60) {
+      // 2. Zoom - Circular Button Tap (cy = mapY + 58)
+      if (x >= 190 && x <= 234 && y >= mapY + 41 && y < mapY + 75) {
         if (previewZoomLevel > 0) {
           previewZoomLevel--;
           uiRevision++;
@@ -791,8 +805,8 @@ static void libraryTap(int x,int y){
         return;
       }
 
-      // 3. Snap to Ride Start Button Tap
-      if (x >= 194 && x <= 234 && y >= mapY + 60 && y < mapY + 88) {
+      // 3. Snap to Route Start Circular Button Tap (cy = mapY + 92)
+      if (x >= 190 && x <= 234 && y >= mapY + 75 && y < mapY + 109) {
         if (previewLen > 0) {
           if (previewZoomLevel == 0) previewZoomLevel = 3;
           previewPanLat = preview[0].lat;
@@ -803,8 +817,8 @@ static void libraryTap(int x,int y){
         return;
       }
 
-      // 4. Snap to Ride End Button Tap
-      if (x >= 194 && x <= 234 && y >= mapY + 88 && y < mapY + 116) {
+      // 4. Snap to Route End Circular Button Tap (cy = mapY + 126)
+      if (x >= 190 && x <= 234 && y >= mapY + 109 && y <= mapY + 144) {
         if (previewLen > 0) {
           if (previewZoomLevel == 0) previewZoomLevel = 3;
           previewPanLat = preview[previewLen - 1].lat;
@@ -815,7 +829,7 @@ static void libraryTap(int x,int y){
         return;
       }
 
-      if(y >= btnY && y < btnY + 34 && x >= 6 && x <= 234){
+      if(y >= btnY && y < btnY + 54 && x >= 8 && x <= 232){
         if(rideStarted){libraryMessage="Save current activity first";uiRevision++;return;}
         if(previewLen<2){libraryMessage="GPX missing or invalid";uiRevision++;return;}
         if (prevActivityPage == HOME_MAPS) {
@@ -1035,6 +1049,7 @@ static uint32_t sensorsScanStartMs = 0;
 static void globalHome(){
   if(shutdownPending)return;
   activityEndConfirm=false;
+  activityShortDiscardConfirm=false;
   fileDetailOpen=false;fileDeleteConfirm=false;
   shutdownDialog=false;gpsWaiting=false;gpsRadarInspector=false;countdownStart=0;countdownGoStart=0;
   quickOpen=false;quickDetail=0;welcomeOpen=true;homePage=HOME_MAIN;appsPage=0;appsScroll=0;
@@ -1199,7 +1214,10 @@ static void globalBack(){
     }
     else homePage=HOME_MAIN;
   } else if(!welcomeOpen) {
-    if(activityEndConfirm) {
+    if(activityShortDiscardConfirm) {
+      activityShortDiscardConfirm = false;
+      activityEndConfirm = false;
+    } else if(activityEndConfirm) {
       activityEndConfirm = false;
     } else {
       currentScreen = (Screen)(((int)currentScreen - 1 + SCR_COUNT) % SCR_COUNT);
@@ -1276,7 +1294,7 @@ static void drawActivitySettingsApp() {
     if (!darkTheme) display.drawRoundRect(8, 38, 108, 54, 27, spFg);
     int bw = 24 + 8 + textWidth(badgeText, 2);
     int bx = 8 + (108 - bw) / 2;
-    drawCustomIcon(display, bx, 38 + 15, spFg, currentSportSmallIcon(), 24, 24);
+    drawCustomIcon(display, bx, 38 + 15, spFg, currentSportIcon(), 24, 24);
     label(bx + 32, 38 + 19, badgeText, 2, spFg);
 
     // Countdown Timer Pill (3S / 5S / 10S)
@@ -2520,34 +2538,42 @@ static void drawWeatherApp() {
       String hlStr = "\xE2\x86\x91 " + String((int)roundf(wData.todayTempMax)) + "\xC2\xB0  \xE2\x86\x93 " + String((int)roundf(wData.todayTempMin)) + "\xC2\xB0";
       centeredLabel(0, 100, DISP_W, hlStr, 2, uiFg());
 
-      // 4. 2x2 Metric Grid (Cards: 108x68, R=16)
+      // 4. 2x2 Metric Grid (Cards: 108x68, R=16) with Erik Flowers metric icons
+      auto drawMetricHdr = [&](int cardX, int txtY, CustomIcon ico, uint16_t iCol, const char* title) {
+        int tw = textWidth(title, 1);
+        int totW = 12 + 4 + tw;
+        int sx = cardX + (108 - totW) / 2;
+        drawCustomIcon(display, sx, txtY - 2, iCol, ico, 12, 12);
+        label(sx + 16, txtY, title, 1, uiMuted());
+      };
+
       // 4A. Card 1: RAIN (Top-Left: X=8, Y=126)
       display.fillRoundRect(8, 126, 108, 68, 16, uiCard());
-      centeredLabel(8, 136, 108, "RAIN", 1, uiMuted());
+      drawMetricHdr(8, 136, CustomIcon::wiRaindropIcon, 0x05BF, "RAIN");
       centeredLabel(8, 150, 108, String(wData.todayRainProb) + "%", 3, uiFg());
       centeredLabel(8, 175, 108, String(wData.curPrecip, 1) + "mm", 1, uiMuted());
 
       // 4B. Card 2: HUMIDITY (Top-Right: X=124, Y=126)
       display.fillRoundRect(124, 126, 108, 68, 16, uiCard());
-      centeredLabel(124, 136, 108, "HUMIDITY", 1, uiMuted());
+      drawMetricHdr(124, 136, CustomIcon::wiHumidityIcon, 0x5EFB, "HUMIDITY");
       centeredLabel(124, 150, 108, String(wData.curHumidity) + "%", 3, uiFg());
       String pressStr = (wData.curPressure > 100.0f) ? (String((int)roundf(wData.curPressure)) + "hPa") : "--hPa";
       centeredLabel(124, 175, 108, pressStr, 1, uiMuted());
 
       // 4C. Card 3: WIND (Bottom-Left: X=8, Y=202)
       display.fillRoundRect(8, 202, 108, 68, 16, uiCard());
-      centeredLabel(8, 212, 108, "WIND", 1, uiMuted());
+      drawMetricHdr(8, 212, CustomIcon::wiStrongWindIcon, uiMuted(), "WIND");
       centeredLabel(8, 226, 108, String((int)roundf(wData.curWindSpeed)) + " km/h", 3, uiFg());
       const char* dirStr = WeatherService::getWindDirFriendly(wData.curWindDir);
       centeredLabel(8, 251, 108, dirStr, 1, uiMuted());
 
       // 4D. Card 4: UV INDEX (Bottom-Right: X=124, Y=202)
       display.fillRoundRect(124, 202, 108, 68, 16, uiCard());
-      centeredLabel(124, 212, 108, "UV INDEX", 1, uiMuted());
       float uv = wData.todayUvIndex;
-      centeredLabel(124, 226, 108, String(uv, 1), 3, uiFg());
       const char* uvDesc = (uv < 3.0f) ? "LOW" : (uv < 6.0f) ? "MOD" : (uv < 8.0f) ? "HIGH" : "V.HIGH";
       uint16_t uvCol = (uv < 3.0f) ? 0x07E0 : (uv < 6.0f) ? 0xFFE0 : (uv < 8.0f) ? 0xFA60 : 0xF800;
+      drawMetricHdr(124, 212, CustomIcon::wiHotIcon, uvCol, "UV INDEX");
+      centeredLabel(124, 226, 108, String(uv, 1), 3, uiFg());
       centeredLabel(124, 251, 108, uvDesc, 1, uvCol);
     } else {
       // Offline / Syncing State
@@ -3177,7 +3203,7 @@ static void drawHomeSubpage(){
         } else if(low.endsWith(".bin")){
           icon = CustomIcon::mapAppIconLarge;
         } else {
-          icon = CustomIcon::sdCardIcon;
+          icon = CustomIcon::msDescriptionIcon;
         }
 
         // Left Icon (folderAmber for folder, uiFg for files, 30x30 square centered at y+27)
@@ -3739,7 +3765,7 @@ bool drawLifecycleScreen() {
     display.fillRoundRect(124, 126, 108, 54, 27, uiCard());
     int switchStartX = 124 + (108 - (24 + 12 + 24)) / 2;
     uint16_t sportColor = (sportMode == SPORT_WALK) ? 0x2EC8 : ((sportMode == SPORT_RUN) ? ORANGE : TEAL);
-    drawCustomIcon(display, switchStartX, 126 + 15, sportColor, currentSportSmallIcon(), 24, 24);
+    drawCustomIcon(display, switchStartX, 126 + 15, sportColor, currentSportIcon(), 24, 24);
     drawCustomIcon(display, switchStartX + 24 + 12, 126 + 15, uiMuted(), CustomIcon::switchIcon, 24, 24);
 
     // Row 2: Slide-to-Start Slider (224x54, R=27, Y=190..244)
@@ -3826,7 +3852,7 @@ static void drawWifiManagerScreen() {
         display.drawRoundRect(8, capY, 224, 52, 26, thisBorder);
 
         // Wi-Fi Icon at left (x=24, y=capY+16)
-        drawCustomIcon(display, 24, capY + 16, iconColor, CustomIcon::wifiConnectedIcon, 20, 20);
+        drawCustomIcon(display, 24, capY + 16, iconColor, CustomIcon::wifiConnectedIconLarge, 20, 20);
 
         // Network SSID in Font Size 2 (x=54, y=capY+18)
         String dispName = wifiListSsids[i];
@@ -3855,7 +3881,7 @@ static void drawWifiManagerScreen() {
     // Capsule 0 (y=42..94): Target SSID Card (Highlighted in green if connected)
     display.fillRoundRect(8, 42, 224, 52, 26, ssidBg);
     display.drawRoundRect(8, 42, 224, 52, 26, ssidBorder);
-    drawCustomIcon(display, 24, 58, iconColor, CustomIcon::wifiConnectedIcon, 20, 20);
+    drawCustomIcon(display, 24, 58, iconColor, CustomIcon::wifiConnectedIconLarge, 20, 20);
     String dispName = targetName;
     if (dispName.length() > 13) dispName = dispName.substring(0, 11) + "..";
     label(54, 60, dispName, 2, 0xFFFF);
@@ -4767,9 +4793,45 @@ static void quickTap(int x, int y) {
       return;
     }
     if (currentScreen == SCR_CONTROLS) {
+      if (activityShortDiscardConfirm) {
+        // Button 1: Save anyways (y = 166..220)
+        if (y >= 160 && y <= 224 && x >= 8 && x <= 232) {
+          activityShortDiscardConfirm = false;
+          activityEndConfirm = false;
+          saveActivity();
+          ridePaused = false;
+          welcomeOpen = true;
+          homePage = HOME_MAIN;
+          currentScreen = SCR_DASH;
+          uiRevision++;
+          return;
+        }
+        // Button 2: Dont Save (y = 230..284)
+        if (y >= 226 && y <= 288 && x >= 8 && x <= 232) {
+          activityShortDiscardConfirm = false;
+          activityEndConfirm = false;
+          discardActivity();
+          ridePaused = false;
+          welcomeOpen = true;
+          homePage = HOME_MAIN;
+          currentScreen = SCR_DASH;
+          uiRevision++;
+          return;
+        }
+        // Tapping outside cancels confirmation safely back to controls
+        activityShortDiscardConfirm = false;
+        activityEndConfirm = false;
+        uiRevision++;
+        return;
+      }
       if (activityEndConfirm) {
         // Big Capsule Button 1: Save & Finish (y = 166..220)
         if (y >= 160 && y <= 224 && x >= 8 && x <= 232) {
+          if (ride.distanceKm < 0.200f) {
+            activityShortDiscardConfirm = true;
+            uiRevision++;
+            return;
+          }
           activityEndConfirm = false;
           saveActivity();
           ridePaused = false;
@@ -4782,11 +4844,13 @@ static void quickTap(int x, int y) {
         // Big Capsule Button 2: Resume Activity (y = 230..284)
         if (y >= 226 && y <= 288 && x >= 8 && x <= 232) {
           activityEndConfirm = false;
+          activityShortDiscardConfirm = false;
           uiRevision++;
           return;
         }
         // Tapping anywhere else also cancels confirmation safely
         activityEndConfirm = false;
+        activityShortDiscardConfirm = false;
         uiRevision++;
         return;
       }
@@ -4885,7 +4949,7 @@ static void quickTap(int x, int y) {
     return;
   }
   y+=quickScroll;
-  if(y>=106 && y<160 && x>=8 && x<232){setBrightnessFromTouch(x);return;}
+  if(y>=106 && y<160 && x>=8 && x<232){setBrightnessFromTouch(x);saveBrightnessIfNeeded(true);return;}
   if (x>=8 && x<232 && y>=30 && y<98) {
     if (x >= 174) {
       if(!rideStarted) requestRideStart();
@@ -4971,7 +5035,7 @@ static void serviceKineticScroll() {
       if (next == quickScroll || next == 0 || next == 140) scrollVelocity = 0.0f;
       quickScroll = next;
     } else if (isLibrary() && librarySelection.length()) {
-      int maxS = (homePage == HOME_ROUTES) ? 120 : ARCHIVE_MAX_SCROLL;
+      int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
       int next = constrain((int)roundf(archiveScroll + scrollVelocity), 0, maxS);
       if (next == archiveScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       archiveScroll = next;
@@ -5063,6 +5127,7 @@ static void pollQuickTouch() {
     if (controlSliderDragging) {
       if (controlSliderOffset <= -85) {
         activityEndConfirm = true;
+        activityShortDiscardConfirm = false;
       }
       controlSliderOffset = 0;
       controlSliderDragging = false;
@@ -5260,7 +5325,7 @@ static void pollQuickTouch() {
           }
           lastTouchY = y;
           lastTouchYMs = now;
-          int maxS = (homePage == HOME_ROUTES) ? 120 : ARCHIVE_MAX_SCROLL;
+          int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
           int offset=constrain(startScroll+startY-y,0,maxS);
           if(offset!=archiveScroll){archiveScroll=offset;uiRevision++;}
         }
@@ -5381,10 +5446,10 @@ static void pollQuickTouch() {
     } else if(isLibrary() && librarySelection.length() && y>=29 && y<290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=archiveScroll;
       sliderGesture=false;
-      int mapY = 34 - archiveScroll + 34;
+      int mapY = 34 - archiveScroll + 32;
       mapPanGesture = (homePage == HOME_ROUTES && previewZoomLevel > 0 &&
-                       x >= 6 && x <= 234 && y >= mapY && y < mapY + 180 &&
-                       !(x >= 194 && y < mapY + 95));
+                       x >= 8 && x <= 232 && y >= mapY && y < mapY + 156 &&
+                       !(x >= 190 && y >= mapY + 6 && y < mapY + 144));
       if (mapPanGesture) {
         startPanLat = previewPanLat;
         startPanLon = previewPanLon;
@@ -5555,7 +5620,7 @@ static void drawQuickSettings() {
       const char* lbl = antReady ? (antScanActive ? "SEARCHING" : "PAIR ANT+") : "STANDBY";
       int bw = 20 + 8 + textWidth(lbl, 2);
       int bx = 8 + (224 - bw) / 2;
-      drawCustomIcon(display, bx, 241, btnFg, CustomIcon::antIcon, 20, 20);
+      drawCustomIcon(display, bx, 241, btnFg, CustomIcon::antIconLarge, 20, 20);
       label(bx + 28, 224 + (54 - cap2) / 2, lbl, 2, btnFg);
       return;
     }
@@ -5566,12 +5631,12 @@ static void drawQuickSettings() {
       struct SysTile { CustomIcon ico; const char* lbl; bool ok; };
       bool compOk = compass.ready && (compass.lastSample == 0 || (millis() - compass.lastSample < 3000));
       const SysTile tiles[6] = {
-        {CustomIcon::switchIcon,    "TOUCH",   touchReady},
-        {CustomIcon::satelliteIcon, "GPS",     gpsDataReady},
-        {CustomIcon::compassIcon,   "COMPASS", compOk},
-        {CustomIcon::elevationIcon, "BARO",    isBaroAvailable},
-        {CustomIcon::gradientIcon,  "IMU",     imu.isReady()},
-        {CustomIcon::sdCardIcon,    "SD CARD", sdOk}
+        {CustomIcon::switchIcon,         "TOUCH",   touchReady},
+        {CustomIcon::satelliteIconLarge, "GPS",     gpsDataReady},
+        {CustomIcon::compassIconLarge,   "COMPASS", compOk},
+        {CustomIcon::elevationIcon,      "BARO",    isBaroAvailable},
+        {CustomIcon::gradientIconLarge,  "IMU",     imu.isReady()},
+        {CustomIcon::sdCardIcon,         "SD CARD", sdOk}
       };
       for (int i = 0; i < 6; i++) {
         int col = i % 2;
@@ -5644,7 +5709,7 @@ static void drawQuickSettings() {
   int brightY = 106 - offset;
   display.fillRoundRect(8, brightY, 224, 54, 27, cardBg);
   if (!darkTheme) display.drawRoundRect(8, brightY, 224, 54, 27, 0xD69A);
-  drawCustomIcon(display, 22, brightY + 15, uiFg(), CustomIcon::brightnessIcon, 24, 24);
+  drawCrispBrightnessIcon(34, brightY + 27, uiFg());
   display.fillRoundRect(56, brightY + 24, 146, 6, 3, darkTheme ? 0x31A6 : 0xD69A);
   int thumb = 56 + (brightnessPercent - 5) * 146 / 95;
   display.fillRoundRect(56, brightY + 24, max(4, thumb - 56), 6, 3, TEAL);
@@ -5664,7 +5729,7 @@ static void drawQuickSettings() {
     uint16_t fg = isConnected ? (darkTheme ? 0x475F : 0x0395) : uiFg();
     display.fillRoundRect(x, y, 108, 54, 27, bg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    CustomIcon wifiIco = isConnected ? CustomIcon::wifiConnectedIcon : CustomIcon::wifiDisconnectedIcon;
+    CustomIcon wifiIco = isConnected ? CustomIcon::wifiConnectedIconLarge : CustomIcon::wifiDisconnectedIconLarge;
     drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, fg, wifiIco, 28, 28);
     if (isConnected) display.fillCircle(x + 108 - 20, y + 16, 3, 0x07E0);
   }
@@ -5682,7 +5747,7 @@ static void drawQuickSettings() {
     int numW = textWidth(bStr, 3);
     int blockW = 26 + 10 + numW;
     int startX = x + (108 - blockW) / 2;
-    drawBluetoothStateIcon(display, startX, y + (54 - 26) / 2, fg, active, 26, 26);
+    drawCrispBluetoothIcon(startX + 13, y + 27, fg, active);
     label(startX + 36, y + 18, bStr, 3, fg);
   }
 
@@ -5701,7 +5766,7 @@ static void drawQuickSettings() {
     int numW = textWidth(satStr, 3);
     int blockW = 26 + 10 + numW;
     int startX = x + (108 - blockW) / 2;
-    drawSatelliteIcon(display, startX, y + (54 - 26) / 2, fg, 26, 26);
+    drawCustomIcon(display, startX, y + (54 - 26) / 2, fg, CustomIcon::satelliteIconLarge, 26, 26);
     label(startX + 36, y + 18, satStr, 3, fg);
   }
 
@@ -5734,7 +5799,7 @@ static void drawQuickSettings() {
     int x = 8, y = r2Y;
     display.fillRoundRect(x, y, 108, 54, 27, cardBg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::themeSwitcherIcon, 28, 28);
+    drawCrispThemeIcon(x + 54, y + 27, uiFg());
   }
 
   // Tile 5: System Diagnostics (Icon Only)
@@ -5742,7 +5807,7 @@ static void drawQuickSettings() {
     int x = 124, y = r2Y;
     display.fillRoundRect(x, y, 108, 54, 27, cardBg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::systemIcon, 28, 28);
+    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::systemIconLarge, 28, 28);
   }
 
   // Row 3: Lock Screen & Power Off (y = 360 - offset)
@@ -5752,7 +5817,7 @@ static void drawQuickSettings() {
     int x = 8, y = r3Y;
     display.fillRoundRect(x, y, 108, 54, 27, cardBg);
     if (!darkTheme) display.drawRoundRect(x, y, 108, 54, 27, 0xD69A);
-    drawCustomIcon(display, x + (108 - 28) / 2, y + (54 - 28) / 2, uiFg(), CustomIcon::lockIcon, 28, 28);
+    drawCustomIcon(display, x + (108 - 24) / 2, y + (54 - 24) / 2, uiFg(), CustomIcon::lockIconLarge, 24, 24);
   }
 
   // Tile 7: Power Off (Icon Only, Red Accent)

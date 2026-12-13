@@ -236,184 +236,6 @@ static const char* cardinalStr(int hdg);
 SPIClass lcdSPI(FSPI);
 // Compose off-screen, then transfer only changed 16x16 tiles. Never clear
 // the physical LCD between frames (the old direct clear caused visible wipes).
-bool isScrollingActive();
-
-class CycleDisplay : public GFXcanvas16 {
- Adafruit_ST7789 panel;
- uint32_t shown[300]={0}; // Tile fingerprints: 2.4 KB, not a second 154 KB framebuffer.
- bool first=true;
- bool logoOverlay=false;
- bool logoLight=false;
- int logoX=0,logoY=0;
- int logoW=BOOT_LOGO_WIDTH,logoH=BOOT_LOGO_HEIGHT;
- uint8_t *compact=nullptr;
- // Ten neutral shades preserve card contrast and antialiased text even without PSRAM.
- static uint16_t palette(int i){
-   static const uint16_t colors[16]={0x0000,0x18C3,0x3186,0x528A,0x738E,0x9492,0xB5B6,0xD6BA,0xEF7D,0xFFFF,0xF800,0x3DF7,0x2564,0xFA60,0x7FE0,0x0940};
-   return colors[i];
- }
- static uint8_t pack(uint16_t c){
-   int best=0,dist=100000;
-   for(int i=0;i<16;i++){
-     uint16_t v=palette(i);int r=int(c>>11)-int(v>>11),g=int((c>>5)&63)-int((v>>5)&63),b=int(c&31)-int(v&31);
-     int d=2*r*r+g*g+2*b*b;if(d<dist){dist=d;best=i;}
-   }return best;
- }
- void putCompact(int i,uint8_t c){uint8_t &v=compact[i/2];if(i&1)v=(v&0xF0)|c;else v=(v&15)|(c<<4);}
- // Sample the embedded RGB565 brand logo at 1:1 when matching pre-rendered dimensions, or bilinear-filtered otherwise.
- uint16_t brandLogoPixel(int x,int y)const{
-   if(logoW==HOME_LOGO_WIDTH && logoH==HOME_LOGO_HEIGHT){
-     const uint16_t* hData=logoLight?HOME_LOGO_137_LIGHT_DATA:HOME_LOGO_137_DARK_DATA;
-     return pgm_read_word(&hData[y*HOME_LOGO_WIDTH+x]);
-   }
-   const uint16_t* data=logoLight?HOME_LOGO_LIGHT_DATA:BOOT_LOGO_DATA;
-   if(logoW==BOOT_LOGO_WIDTH && logoH==BOOT_LOGO_HEIGHT){
-     return pgm_read_word(&data[y*BOOT_LOGO_WIDTH+x]);
-   }
-   int32_t sx256=(int32_t)x*(BOOT_LOGO_WIDTH-1)*256/max(1,logoW-1);
-   int32_t sy256=(int32_t)y*(BOOT_LOGO_HEIGHT-1)*256/max(1,logoH-1);
-   int x0=sx256>>8, y0=sy256>>8;
-   int x1=min(x0+1,BOOT_LOGO_WIDTH-1), y1=min(y0+1,BOOT_LOGO_HEIGHT-1);
-   int fx=sx256&255, fy=sy256&255;
-   int w00=(256-fx)*(256-fy), w10=fx*(256-fy), w01=(256-fx)*fy, w11=fx*fy;
-   uint16_t p00=pgm_read_word(&data[y0*BOOT_LOGO_WIDTH+x0]);
-   uint16_t p10=pgm_read_word(&data[y0*BOOT_LOGO_WIDTH+x1]);
-   uint16_t p01=pgm_read_word(&data[y1*BOOT_LOGO_WIDTH+x0]);
-   uint16_t p11=pgm_read_word(&data[y1*BOOT_LOGO_WIDTH+x1]);
-   uint32_t r=((p00>>11)*w00+(p10>>11)*w10+(p01>>11)*w01+(p11>>11)*w11+32768)>>16;
-   uint32_t g=(((p00>>5)&63)*w00+((p10>>5)&63)*w10+((p01>>5)&63)*w01+((p11>>5)&63)*w11+32768)>>16;
-   uint32_t b=((p00&31)*w00+(p10&31)*w10+(p01&31)*w01+(p11&31)*w11+32768)>>16;
-   return (uint16_t)((min<uint32_t>(r,31)<<11)|(min<uint32_t>(g,63)<<5)|min<uint32_t>(b,31));
- }
- uint16_t pixelAt(int i)const{
-   // Read the embedded RGB565 artwork directly, never through the 16-colour palette.
-   if(logoOverlay){
-     int x=i%DISP_W-logoX;
-     int y=i/DISP_W-logoY;
-     if(x>=0 && x<logoW && y>=0 && y<logoH){
-       return brandLogoPixel(x,y);
-     }
-   }
-   return buffer?buffer[i]:palette((compact[i/2]>>((i&1)?0:4))&15);
- }
-
-public:
- CycleDisplay(): GFXcanvas16(DISP_W,DISP_H,false),panel(&lcdSPI,42,41,39) {}
- ~CycleDisplay(){heap_caps_free(buffer);free(compact);}
- void init(int w,int h){
-   // Allocate after PSRAM initialization, never in a global constructor.
-   // Keep scarce internal SRAM available to Wi-Fi/BLE and DMA.
-   buffer=(uint16_t*)heap_caps_calloc(w*h,sizeof(uint16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-   if(!buffer){
-     // Some build targets do not enable the board's external RAM. Use an indexed colour buffer
-     // rather than taking another 154 KB from the radio's internal heap.
-     compact=(uint8_t*)calloc((w*h+1)/2,1);
-     Serial.println("Display: PSRAM unavailable; using indexed low-memory mode (38400 bytes)");
-     if(!compact){Serial.println("Display allocation failed");while(true)delay(1000);}
-   }
-   panel.init(w,h);
-   panel.setSPISpeed(80000000);
-   // Rotate the physical panel only; keep the canvas and tile coordinates unchanged.
-   // Portrait orientation with the USB-C connector below the screen.
-   panel.setRotation(2);
- }
- void drawPixel(int16_t x,int16_t y,uint16_t color) override {
-   if(buffer){GFXcanvas16::drawPixel(x,y,color);return;}
-   if(compact && x>=0 && y>=0 && x<DISP_W && y<DISP_H)putCompact(y*DISP_W+x,pack(color));
- }
- void fillScreen(uint16_t color) override {
-   logoOverlay=false;
-   if(buffer)GFXcanvas16::fillScreen(color);
-   else if(compact)memset(compact,pack(color)*17,DISP_W*DISP_H/2);
- }
- void drawFastHLine(int16_t x,int16_t y,int16_t w,uint16_t c) override {
-   if(buffer){GFXcanvas16::drawFastHLine(x,y,w,c);return;}
-   if(!compact || y<0 || y>=DISP_H)return;
-   int a=max(0,int(x)),b=min(DISP_W,int(x)+w);
-   uint8_t v=pack(c);for(int col=a;col<b;col++)putCompact(y*DISP_W+col,v);
- }
- void drawFastVLine(int16_t x,int16_t y,int16_t h,uint16_t c) override {
-   if(buffer){GFXcanvas16::drawFastVLine(x,y,h,c);return;}
-   if(!compact || x<0 || x>=DISP_W)return;
-   uint8_t v=pack(c);for(int r=max(0,int(y));r<min(DISP_H,int(y)+h);r++)putCompact(r*DISP_W+x,v);
- }
- uint16_t backgroundPixel(int x,int y)const{return (x>=0&&x<DISP_W&&y>=0&&y<DISP_H)?pixelAt(y*DISP_W+x):0;}
- void drawBrandLogo(int x,int y,bool light=false,int targetW=0,int targetH=0){
-   logoLight=light;
-   logoX=x;logoY=y;logoOverlay=true;
-   logoW=(targetW>0)?targetW:BOOT_LOGO_WIDTH;
-   logoH=(targetH>0)?targetH:BOOT_LOGO_HEIGHT;
-   if(buffer){
-     for(int r=0;r<logoH;r++){
-       int py=y+r;
-       if(py<0 || py>=DISP_H)continue;
-       for(int c=0;c<logoW;c++){
-         int px=x+c;
-         if(px<0 || px>=DISP_W)continue;
-         buffer[py*DISP_W+px]=brandLogoPixel(c,r);
-       }
-     }
-   }
- }
- void showBrandLogo(){
-   fillScreen(0x0000);
-   drawBrandLogo((DISP_W-BOOT_LOGO_WIDTH)/2,(DISP_H-BOOT_LOGO_HEIGHT)/2);
-   refresh();
-   logoOverlay=false;
-   first=true; // The next normal frame must replace the logo, including black tiles.
- }
- void invertDisplay(bool v){panel.invertDisplay(v);}
- void refresh(){
-    if(!buffer && !compact)return;
-    if(buffer && isScrollingActive()){
-      panel.drawRGBBitmap(0, 0, buffer, DISP_W, DISP_H);
-      first = true;
-      return;
-    }
-    // Compare tiles with 32-bit unrolled word reads, merge adjacent changed tiles into one 16-row transfer.
-    static uint16_t strip[DISP_W*16];
-    for(int y=0;y<DISP_H;y+=16){
-      bool dirty[DISP_W/16];
-      for(int x=0;x<DISP_W;x+=16){
-        uint32_t hash=2166136261UL;
-        if(buffer){
-          for(int r=0;r<16;r++){
-            const uint32_t* p32=(const uint32_t*)(buffer + (y+r)*DISP_W + x);
-            hash ^= p32[0]; hash *= 16777619UL;
-            hash ^= p32[1]; hash *= 16777619UL;
-            hash ^= p32[2]; hash *= 16777619UL;
-            hash ^= p32[3]; hash *= 16777619UL;
-            hash ^= p32[4]; hash *= 16777619UL;
-            hash ^= p32[5]; hash *= 16777619UL;
-            hash ^= p32[6]; hash *= 16777619UL;
-            hash ^= p32[7]; hash *= 16777619UL;
-          }
-        } else {
-          for(int r=0;r<16;r++)for(int c=0;c<16;c++)
-            hash=(hash^pixelAt((y+r)*DISP_W+x+c))*16777619UL;
-        }
-        int index=(y/16)*(DISP_W/16)+x/16;
-        dirty[x/16]=first || shown[index]!=hash;
-        shown[index]=hash;
-      }
-      for(int t=0;t<DISP_W/16;){
-        if(!dirty[t]){++t;continue;}
-        int begin=t;while(t<DISP_W/16 && dirty[t])++t;
-        int x=begin*16,w=(t-begin)*16;
-        if(buffer){
-          for(int r=0;r<16;r++){
-            memcpy(&strip[r*w], buffer + (y+r)*DISP_W + x, w * sizeof(uint16_t));
-          }
-        } else {
-          for(int r=0;r<16;r++)for(int c=0;c<w;c++)strip[r*w+c]=pixelAt((y+r)*DISP_W+x+c);
-        }
-        panel.drawRGBBitmap(x,y,strip,w,16);
-      }
-    }
-    first=false;
-  }
-} display;
-
 // High-performance 32-bit parallel bit-mask RGB565 alpha blend (a in 0..15).
 // Red & Blue channels blend simultaneously in one 32-bit register; hardware division by 15
 // is replaced with reciprocal multiplication (* 4370 >> 16).
@@ -444,8 +266,7 @@ static MapProjectedSeg s_sharedRoadFills[384];
 // Shared subpixel anti-aliased circle fill using distance field coverage (0..15 alpha).
 static void mapFillCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t color,
                             int clipX1 = 0, int clipY1 = 0, int clipX2 = DISP_W - 1, int clipY2 = DISP_H - 1) {
-  if (r <= 0.0f) return;
-  if (!fb) { display.fillCircle((int)lroundf(cx), (int)lroundf(cy), (int)lroundf(r), color); return; }
+  if (!fb || r <= 0.0f) return;
   float innerR = fmaxf(0.0f, r - 0.5f);
   float outerR = r + 0.5f;
   float innerR2 = innerR * innerR;
@@ -456,6 +277,7 @@ static void mapFillCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t 
   int xEnd   = min(clipX2, (int)ceilf(cx + outerR));
   int yStart = max(clipY1, (int)floorf(cy - outerR));
   int yEnd   = min(clipY2, (int)ceilf(cy + outerR));
+  if (xStart > xEnd || yStart > yEnd) return;
 
   for (int py = yStart; py <= yEnd; py++) {
     float dy = py - cy;
@@ -475,14 +297,119 @@ static void mapFillCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t 
   }
 }
 
+// Shared subpixel anti-aliased 1px circle outline using distance-to-rim coverage.
+static void mapStrokeCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t color,
+                              int clipX1 = 0, int clipY1 = 0, int clipX2 = DISP_W - 1, int clipY2 = DISP_H - 1) {
+  if (!fb || r <= 0.0f) return;
+  float strokeHalf = 0.95f;
+  float rIn = fmaxf(0.0f, r - strokeHalf);
+  float rOut = r + strokeHalf;
+  float rIn2 = rIn * rIn;
+  float rOut2 = rOut * rOut;
+  float invStroke = 15.0f / strokeHalf;
+
+  int xStart = max(clipX1, (int)floorf(cx - rOut));
+  int xEnd   = min(clipX2, (int)ceilf(cx + rOut));
+  int yStart = max(clipY1, (int)floorf(cy - rOut));
+  int yEnd   = min(clipY2, (int)ceilf(cy + rOut));
+  if (xStart > xEnd || yStart > yEnd) return;
+
+  for (int py = yStart; py <= yEnd; py++) {
+    float dy = py - cy;
+    float dy2 = dy * dy;
+    uint16_t* row = fb + py * DISP_W;
+    for (int px = xStart; px <= xEnd; px++) {
+      float dx = px - cx;
+      float d2 = dx * dx + dy2;
+      if (d2 <= rIn2 || d2 >= rOut2) continue;
+      float distFromRim = fabsf(sqrtf(d2) - r);
+      int a = (int)lroundf((strokeHalf - distFromRim) * invStroke);
+      if (a > 0) row[px] = (a >= 15) ? color : blendText(color, row[px], a);
+    }
+  }
+}
+
+// Shared subpixel anti-aliased annular arc with rounded endcaps in one pass.
+// Angles follow standard screen degrees (0=right, 90=down, clockwise).
+static void mapStrokeArcAA(uint16_t* fb, float cx, float cy, float midR, float strokeW,
+                           float startDeg, float spanDeg, uint16_t color) {
+  if (!fb || midR <= 0.0f || strokeW <= 0.0f || spanDeg <= 0.0f) return;
+  if (spanDeg > 360.0f) spanDeg = 360.0f;
+
+  float halfW = strokeW * 0.5f;
+  float coreHalf = fmaxf(0.0f, halfW - 0.5f);
+  float fringeHalf = halfW + 0.5f;
+  float innerR = fmaxf(0.0f, midR - fringeHalf);
+  float outerR = midR + fringeHalf;
+  float innerR2 = innerR * innerR;
+  float outerR2 = outerR * outerR;
+  float invFringe = 15.0f / (fringeHalf - coreHalf);
+
+  float sNorm = fmodf(startDeg, 360.0f);
+  if (sNorm < 0.0f) sNorm += 360.0f;
+  float sRad = sNorm * (PI / 180.0f);
+  float eRad = (sNorm + spanDeg) * (PI / 180.0f);
+  float sCapX = cx + midR * cosf(sRad), sCapY = cy + midR * sinf(sRad);
+  float eCapX = cx + midR * cosf(eRad), eCapY = cy + midR * sinf(eRad);
+  float capDeadMid = spanDeg + 0.5f * (360.0f - spanDeg);
+  bool closedCircle = (spanDeg >= 359.9f);
+
+  int yStart = max(0, (int)floorf(cy - outerR));
+  int yEnd   = min(DISP_H - 1, (int)ceilf(cy + outerR));
+
+  auto plotRange = [&](int py, float dy, float dy2, int pxStart, int pxEnd) {
+    uint16_t* row = fb + py * DISP_W;
+    for (int px = pxStart; px <= pxEnd; px++) {
+      float dx = px - cx;
+      float d = sqrtf(dx * dx + dy2);
+      float dist;
+      if (closedCircle) {
+        dist = fabsf(d - midR);
+      } else {
+        float ang = atan2f(dy, dx) * (180.0f / PI);
+        if (ang < 0.0f) ang += 360.0f;
+        float rel = ang - sNorm;
+        if (rel < 0.0f) rel += 360.0f;
+        if (rel <= spanDeg) {
+          dist = fabsf(d - midR);
+        } else {
+          float ux = (rel > capDeadMid) ? (px - sCapX) : (px - eCapX);
+          float uy = (rel > capDeadMid) ? (py - sCapY) : (py - eCapY);
+          dist = sqrtf(ux * ux + uy * uy);
+        }
+      }
+      if (dist >= fringeHalf) continue;
+      if (dist <= coreHalf) {
+        row[px] = color;
+      } else {
+        int a = (int)lroundf((fringeHalf - dist) * invFringe);
+        if (a > 0) row[px] = (a >= 15) ? color : blendText(color, row[px], a);
+      }
+    }
+  };
+
+  for (int py = yStart; py <= yEnd; py++) {
+    float dy = py - cy;
+    float dy2 = dy * dy;
+    int xMax = (int)ceilf(sqrtf(fmaxf(0.0f, outerR2 - dy2)));
+    int xHole = (fabsf(dy) < innerR) ? (int)floorf(sqrtf(fmaxf(0.0f, innerR2 - dy2))) : 0;
+    if (xHole > 1) {
+      int lx0 = max(0, (int)floorf(cx) - xMax), lx1 = min(DISP_W - 1, (int)ceilf(cx) - xHole);
+      int rx0 = max(0, (int)floorf(cx) + xHole), rx1 = min(DISP_W - 1, (int)ceilf(cx) + xMax);
+      if (lx0 <= lx1) plotRange(py, dy, dy2, lx0, lx1);
+      if (rx0 <= rx1) plotRange(py, dy, dy2, rx0, rx1);
+    } else {
+      int px0 = max(0, (int)floorf(cx) - xMax), px1 = min(DISP_W - 1, (int)ceilf(cx) + xMax);
+      if (px0 <= px1) plotRange(py, dy, dy2, px0, px1);
+    }
+  }
+}
+
 // Shared subpixel anti-aliased line/capsule renderer with Liang-Barsky clipping.
 // Renders rounded endcaps & smooth joins across all widths (1..N) using direct PSRAM blending.
 static void mapRenderLineAA(float x0, float y0, float x1, float y1, uint16_t color, int width,
                             int clipX1, int clipY1, int clipX2, int clipY2, uint16_t* fb) {
-  if (!fb) {
-    display.drawLine((int)lroundf(x0), (int)lroundf(y0), (int)lroundf(x1), (int)lroundf(y1), color);
-    return;
-  }
+  if (!fb) return;
   float halfW = (width <= 1) ? 0.5f : (width * 0.5f);
   float innerR = (width <= 1) ? 0.0f : (halfW - 0.5f);
   float outerR = (width <= 1) ? 0.95f : (halfW + 0.5f);
@@ -591,30 +518,30 @@ static void mapRenderLineAA(float x0, float y0, float x1, float y1, uint16_t col
 // Shared 4x4 subpixel MSAA polygon rasterizer (16 coverage levels via blendText).
 static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint16_t color,
                              int clipX1, int clipY1, int clipX2, int clipY2, uint16_t* fb) {
-  if (n < 3) return;
-  if (!fb) return;
-  clipX1 = max(0, clipX1); clipY1 = max(0, clipY1);
-  clipX2 = min(DISP_W - 1, clipX2); clipY2 = min(DISP_H - 1, clipY2);
-  if (clipX1 > clipX2 || clipY1 > clipY2) return;
-
+  if (n < 3 || !fb) return;
+  float minXf = polyX[0], maxXf = polyX[0];
   float minYf = polyY[0], maxYf = polyY[0];
   for (int i = 1; i < n; i++) {
+    if (polyX[i] < minXf) minXf = polyX[i];
+    if (polyX[i] > maxXf) maxXf = polyX[i];
     if (polyY[i] < minYf) minYf = polyY[i];
     if (polyY[i] > maxYf) maxYf = polyY[i];
   }
-  int yStart = max(clipY1, (int)floorf(minYf));
-  int yEnd   = min(clipY2, (int)ceilf(maxYf));
-  if (yStart > yEnd) return;
+  int xStart = max(max(0, clipX1), (int)floorf(minXf));
+  int xEnd   = min(min(DISP_W - 1, clipX2), (int)ceilf(maxXf));
+  int yStart = max(max(0, clipY1), (int)floorf(minYf));
+  int yEnd   = min(min(DISP_H - 1, clipY2), (int)ceilf(maxYf));
+  if (xStart > xEnd || yStart > yEnd) return;
 
   const int MAX_INTERSECTIONS = 32;
   float xInt[MAX_INTERSECTIONS];
   uint8_t cov[DISP_W];
-  int spanBytes = clipX2 - clipX1 + 1;
-  int qClipMin = clipX1 * 4;
-  int qClipMax = clipX2 * 4 + 3;
+  int spanBytes = xEnd - xStart + 1;
+  int qClipMin = xStart * 4;
+  int qClipMax = xEnd * 4 + 3;
 
   for (int py = yStart; py <= yEnd; py++) {
-    memset(cov + clipX1, 0, spanBytes);
+    memset(cov + xStart, 0, spanBytes);
     bool anyCov = false;
     for (int sub = 0; sub < 4; sub++) {
       float sy = py + 0.125f + sub * 0.25f;
@@ -654,7 +581,7 @@ static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint
     }
     if (anyCov) {
       uint16_t* row = fb + py * DISP_W;
-      for (int px = clipX1; px <= clipX2; px++) {
+      for (int px = xStart; px <= xEnd; px++) {
         uint8_t c = cov[px];
         if (c == 0) continue;
         row[px] = (c >= 15) ? color : blendText(color, row[px], c);
@@ -662,6 +589,309 @@ static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint
     }
   }
 }
+
+bool isScrollingActive();
+
+class CycleDisplay : public GFXcanvas16 {
+ Adafruit_ST7789 panel;
+ uint32_t shown[300]={0}; // Tile fingerprints: 2.4 KB, not a second 154 KB framebuffer.
+ bool first=true;
+ bool logoOverlay=false;
+ bool logoLight=false;
+ int logoX=0,logoY=0;
+ int logoW=BOOT_LOGO_WIDTH,logoH=BOOT_LOGO_HEIGHT;
+ uint8_t *compact=nullptr;
+ // Ten neutral shades preserve card contrast and antialiased text even without PSRAM.
+ static uint16_t palette(int i){
+   static const uint16_t colors[16]={0x0000,0x18C3,0x3186,0x528A,0x738E,0x9492,0xB5B6,0xD6BA,0xEF7D,0xFFFF,0xF800,0x3DF7,0x2564,0xFA60,0x7FE0,0x0940};
+   return colors[i];
+ }
+ static uint8_t pack(uint16_t c){
+   int best=0,dist=100000;
+   for(int i=0;i<16;i++){
+     uint16_t v=palette(i);int r=int(c>>11)-int(v>>11),g=int((c>>5)&63)-int((v>>5)&63),b=int(c&31)-int(v&31);
+     int d=2*r*r+g*g+2*b*b;if(d<dist){dist=d;best=i;}
+   }return best;
+ }
+ void putCompact(int i,uint8_t c){uint8_t &v=compact[i/2];if(i&1)v=(v&0xF0)|c;else v=(v&15)|(c<<4);}
+ // Sample the embedded RGB565 brand logo at 1:1 when matching pre-rendered dimensions, or bilinear-filtered otherwise.
+ uint16_t brandLogoPixel(int x,int y)const{
+   if(logoW==HOME_LOGO_WIDTH && logoH==HOME_LOGO_HEIGHT){
+     const uint16_t* hData=logoLight?HOME_LOGO_137_LIGHT_DATA:HOME_LOGO_137_DARK_DATA;
+     return pgm_read_word(&hData[y*HOME_LOGO_WIDTH+x]);
+   }
+   const uint16_t* data=logoLight?HOME_LOGO_LIGHT_DATA:BOOT_LOGO_DATA;
+   if(logoW==BOOT_LOGO_WIDTH && logoH==BOOT_LOGO_HEIGHT){
+     return pgm_read_word(&data[y*BOOT_LOGO_WIDTH+x]);
+   }
+   int32_t sx256=(int32_t)x*(BOOT_LOGO_WIDTH-1)*256/max(1,logoW-1);
+   int32_t sy256=(int32_t)y*(BOOT_LOGO_HEIGHT-1)*256/max(1,logoH-1);
+   int x0=sx256>>8, y0=sy256>>8;
+   int x1=min(x0+1,BOOT_LOGO_WIDTH-1), y1=min(y0+1,BOOT_LOGO_HEIGHT-1);
+   int fx=sx256&255, fy=sy256&255;
+   int w00=(256-fx)*(256-fy), w10=fx*(256-fy), w01=(256-fx)*fy, w11=fx*fy;
+   uint16_t p00=pgm_read_word(&data[y0*BOOT_LOGO_WIDTH+x0]);
+   uint16_t p10=pgm_read_word(&data[y0*BOOT_LOGO_WIDTH+x1]);
+   uint16_t p01=pgm_read_word(&data[y1*BOOT_LOGO_WIDTH+x0]);
+   uint16_t p11=pgm_read_word(&data[y1*BOOT_LOGO_WIDTH+x1]);
+   uint32_t r=((p00>>11)*w00+(p10>>11)*w10+(p01>>11)*w01+(p11>>11)*w11+32768)>>16;
+   uint32_t g=(((p00>>5)&63)*w00+((p10>>5)&63)*w10+((p01>>5)&63)*w01+((p11>>5)&63)*w11+32768)>>16;
+   uint32_t b=((p00&31)*w00+(p10&31)*w10+(p01&31)*w01+(p11&31)*w11+32768)>>16;
+   return (uint16_t)((min<uint32_t>(r,31)<<11)|(min<uint32_t>(g,63)<<5)|min<uint32_t>(b,31));
+ }
+ uint16_t pixelAt(int i)const{
+   // Read the embedded RGB565 artwork directly, never through the 16-colour palette.
+   if(logoOverlay){
+     int x=i%DISP_W-logoX;
+     int y=i/DISP_W-logoY;
+     if(x>=0 && x<logoW && y>=0 && y<logoH){
+       return brandLogoPixel(x,y);
+     }
+   }
+   return buffer?buffer[i]:palette((compact[i/2]>>((i&1)?0:4))&15);
+ }
+
+public:
+ CycleDisplay(): GFXcanvas16(DISP_W,DISP_H,false),panel(&lcdSPI,42,41,39) {}
+ ~CycleDisplay(){heap_caps_free(buffer);free(compact);}
+ void init(int w,int h){
+   // Allocate after PSRAM initialization, never in a global constructor.
+   // Keep scarce internal SRAM available to Wi-Fi/BLE and DMA.
+   buffer=(uint16_t*)heap_caps_calloc(w*h,sizeof(uint16_t),MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
+   if(!buffer){
+     // Some build targets do not enable the board's external RAM. Use an indexed colour buffer
+     // rather than taking another 154 KB from the radio's internal heap.
+     compact=(uint8_t*)calloc((w*h+1)/2,1);
+     Serial.println("Display: PSRAM unavailable; using indexed low-memory mode (38400 bytes)");
+     if(!compact){Serial.println("Display allocation failed");while(true)delay(1000);}
+   }
+   panel.init(w,h);
+   panel.setSPISpeed(80000000);
+   // Rotate the physical panel only; keep the canvas and tile coordinates unchanged.
+   // Portrait orientation with the USB-C connector below the screen.
+   panel.setRotation(2);
+ }
+ void drawPixel(int16_t x,int16_t y,uint16_t color) override {
+   if(buffer){GFXcanvas16::drawPixel(x,y,color);return;}
+   if(compact && x>=0 && y>=0 && x<DISP_W && y<DISP_H)putCompact(y*DISP_W+x,pack(color));
+ }
+ void fillScreen(uint16_t color) override {
+   logoOverlay=false;
+   if(buffer)GFXcanvas16::fillScreen(color);
+   else if(compact)memset(compact,pack(color)*17,DISP_W*DISP_H/2);
+ }
+ void drawFastHLine(int16_t x,int16_t y,int16_t w,uint16_t c) override {
+   if(buffer){GFXcanvas16::drawFastHLine(x,y,w,c);return;}
+   if(!compact || y<0 || y>=DISP_H)return;
+   int a=max(0,int(x)),b=min(DISP_W,int(x)+w);
+   uint8_t v=pack(c);for(int col=a;col<b;col++)putCompact(y*DISP_W+col,v);
+ }
+ void drawFastVLine(int16_t x,int16_t y,int16_t h,uint16_t c) override {
+   if(buffer){GFXcanvas16::drawFastVLine(x,y,h,c);return;}
+   if(!compact || x<0 || x>=DISP_W)return;
+   uint8_t v=pack(c);for(int r=max(0,int(y));r<min(DISP_H,int(y)+h);r++)putCompact(r*DISP_W+x,v);
+ }
+ void drawLine(int16_t x0,int16_t y0,int16_t x1,int16_t y1,uint16_t c) override {
+   if(x0==x1){
+     int16_t ya=min(y0,y1), yb=max(y0,y1);
+     drawFastVLine(x0,ya,yb-ya+1,c);
+     return;
+   }
+   if(y0==y1){
+     int16_t xa=min(x0,x1), xb=max(x0,x1);
+     drawFastHLine(xa,y0,xb-xa+1,c);
+     return;
+   }
+   if(buffer){
+     mapRenderLineAA((float)x0,(float)y0,(float)x1,(float)y1,c,1,0,0,WIDTH-1,HEIGHT-1,buffer);
+     return;
+   }
+   GFXcanvas16::drawLine(x0,y0,x1,y1,c);
+ }
+ void fillCircle(int16_t x0,int16_t y0,int16_t r,uint16_t c){
+   if(!buffer || r<=0){GFXcanvas16::fillCircle(x0,y0,r,c);return;}
+   mapFillCircleAA(buffer,(float)x0,(float)y0,(float)r+0.25f,c,0,0,WIDTH-1,HEIGHT-1);
+ }
+ void drawCircle(int16_t x0,int16_t y0,int16_t r,uint16_t c){
+   if(!buffer || r<=0){GFXcanvas16::drawCircle(x0,y0,r,c);return;}
+   mapStrokeCircleAA(buffer,(float)x0,(float)y0,(float)r,c,0,0,WIDTH-1,HEIGHT-1);
+ }
+ void fillTriangle(int16_t x0,int16_t y0,int16_t x1,int16_t y1,int16_t x2,int16_t y2,uint16_t c){
+   if(!buffer){GFXcanvas16::fillTriangle(x0,y0,x1,y1,x2,y2,c);return;}
+   float px[3]={(float)x0,(float)x1,(float)x2};
+   float py[3]={(float)y0,(float)y1,(float)y2};
+   mapFillPolygonAA(px,py,3,c,0,0,WIDTH-1,HEIGHT-1,buffer);
+ }
+ void drawTriangle(int16_t x0,int16_t y0,int16_t x1,int16_t y1,int16_t x2,int16_t y2,uint16_t c){
+   drawLine(x0,y0,x1,y1,c);drawLine(x1,y1,x2,y2,c);drawLine(x2,y2,x0,y0,c);
+ }
+ void fillRoundRect(int16_t x,int16_t y,int16_t w,int16_t h,int16_t r,uint16_t c){
+   if(w<=0 || h<=0)return;
+   if(!buffer || r<=0){GFXcanvas16::fillRoundRect(x,y,w,h,r,c);return;}
+   int16_t ri=min<int16_t>(r,min(w,h)/2);
+   if(ri<=0){fillRect(x,y,w,h,c);return;}
+   // Center flat slab & side flat strips via fast GFXcanvas16 writeFillRect
+   int16_t midW=w-2*ri, midH=h-2*ri;
+   if(midW>0) GFXcanvas16::writeFillRect(x+ri,y,midW,h,c);
+   if(midH>0){
+     GFXcanvas16::writeFillRect(x,y+ri,ri,midH,c);
+     GFXcanvas16::writeFillRect(x+w-ri,y+ri,ri,midH,c);
+   }
+   float cx=x+(w-1)*0.5f, cy=y+(h-1)*0.5f;
+   float rf=fminf((float)r,fminf(w,h)*0.5f);
+   float bxInner=w*0.5f-rf, byInner=h*0.5f-rf;
+   float innerR=fmaxf(0.0f,rf-0.5f), outerR=rf+0.5f;
+   float innerR2=innerR*innerR, outerR2=outerR*outerR;
+   auto rasterCorner=[&](int bx0,int by0,int bx1,int by1){
+     int px0=max(0,bx0), px1=min(WIDTH-1,bx1);
+     int py0=max(0,by0), py1=min(HEIGHT-1,by1);
+     if(px0>px1 || py0>py1)return;
+     for(int py=py0;py<=py1;py++){
+       float qy=fabsf(py-cy)-byInner;
+       uint16_t* row=buffer+py*WIDTH;
+       for(int px=px0;px<=px1;px++){
+         float qx=fabsf(px-cx)-bxInner;
+         if(qx>0.0f && qy>0.0f){
+           float d2=qx*qx+qy*qy;
+           if(d2<=innerR2) row[px]=c;
+           else if(d2<outerR2){
+             int a=(int)lroundf((0.5f-(sqrtf(d2)-rf))*15.0f);
+             if(a>0) row[px]=(a>=15)?c:blendText(c,row[px],a);
+           }
+         } else {
+           float sd=fmaxf(qx,qy)-rf;
+           if(sd<=-0.5f) row[px]=c;
+           else if(sd<0.5f){
+             int a=(int)lroundf((0.5f-sd)*15.0f);
+             if(a>0) row[px]=(a>=15)?c:blendText(c,row[px],a);
+           }
+         }
+       }
+     }
+   };
+   rasterCorner(x,      y,      x+ri-1,   y+ri-1);
+   rasterCorner(x+w-ri, y,      x+w-1,    y+ri-1);
+   rasterCorner(x,      y+h-ri, x+ri-1,   y+h-1);
+   rasterCorner(x+w-ri, y+h-ri, x+w-1,    y+h-1);
+ }
+ void drawRoundRect(int16_t x,int16_t y,int16_t w,int16_t h,int16_t r,uint16_t c){
+   if(w<=0 || h<=0)return;
+   if(!buffer || r<=0){GFXcanvas16::drawRoundRect(x,y,w,h,r,c);return;}
+   int16_t ri=min<int16_t>(r,min(w,h)/2);
+   if(ri<=0){drawRect(x,y,w,h,c);return;}
+   int16_t midW=w-2*ri, midH=h-2*ri;
+   if(midW>0){
+     drawFastHLine(x+ri,y,midW,c);
+     drawFastHLine(x+ri,y+h-1,midW,c);
+   }
+   if(midH>0){
+     drawFastVLine(x,y+ri,midH,c);
+     drawFastVLine(x+w-1,y+ri,midH,c);
+   }
+   float cx=x+(w-1)*0.5f, cy=y+(h-1)*0.5f;
+   float rf=fminf((float)r,fminf(w,h)*0.5f);
+   float bxInner=w*0.5f-rf, byInner=h*0.5f-rf;
+   const float strokeHalf=0.95f;
+   const float invStroke=15.0f/strokeHalf;
+   auto strokeCorner=[&](int bx0,int by0,int bx1,int by1){
+     int px0=max(0,bx0), px1=min(WIDTH-1,bx1);
+     int py0=max(0,by0), py1=min(HEIGHT-1,by1);
+     if(px0>px1 || py0>py1)return;
+     for(int py=py0;py<=py1;py++){
+       float qy=fabsf(py-cy)-byInner;
+       uint16_t* row=buffer+py*WIDTH;
+       for(int px=px0;px<=px1;px++){
+         float qx=fabsf(px-cx)-bxInner;
+         float sd=(qx>0.0f && qy>0.0f)?(sqrtf(qx*qx+qy*qy)-rf):(fmaxf(qx,qy)-rf);
+         float distFromStroke=fabsf(sd+0.5f);
+         if(distFromStroke<strokeHalf){
+           int a=(int)lroundf((strokeHalf-distFromStroke)*invStroke);
+           if(a>0) row[px]=(a>=15)?c:blendText(c,row[px],a);
+         }
+       }
+     }
+   };
+   strokeCorner(x,      y,      x+ri-1,   y+ri-1);
+   strokeCorner(x+w-ri, y,      x+w-1,    y+ri-1);
+   strokeCorner(x,      y+h-ri, x+ri-1,   y+h-1);
+   strokeCorner(x+w-ri, y+h-ri, x+w-1,    y+h-1);
+ }
+ uint16_t backgroundPixel(int x,int y)const{return (x>=0&&x<DISP_W&&y>=0&&y<DISP_H)?pixelAt(y*DISP_W+x):0;}
+ void drawBrandLogo(int x,int y,bool light=false,int targetW=0,int targetH=0){
+   logoLight=light;
+   logoX=x;logoY=y;logoOverlay=true;
+   logoW=(targetW>0)?targetW:BOOT_LOGO_WIDTH;
+   logoH=(targetH>0)?targetH:BOOT_LOGO_HEIGHT;
+   if(buffer){
+     for(int r=0;r<logoH;r++){
+       int py=y+r;
+       if(py<0 || py>=DISP_H)continue;
+       for(int c=0;c<logoW;c++){
+         int px=x+c;
+         if(px<0 || px>=DISP_W)continue;
+         buffer[py*DISP_W+px]=brandLogoPixel(c,r);
+       }
+     }
+   }
+ }
+ void showBrandLogo(){
+   fillScreen(0x0000);
+   drawBrandLogo((DISP_W-BOOT_LOGO_WIDTH)/2,(DISP_H-BOOT_LOGO_HEIGHT)/2);
+   refresh();
+   logoOverlay=false;
+   first=true; // The next normal frame must replace the logo, including black tiles.
+ }
+ void invertDisplay(bool v){panel.invertDisplay(v);}
+ void refresh(){
+    if(!buffer && !compact)return;
+    if(buffer && isScrollingActive()){
+      panel.drawRGBBitmap(0, 0, buffer, DISP_W, DISP_H);
+      first = true;
+      return;
+    }
+    // Compare tiles with 32-bit unrolled word reads, merge adjacent changed tiles into one 16-row transfer.
+    static uint16_t strip[DISP_W*16];
+    for(int y=0;y<DISP_H;y+=16){
+      bool dirty[DISP_W/16];
+      for(int x=0;x<DISP_W;x+=16){
+        uint32_t hash=2166136261UL;
+        if(buffer){
+          for(int r=0;r<16;r++){
+            const uint32_t* p32=(const uint32_t*)(buffer + (y+r)*DISP_W + x);
+            hash ^= p32[0]; hash *= 16777619UL;
+            hash ^= p32[1]; hash *= 16777619UL;
+            hash ^= p32[2]; hash *= 16777619UL;
+            hash ^= p32[3]; hash *= 16777619UL;
+            hash ^= p32[4]; hash *= 16777619UL;
+            hash ^= p32[5]; hash *= 16777619UL;
+            hash ^= p32[6]; hash *= 16777619UL;
+            hash ^= p32[7]; hash *= 16777619UL;
+          }
+        } else {
+          for(int r=0;r<16;r++)for(int c=0;c<16;c++)
+            hash=(hash^pixelAt((y+r)*DISP_W+x+c))*16777619UL;
+        }
+        int index=(y/16)*(DISP_W/16)+x/16;
+        dirty[x/16]=first || shown[index]!=hash;
+        shown[index]=hash;
+      }
+      for(int t=0;t<DISP_W/16;){
+        if(!dirty[t]){++t;continue;}
+        int begin=t;while(t<DISP_W/16 && dirty[t])++t;
+        int x=begin*16,w=(t-begin)*16;
+        if(buffer){
+          for(int r=0;r<16;r++){
+            memcpy(&strip[r*w], buffer + (y+r)*DISP_W + x, w * sizeof(uint16_t));
+          }
+        } else {
+          for(int r=0;r<16;r++)for(int c=0;c<w;c++)strip[r*w+c]=pixelAt((y+r)*DISP_W+x+c);
+        }
+        panel.drawRGBBitmap(x,y,strip,w,16);
+      }
+    }
+    first=false;
+  }
+} display;
 
 #include "icons.h"
 #include "map_tile_cache.h"
@@ -842,6 +1072,21 @@ static void setActiveFont(uint8_t id) {
     fontPrefs.end();
   }
   uiRevision++;
+}
+
+int brightnessPercent = 100;
+static int s_savedBrightnessPercent = 100;
+static uint32_t s_brightnessDirtyMs = 0;
+static void saveBrightnessIfNeeded(bool force = false) {
+  if (brightnessPercent == s_savedBrightnessPercent) return;
+  if (!force && (s_brightnessDirtyMs == 0 || (millis() - s_brightnessDirtyMs < 400UL))) return;
+  Preferences p;
+  if (p.begin("cyclo", false)) {
+    p.putInt("bright", brightnessPercent);
+    p.end();
+    s_savedBrightnessPercent = brightnessPercent;
+    s_brightnessDirtyMs = 0;
+  }
 }
 // Built-in socket uses the native one-bit SDMMC host, not SPI.
 
@@ -1846,6 +2091,25 @@ static void saveActivity() {
   uiRevision++;
 }
 static bool activityEndConfirm = false;
+static bool activityShortDiscardConfirm = false;
+static void discardActivity() {
+  String fitP = activityPath;
+  if (activityFile) activityFile.close();
+  if (gpxFile) gpxFile.close();
+  if (samplesFile) samplesFile.close();
+  if (sdOk && fitP.length() > 0) {
+    SD_MMC.remove(fitP);
+    SD_MMC.remove(companion(fitP, ".gpx"));
+    SD_MMC.remove(companion(fitP, ".csv"));
+    SD_MMC.remove(companion(fitP, ".summary.json"));
+  }
+  activityPath = "";
+  activityPoints = 0;
+  rideStarted = false;
+  resetActivityTelemetry();
+  activityMessage = "Activity discarded";
+  uiRevision++;
+}
 #include "async_nav_routing.h"
 #include "assistnow_service.h"
 #include "quick_settings.h"
@@ -1926,17 +2190,18 @@ static void drawDashScreen() {
 
   // Center Circular Arc Gauge with Rounded Caps (cx = 120, cy = 103, R = 61.5, W = 6)
   const int cx = 120, cy = 103;
-  const float arcR = 61.5f;
   uint16_t arcBg = darkTheme ? 0x2945 : 0xCE79;
 
-  // Track Background: round caps at 135 deg and 405 deg using precomputed Q14 LUT
-  int x_start = cx - 43; // round(61.5 * cos(135 deg)) = -43
-  int y_start = cy + 43; // round(61.5 * sin(135 deg)) = +43
-  int x_end   = cx + 43;
-  int y_end   = cy + 43;
-  display.fillCircle(x_start, y_start, 3, arcBg);
-  display.fillCircle(x_end, y_end, 3, arcBg);
-  strokeDashArcSpan(cx, cy, 1080, arcBg);
+  uint16_t* fb = display.getBuffer();
+  if (fb) {
+    mapStrokeArcAA(fb, (float)cx, (float)cy, 61.5f, 6.0f, 135.0f, 270.0f, arcBg);
+  } else {
+    int x_start = cx - 43, y_start = cy + 43;
+    int x_end   = cx + 43, y_end   = cy + 43;
+    display.fillCircle(x_start, y_start, 3, arcBg);
+    display.fillCircle(x_end, y_end, 3, arcBg);
+    strokeDashArcSpan(cx, cy, 1080, arcBg);
+  }
 
   // Active Progress Arc with Rounded Caps (fast zero-lag interpolated s_dashArcSpeed)
   float arcMinSpd = (sportMode == SPORT_WALK) ? 0.5f : ((sportMode == SPORT_RUN) ? 0.6f : 0.8f);
@@ -1944,12 +2209,18 @@ static void drawDashScreen() {
   float rawArcSpd = (ride.speedKmh >= arcMinSpd && activityRecording()) ? ride.speedKmh : 0.0f;
   float spVal = activityRecording() ? max(0.0f, s_dashArcSpeed) : 0.0f;
   if (rawArcSpd > 0.0f && spVal == 0.0f) spVal = rawArcSpd;
-  int fillSteps = (gaugeMax > 0.1f) ? constrain((int)lroundf(1080.0f * constrain(spVal / gaugeMax, 0.0f, 1.0f)), 0, 1080) : 0;
+  float spFrac = (gaugeMax > 0.1f) ? constrain(spVal / gaugeMax, 0.0f, 1.0f) : 0.0f;
+  int fillSteps = constrain((int)lroundf(1080.0f * spFrac), 0, 1080);
   if (fillSteps > 0) {
-    display.fillCircle(x_start, y_start, 3, TEAL);
-    int x_tip = x_start, y_tip = y_start;
-    strokeDashArcSpan(cx, cy, fillSteps, TEAL, &x_tip, &y_tip);
-    display.fillCircle(x_tip, y_tip, 3, TEAL);
+    if (fb) {
+      mapStrokeArcAA(fb, (float)cx, (float)cy, 61.5f, 6.0f, 135.0f, 270.0f * spFrac, TEAL);
+    } else {
+      int x_start = cx - 43, y_start = cy + 43;
+      display.fillCircle(x_start, y_start, 3, TEAL);
+      int x_tip = x_start, y_tip = y_start;
+      strokeDashArcSpan(cx, cy, fillSteps, TEAL, &x_tip, &y_tip);
+      display.fillCircle(x_tip, y_tip, 3, TEAL);
+    }
   }
 
   // Bike / Run / Walk Icon inside Arc (Frame 27: 30x30 square icon at x=105, lowered to y=62)
@@ -2482,6 +2753,28 @@ static void drawEndConfirmScreen() {
   uint16_t fgCol = uiFg();
   uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
 
+  if (activityShortDiscardConfirm) {
+    // Warning Disc (Orange)
+    display.fillCircle(120, 56, 22, ORANGE);
+    display.fillRect(118, 44, 4, 15, 0xFFFF);
+    display.fillCircle(120, 65, 2, 0xFFFF);
+
+    centeredLabel(8, 88, 224, "Seems like you", 2, fgCol);
+    centeredLabel(8, 110, 224, "weren't moving!", 2, fgCol);
+    int distM = (int)lroundf(ride.distanceKm * 1000.0f);
+    String subStr = String(distM) + "m recorded  |  < 200m";
+    centeredLabel(8, 138, 224, subStr, 1, ORANGE);
+
+    // Button 1: Save anyways (Teal capsule)
+    display.fillRoundRect(8, 166, 224, 54, 27, 0x0CD5);
+    centeredLabel(8, 184, 224, "Save anyways", 2, 0xFFFF);
+
+    // Button 2: Dont Save (Red capsule)
+    display.fillRoundRect(8, 230, 224, 54, 27, 0xF800);
+    centeredLabel(8, 248, 224, "Dont Save", 2, 0xFFFF);
+    return;
+  }
+
   // Prominent Red Stop / Warning Badge Disc
   display.fillCircle(120, 64, 24, 0xF800);
   display.fillRect(118, 50, 4, 18, 0xFFFF);
@@ -2816,6 +3109,8 @@ void setup() {
     autoPauseEnabled = prefs.getBool("autoPause", true);
     activeFontId = prefs.getUChar("fontId", FONT_METROPOLIS);
     if (activeFontId > FONT_TEKTUR) activeFontId = FONT_METROPOLIS;
+    brightnessPercent = constrain((int)prefs.getInt("bright", 100), 5, 100);
+    s_savedBrightnessPercent = brightnessPercent;
     prefs.end();
   }
 
@@ -2829,7 +3124,7 @@ void setup() {
   display.init(240, 320);
   display.setRotation(0);
   display.invertDisplay(true);
-  digitalWrite(5, HIGH); // Screen turns ON here!
+  analogWrite(5, (brightnessPercent * 255 + 50) / 100); // Screen turns ON at saved brightness!
   drawSplash();
   display.refresh();
 
@@ -3559,6 +3854,7 @@ void loop() {
     s_batEstimatedLoadMa = estMa;
   }
   updateBattery();
+  saveBrightnessIfNeeded();
   // GPS feed
   while (gpsSerial.available()){gpsByteMs=millis();geprcGps.feed(gpsSerial.read(),gps);}
   static uint32_t lastNmeaCount=0, validGpsMs=0;
@@ -4104,7 +4400,7 @@ void loop() {
     rmtDn.pressed = false;
     if (currentScreen == SCR_MAP) mapZoom = max((int)mapZoom-1, 1);
     else if (quickOpen && isLibrary() && librarySelection.length()) {
-      int maxS = (homePage == HOME_ROUTES) ? 120 : ARCHIVE_MAX_SCROLL;
+      int maxS = (homePage == HOME_ROUTES) ? 128 : ARCHIVE_MAX_SCROLL;
       archiveScroll = min(maxS, archiveScroll + 40);
       uiRevision++;
     }
@@ -4193,7 +4489,7 @@ void loop() {
       (uint16_t)(bleHRReady ? bleHR : 0),
       (uint8_t)(welcomeOpen ? (int)homePage : (int)currentScreen), (uint8_t)mapZoom, (uint8_t)darkTheme, (uint8_t)bleCount(),
       (uint8_t)WiFi.getMode(), (uint8_t)WiFi.status(), (uint8_t)ride.gpsFixed, (uint8_t)gpsDataReady, (uint8_t)startSatellites(),
-      (uint8_t)autoPaused, (uint8_t)ridePaused, (uint8_t)activityEndConfirm,
+      (uint8_t)autoPaused, (uint8_t)ridePaused, (uint8_t)(activityEndConfirm ? (activityShortDiscardConfirm ? 2 : 1) : 0),
       (uint8_t)batteryPercent, (uint8_t)batteryCharging,
       (uint8_t)(batteryCharging ? ((millis() / 300) % 5) : 0),
       (int8_t)controlSliderOffset

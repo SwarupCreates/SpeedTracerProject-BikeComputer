@@ -81,7 +81,7 @@ for idx_raw, pt in enumerate(raw):
     # Reject cand if it spikes fast out or forms an out-and-back triangle detour
     detour_spike = (d_lc > 12.0 and d_cp > 12.0 and d_lp < 0.48 * (d_lc + d_cp))
     burst_spike = (dt_lc <= 4.5 and d_lc > MAX_BURST_M) or (v_lc > MAX_KMH)
-    bounce_spike = (v_cp > MAX_KMH and v_lc > 8.0)
+    bounce_spike = (v_cp > MAX_KMH and (v_lc > 8.0 or d_lc > 40.0))
 
     if detour_spike or burst_spike or bounce_spike:
         # Discard cand; evaluate pt against last on next iteration unless pt itself is impossible
@@ -98,6 +98,29 @@ for idx_raw, pt in enumerate(raw):
 
 if cand is not None and not is_jump_bad(committed[-1], cand):
     committed.append((*cand, (cand[3] - committed[-1][3] >= 30 and hav_m(committed[-1][0], committed[-1][1], cand[0], cand[1]) >= 40.0)))
+
+# Post-pass: drop tiny <3-point orphan island segments isolated after/before blackout gaps
+segments = []
+cur_seg = []
+for p in committed:
+    if p[5] and cur_seg:
+        segments.append(cur_seg)
+        cur_seg = [p]
+    else:
+        cur_seg.append(p)
+if cur_seg:
+    segments.append(cur_seg)
+committed = [p for seg in segments if len(seg) >= 3 for p in seg]
+# Ensure first point after a dropped island marks new_seg properly if gap >=30s / >=40m
+final_committed = []
+for i, p in enumerate(committed):
+    if i == 0:
+        final_committed.append((*p[:5], True))
+    else:
+        prev = final_committed[-1]
+        ns_flag = p[5] or ((p[3] - prev[3] >= 30) and hav_m(prev[0], prev[1], p[0], p[1]) >= 40.0)
+        final_committed.append((*p[:5], ns_flag))
+committed = final_committed
 
 # Stats
 max_spd = 0.0

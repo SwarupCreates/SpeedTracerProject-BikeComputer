@@ -3988,22 +3988,27 @@ void loop() {
       }
       lastGoodGpsMs = nowMs;
 
-      // Re-acquisition settling gate: require 2 consecutive coherent fixes within <=20m after a dropout
+      // Re-acquisition settling gate: require 2 coherent fixes (3 after a >6s dropout) within <=20m
+      uint8_t reqSettle = trackDropoutPending ? 3 : 2;
       if (gpsSettleCount == 0) {
         pendingSettleLat = nLat;
         pendingSettleLon = nLon;
         gpsSettleCount = 1;
-      } else if (gpsSettleCount == 1) {
+      } else if (gpsSettleCount < reqSettle) {
         float settleM = haversineKm(pendingSettleLat, pendingSettleLon, nLat, nLon) * 1000.0f;
         if (settleM <= 20.0f) {
-          gpsSettleCount = 2;
+          pendingSettleLat = nLat;
+          pendingSettleLon = nLon;
+          gpsSettleCount++;
         } else {
           pendingSettleLat = nLat;
           pendingSettleLon = nLon;
+          gpsSettleCount = 1;
         }
       }
     }
-    bool gpsSettled = goodFixQuality && (gpsSettleCount >= 2);
+    uint8_t reqSettleNow = trackDropoutPending ? 3 : 2;
+    bool gpsSettled = goodFixQuality && (gpsSettleCount >= reqSettleNow);
     s_gpsQualityOk = goodFixQuality;
     s_gpsSettledNow = gpsSettled;
 
@@ -4166,7 +4171,7 @@ void loop() {
 
         bool detourSpike = (d_lc > 12.0f && d_cp > 12.0f && d_lp < 0.48f * (d_lc + d_cp));
         bool burstSpike  = (dt_lc <= 4.5f && d_lc > maxBurstM) || (v_lc > maxSportJumpKmh);
-        bool bounceSpike = (v_cp > maxSportJumpKmh && v_lc > (isFootSport() ? 8.0f : 25.0f));
+        bool bounceSpike = (v_cp > maxSportJumpKmh && (v_lc > (isFootSport() ? 8.0f : 25.0f) || d_lc > 40.0f));
 
         if (detourSpike || burstSpike || bounceSpike) {
           // Drop the erratic candidate; test incoming point cleanly against last committed point

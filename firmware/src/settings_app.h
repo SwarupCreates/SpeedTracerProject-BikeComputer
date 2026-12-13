@@ -100,6 +100,7 @@ static const int TIMEOUT_PRESETS[] = {10, 30, 60, 180, 300, 0};
 static const char* TIMEOUT_LABELS[] = {"10 sec", "30 sec", "1 min", "3 min", "5 min", "Never"};
 static const int NUM_TIMEOUT_PRESETS = 6;
 static bool lockscreenDarkOnly = true;
+static bool doubleTapWake = true;
 static bool screenBlanked = false;
 static uint32_t lastTouchActivityMs = 0;
 
@@ -127,6 +128,7 @@ static void initSecuritySettings() {
       screenLockPin = p.getString("lock_pin", "1234");
       screenTimeoutSec = p.getInt("timeout_s", 60);
       lockscreenDarkOnly = p.getBool("lock_dark", true);
+      doubleTapWake = p.getBool("tap2_wake", true);
       lockMetric3 = p.getUChar("lock_m3", LOCK_M3_TIME);
       if (lockMetric3 >= NUM_LOCK_METRICS) lockMetric3 = LOCK_M3_TIME;
       p.end();
@@ -147,6 +149,7 @@ static void saveSecuritySettings() {
     p.putString("lock_pin", screenLockPin);
     p.putInt("timeout_s", screenTimeoutSec);
     p.putBool("lock_dark", lockscreenDarkOnly);
+    p.putBool("tap2_wake", doubleTapWake);
     p.putUChar("lock_m3", lockMetric3);
     p.end();
   }
@@ -922,11 +925,19 @@ static void drawSettingsApp() {
       drawCrispBrightnessIcon(151, 65, 0xFA40);
       label(170, 57, tShort, 2, uiFg());
 
-      // Row 2 (y = 102, 224x54, R = 27): Dark Lockscreen Toggle
-      display.fillRoundRect(8, 102, 224, 54, 27, uiCard());
-      drawCrispThemeIcon(34, 129, uiFg());
-      label(58, 121, "Dark Lock", 2, uiFg());
-      drawToggleSwitch(168, 102 + 27, lockscreenDarkOnly);
+      // Row 2 (y = 102): Two 108x54 pills: Dark Lock (Left) | Wake Mode 1-TAP/2-TAP (Right)
+      uint16_t dlBg = lockscreenDarkOnly ? (darkTheme ? 0x0940 : 0xD753) : uiCard();
+      uint16_t dlFg = lockscreenDarkOnly ? (darkTheme ? 0x7FE0 : 0x2400) : uiFg();
+      display.fillRoundRect(8, 102, 108, 54, 27, dlBg);
+      if (!darkTheme && lockscreenDarkOnly) display.drawRoundRect(8, 102, 108, 54, 27, dlFg);
+      drawCrispThemeIcon(30, 129, dlFg);
+      drawToggleSwitch(54, 102 + 27, lockscreenDarkOnly);
+
+      uint16_t wkBg = doubleTapWake ? (darkTheme ? 0x09A5 : 0xCFF7) : uiCard();
+      uint16_t wkFg = doubleTapWake ? (darkTheme ? 0x475F : 0x0395) : uiFg();
+      display.fillRoundRect(124, 102, 108, 54, 27, wkBg);
+      if (!darkTheme && doubleTapWake) display.drawRoundRect(124, 102, 108, 54, 27, wkFg);
+      centeredLabel(124, 121, 108, doubleTapWake ? "2-TAP" : "1-TAP", 2, wkFg);
 
       // Row 3 (y = 166, 224x54, R = 27): Customisable 3rd Lock Metric Picker
       display.fillRoundRect(8, 166, 224, 54, 27, uiCard());
@@ -1104,11 +1115,17 @@ static void tapSettings(int x, int y) {
           uiRevision++;
         }
       }
-      // Row 2 (y = 102..156): Dark Lock Toggle
-      else if (x >= 8 && x <= 232 && y >= 102 && y < 156) {
-        lockscreenDarkOnly = !lockscreenDarkOnly;
-        saveSecuritySettings();
-        uiRevision++;
+      // Row 2 (y = 102..156): Dark Lock (Left) | Wake 1-TAP/2-TAP (Right)
+      else if (y >= 102 && y < 156) {
+        if (x >= 8 && x < 118) {
+          lockscreenDarkOnly = !lockscreenDarkOnly;
+          saveSecuritySettings();
+          uiRevision++;
+        } else if (x >= 122 && x <= 232) {
+          doubleTapWake = !doubleTapWake;
+          saveSecuritySettings();
+          uiRevision++;
+        }
       }
       // Row 3 (y = 166..220): Customisable 3rd Lockscreen Metric Picker
       else if (x >= 8 && x <= 232 && y >= 166 && y < 220) {

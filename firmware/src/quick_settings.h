@@ -166,10 +166,24 @@ static void drawScreenHeader(const char* title, CustomIcon icon, bool showBack =
 
 #include "settings_app.h"
 static uint32_t s_screenBlankStartMs = 0;
+static uint8_t  s_sleepTapStage = 0; // 0 = idle, 1 = tap1 down, 2 = waiting tap2
+static uint32_t s_sleepTap1Ms = 0;
+static uint32_t s_sleepTap1UpMs = 0;
+static int      s_sleepTap1X = -1, s_sleepTap1Y = -1;
+static uint32_t s_sleepIntLowSinceMs = 0;
+static void resetSleepTapState() {
+  s_sleepTapStage = 0;
+  s_sleepTap1Ms = 0;
+  s_sleepTap1UpMs = 0;
+  s_sleepTap1X = -1;
+  s_sleepTap1Y = -1;
+  s_sleepIntLowSinceMs = 0;
+}
 static void wakeScreenFromSleep(const char* reason = "touch") {
   if (!screenBlanked) return;
   screenBlanked = false;
   s_screenBlankStartMs = 0;
+  resetSleepTapState();
   setCpuFrequencyMhz(240);
   brightnessPercent = constrain(brightnessPercent, 5, 100);
   analogWrite(5, (brightnessPercent * 255 + 50) / 100);
@@ -5332,6 +5346,7 @@ static void pollQuickTouch() {
     if (millis() - lastTouchActivityMs >= (uint32_t)screenTimeoutSec * 1000UL) {
       screenBlanked = true;
       s_screenBlankStartMs = millis();
+      resetSleepTapState();
       analogWrite(5, 0); // Turn off LCD backlight completely
       if (screenLockEnabled && !screenLocked) {
         screenLocked = true;
@@ -5345,25 +5360,36 @@ static void pollQuickTouch() {
     }
   }
 
-  // Wake ONLY on genuine finger-down packet (full CST3530 checksum + touch-down bit) or sustained TP_INT >= 45ms
+  // Wake on genuine 1-Tap or 2-Tap (checksummed CST3530 contact or sustained TP_INT >= 45ms)
   if (screenBlanked) {
     static uint32_t s_sleepPollMs = 0;
-    static uint32_t s_intLowSinceMs = 0;
-    if (millis() - s_screenBlankStartMs < 350UL) {
-      s_intLowSinceMs = 0;
+    uint32_t nowMs = millis();
+    if (nowMs - s_screenBlankStartMs < 350UL) {
+      resetSleepTapState();
       return;
     }
+
     bool intLow = (digitalRead(4) == LOW);
     if (!intLow) {
-      s_intLowSinceMs = 0;
-    } else if (s_intLowSinceMs == 0) {
-      s_intLowSinceMs = millis();
+      s_sleepIntLowSinceMs = 0;
+    } else if (s_sleepIntLowSinceMs == 0) {
+      s_sleepIntLowSinceMs = nowMs;
     }
-    if (!intLow && (millis() - s_sleepPollMs < 80UL)) return;
-    s_sleepPollMs = millis();
 
+    if (s_sleepTapStage == 2 && (nowMs - s_sleepTap1UpMs > 650UL)) {
+      resetSleepTapState();
+    }
+
+    uint32_t pollInterval = (s_sleepTapStage != 0) ? 16UL : 80UL;
+    if (!intLow && (nowMs - s_sleepPollMs < pollInterval)) return;
+    s_sleepPollMs = nowMs;
+
+    bool i2cOk = touchCommand(0xD0070000);
     bool genuineTouch = false;
-    if (touchCommand(0xD0070000)) {
+    bool hasCoords = false;
+    int tx = -1, ty = -1;
+
+    if (i2cOk) {
       uint8_t sb[32] = {0};
       int n = touchBus.requestFrom((uint8_t)0x58, (uint8_t)32);
       for (int i = 0; i < n && i < 32; i++) sb[i] = touchBus.read();
@@ -5375,24 +5401,65 @@ static void pollQuickTouch() {
           for (int j = 4; j < 4 + (kys + cnt) * 5; j++) s += sb[j];
           int idx = kys * 5;
           if (s == (uint16_t)(sb[0] | (sb[1] << 8)) && (sb[idx + 8] >> 4) > 0) {
-            int tx = sb[idx + 4] | ((sb[idx + 7] & 15) << 8);
-            int ty = sb[idx + 5] | ((sb[idx + 7] & 240) << 4);
-            if (tx >= 0 && tx < DISP_W && ty >= 0 && ty < DISP_H) genuineTouch = true;
+            tx = sb[idx + 4] | ((sb[idx + 7] & 15) << 8);
+            ty = sb[idx + 5] | ((sb[idx + 7] & 240) << 4);
+            if (tx >= 0 && tx < DISP_W && ty >= 0 && ty < DISP_H) {
+              genuineTouch = true;
+              hasCoords = true;
+            }
           }
         }
       }
-    } else if (intLow && s_intLowSinceMs > 0 && (millis() - s_intLowSinceMs >= 45UL)) {
-      // Touch chip in deep I2C standby while human holds glass >=45ms: re-init and wake
+    } else if (intLow && s_sleepIntLowSinceMs > 0 && (nowMs - s_sleepIntLowSinceMs >= 45UL)) {
       initQuickTouch();
       genuineTouch = true;
     }
 
-    if (genuineTouch) {
-      s_intLowSinceMs = 0;
-      held = true;
-      rootGesture = false;
-      lastContact = millis();
-      wakeScreenFromSleep(intLow ? "touch_int" : "touch_i2c");
+    if (!doubleTapWake) {
+      if (genuineTouch) {
+        held = true;
+        rootGesture = false;
+        lastContact = nowMs;
+        wakeScreenFromSleep(intLow ? "touch_1tap_int" : "touch_1tap_i2c");
+      }
+      return;
+    }
+
+    // 2-Tap wake state machine
+    if (s_sleepTapStage == 0) {
+      if (genuineTouch) {
+        s_sleepTapStage = 1;
+        s_sleepTap1Ms = nowMs;
+        s_sleepTap1X = hasCoords ? tx : -1;
+        s_sleepTap1Y = hasCoords ? ty : -1;
+      }
+    } else if (s_sleepTapStage == 1) {
+      if (!genuineTouch && !intLow) {
+        if (nowMs - s_sleepTap1Ms <= 500UL) {
+          s_sleepTapStage = 2;
+          s_sleepTap1UpMs = nowMs;
+        } else {
+          resetSleepTapState();
+        }
+      } else if (nowMs - s_sleepTap1Ms > 650UL) {
+        resetSleepTapState();
+      }
+    } else if (s_sleepTapStage == 2) {
+      if (genuineTouch) {
+        bool nearTap1 = !hasCoords || s_sleepTap1X < 0 ||
+                        (abs(tx - s_sleepTap1X) <= 75 && abs(ty - s_sleepTap1Y) <= 75);
+        if (nearTap1) {
+          held = true;
+          rootGesture = false;
+          lastContact = nowMs;
+          wakeScreenFromSleep(intLow ? "touch_2tap_int" : "touch_2tap_i2c");
+        } else {
+          s_sleepTapStage = 1;
+          s_sleepTap1Ms = nowMs;
+          s_sleepTap1X = tx;
+          s_sleepTap1Y = ty;
+        }
+      }
     }
     return;
   }

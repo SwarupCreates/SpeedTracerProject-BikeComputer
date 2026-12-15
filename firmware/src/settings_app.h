@@ -52,12 +52,17 @@ enum SettingsSubpage {
   SET_TIME_REGION,
   SET_SECURITY,
   SET_LOCK_METRIC,
+  SET_STRAVA_AUTH,
+  SET_STRAVA_AUTH_KB,
   SET_RESET,
   SET_POWER,
   SET_BATTERY
 };
 
 static SettingsSubpage settingsPage = SET_MAIN;
+static uint8_t stravaAuthField = 0; // 0 = Client ID, 1 = Client Secret, 2 = Refresh Token
+static String stravaAuthEdit = "";
+static bool stravaAuthReturnToSync = false;
 
 enum LockScreenMode {
   LOCK_HERO,
@@ -110,6 +115,8 @@ static String resetMessage = "";
 
 // Forward declarations of core quick_settings functions
 static void enterPowerOff();
+static void drawStravaAuthSettingsPage();
+static void tapStravaAuthSettingsPage(int x, int y);
 static uint16_t blendText(uint16_t fg, uint16_t bg, int a);
 static void setDarkTheme(bool value);
 static void setAppsListView(bool value);
@@ -750,24 +757,27 @@ static void drawSettingsApp() {
   initSecuritySettings();
 
   if (settingsPage == SET_MAIN) {
-    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Battery", "Power", "Reset"};
+    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Strava Auth", "Battery", "Power", "Reset"};
     CustomIcon icons[] = {
       CustomIcon::themeSwitcherIcon,
       CustomIcon::languageIcon,
       CustomIcon::historyIcon,
       CustomIcon::lockIconLarge,
+      CustomIcon::stravaIcon,
       CustomIcon::batteryFullIcon,
       CustomIcon::powerIcon,
       CustomIcon::refreshIcon
     };
 
     display.fillRect(0, 26, 240, 264, uiBg());
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 8; i++) {
       int y = 38 - settingsScroll + i * 64;
       if (y + 54 <= 26 || y >= 286) continue;
       display.fillRoundRect(8, y, 224, 54, 27, uiCard());
       if (icons[i] == CustomIcon::batteryFullIcon) {
         drawCustomIcon(display, 22, y + 21, uiFg(), icons[i], 24, 12);
+      } else if (icons[i] == CustomIcon::stravaIcon) {
+        drawCustomIcon(display, 25, y + 14, 0xFA80, icons[i], 18, 26);
       } else if (icons[i] == CustomIcon::themeSwitcherIcon) {
         drawCrispThemeIcon(34, y + 27, uiFg());
       } else {
@@ -1029,6 +1039,10 @@ static void drawSettingsApp() {
     getEstimatedBatteryTimeStr(estBuf, sizeof(estBuf));
     centeredLabel(14, 234, 212, estBuf, 3, uiFg());
   }
+  else if (settingsPage == SET_STRAVA_AUTH || settingsPage == SET_STRAVA_AUTH_KB) {
+    drawStravaAuthSettingsPage();
+    return;
+  }
   else if (settingsPage == SET_POWER) {
     drawPowerMenuScreen(true);
   }
@@ -1044,16 +1058,20 @@ static void tapSettings(int x, int y) {
     if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
       int yScrolled = y - 38 + settingsScroll;
       int item = yScrolled / 64;
-      if (item >= 0 && item < 7 && (yScrolled % 64) < 54) {
+      if (item >= 0 && item < 8 && (yScrolled % 64) < 54) {
         if (item == 0) { settingsPage = SET_THEME; uiRevision++; }
         else if (item == 1) { settingsPage = SET_LANGUAGE; uiRevision++; }
         else if (item == 2) { settingsPage = SET_TIME_REGION; uiRevision++; }
         else if (item == 3) { settingsPage = SET_SECURITY; secMessage = ""; uiRevision++; }
-        else if (item == 4) { settingsPage = SET_BATTERY; uiRevision++; }
-        else if (item == 5) { settingsPage = SET_POWER; uiRevision++; }
-        else if (item == 6) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
+        else if (item == 4) { settingsPage = SET_STRAVA_AUTH; stravaAuthReturnToSync = false; uiRevision++; }
+        else if (item == 5) { settingsPage = SET_BATTERY; uiRevision++; }
+        else if (item == 6) { settingsPage = SET_POWER; uiRevision++; }
+        else if (item == 7) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
       }
     }
+  }
+  else if (settingsPage == SET_STRAVA_AUTH || settingsPage == SET_STRAVA_AUTH_KB) {
+    tapStravaAuthSettingsPage(x, y);
   }
   else if (settingsPage == SET_THEME) {
     if (x >= 8 && x <= 232 && y >= 38 && y < 92) {
@@ -1186,6 +1204,10 @@ static void tapSettings(int x, int y) {
         uiRevision++;
       }
     }
+  }
+  else if (settingsPage == SET_STRAVA_AUTH || settingsPage == SET_STRAVA_AUTH_KB) {
+    drawStravaAuthSettingsPage();
+    return;
   }
   else if (settingsPage == SET_POWER) {
     // Shut Down (Red pill: X=14..226, Y=142..206)

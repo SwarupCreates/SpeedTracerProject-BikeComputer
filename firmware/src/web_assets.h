@@ -2184,8 +2184,14 @@ static const char SVG_SAT[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960
 static const char SVG_PIN[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M479.75-100q-10.75 0-21.25-3.5T440-115q-42-38-91-87.5T258-309q-42-57-70-119t-28-124q0-150 96.5-239T480-880q127 0 223.5 89T800-552q0 62-28 124t-70 119q-42 57-91 106.5T520-115q-8 8-18.75 11.5t-21.5 3.5Zm.34-390q28.91 0 49.41-20.59 20.5-20.59 20.5-49.5t-20.59-49.41q-20.59-20.5-49.5-20.5t-49.41 20.59q-20.5 20.59-20.5 49.5t20.59 49.41q20.59 20.5 49.5 20.5Z"/></svg>)SVG";
 static const char SVG_BOLT[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M360-360H217q-18 0-26.5-16t2.5-31l338-488q8-11 20-15t24 1q12 5 19 16t5 24l-39 309h176q19 0 27 17t-4 32L388-66q-8 10-20.5 13T344-55q-11-5-17.5-16T322-95l38-265Z"/></svg>)SVG";
 static const char SVG_CHECK[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="m378-332 363-363q9.27-9 21.64-9 12.36 0 21.36 9.05 9 9.06 9 21.5 0 12.45-9 21.45L399-267q-9 9-21 9t-21-9L175-449q-9-9.07-8.5-21.53.5-12.47 9.55-21.47 9.06-9 21.5-9 12.45 0 21.45 9l159 160Z"/></svg>)SVG";
+static const char SVG_STRAVA[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M15.387 17.944l-2.089-4.116h-3.065L15.387 24l5.15-10.172h-3.066m-7.008-5.599l2.836 5.598h4.172L10.463 0l-7 13.828h4.169"/></svg>)SVG";
+static const char SVG_NAV[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="m202-160 250-566q7-16 28-16t28 16l250 566q7 16-5 28t-27 4l-246-108-246 108q-15 6-27-4t-5-28Z"/></svg>)SVG";
+static const char SVG_UPLOAD[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M450-324v-281l-82 82q-9 9-21 9t-21-9q-9-9-9-21t9-21l133-133q9-9 21-9t21 9l133 133q9 9 9 21t-9 21q-9 9-21 9t-21-9l-82-82v281q0 13-8.5 21.5T480-294q-13 0-21.5-8.5T450-324ZM220-160q-24 0-42-18t-18-42v-92q0-13 8.5-21.5T190-342q13 0 21.5 8.5T220-312v92h520v-92q0-13 8.5-21.5T770-342q13 0 21.5 8.5T800-312v92q0 24-18 42t-42 18H220Z"/></svg>)SVG";
+static const char SVG_SAVE[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M840-680v480q0 33-23.5 56.5T760-120H200q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h480l160 160Zm-60 25L655-780H200v580h560v-455ZM480-240q50 0 85-35t35-85q0-50-35-85t-85-35q-50 0-85 35t-35 85q0 50 35 85t85 35ZM240-560h360v-160H240v160Z"/></svg>)SVG";
+static const char SVG_SYNC[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M196-331q-20-36-28-72.5t-8-74.5q0-131 94.5-225.5T480-798h43l-49-49q-9-9-9-21t9-21q9-9 21-9t21 9l100 100q9 9 9 21t-9 21L516-647q-9 9-21 9t-21-9q-9-9-9-21t9-21l49-49h-43q-108 0-184 76t-76 184q0 29 5 57.5t17 55.5q5 12-.5 23.5T225-321q-11 5-21.5.5T196-331Zm269 240q-9-9-9-21t9-21l49-49h-34q-131 0-225.5-94.5T160-502q0-38 8-74.5t28-72.5q5-11 16-15.5t22.5.5q11.5 5 16.5 16.5t-.5 22.5q-12 27-17 55.5t-5 57.5q0 108 76 184t184 76h34l-49-49q-9-9-9-21t9-21q9-9 21-9t21 9l100 100q9 9 9 21t-9 21L507-91q-9 9-21 9t-21-9Z"/></svg>)SVG";
+static const char SVG_DELETE[] PROGMEM = R"SVG(<svg class="ico" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M280-120q-33 0-56.5-23.5T200-200v-520q-17 0-28.5-11.5T160-760q0-17 11.5-28.5T200-800h160q0-17 11.5-28.5T400-840h160q17 0 28.5 11.5T600-800h160q17 0 28.5 11.5T800-760q0 17-11.5 28.5T760-720v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360Z"/></svg>)SVG";
 
-static const char WEB_COMMON_CSS[] PROGMEM = R"CSS(:root{--bg:#000;--card:#141a22;--bdr:#242e3b;--fg:#f2f6fa;--mut:#8b9bb0;--acc:#fc5200;--teal:#00d2d3;--grn:#2ec850;--blu:#2f81f7}
+static const char WEB_COMMON_CSS[] PROGMEM = R"CSS(:root{--bg:#000;--card:#141a22;--bdr:#242e3b;--fg:#f2f6fa;--mut:#8b9bb0;--acc:#fc5200;--teal:#00b8b9;--grn:#2ec850;--blu:#2f81f7}
 *{box-sizing:border-box}
 body{margin:0;padding:14px 14px 36px;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
 .wrap{max-width:480px;margin:0 auto}
@@ -2199,7 +2205,11 @@ body{margin:0;padding:14px 14px 36px;font:15px/1.45 -apple-system,BlinkMacSystem
 .stat .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.5px}
 .stat .v{font-size:18px;font-weight:700;margin-top:2px}
 .card{background:var(--card);border:1px solid var(--bdr);border-radius:26px;padding:16px;margin-bottom:12px}
-.card-h{display:flex;align-items:center;gap:10px;margin:0 0 10px;font-size:16px;font-weight:700}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 10px;font-size:16px;font-weight:700}
+.card-ht{display:flex;align-items:center;gap:10px}
+.status-tag{font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;background:#1d2530;color:var(--mut);border:1px solid var(--bdr)}
+.tag-ok{background:#12381c;color:#4be66e;border-color:#2ec85055}
+.tag-warn{background:#3a2408;color:#ffb347;border-color:#fa600055}
 .act-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
 .badge{width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;flex-shrink:0;color:#fff}
 .bg-walk{background:#12381c;color:#39e266;border:1px solid #2ec85055}
@@ -2216,9 +2226,18 @@ body{margin:0;padding:14px 14px 36px;font:15px/1.45 -apple-system,BlinkMacSystem
 .btn-full{width:100%}
 .btn-orange{background:var(--acc);color:#fff}
 .btn-blue{background:#1c5fd4;color:#fff}
+.btn-teal{background:#097e82;color:#fff}
 .btn-ghost{background:#1d2530;color:#d6e1ec;border-color:var(--bdr)}
+.btn-sel{background:#12381c;color:#4be66e;border-color:#2ec85055}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .actions .btn{flex:1;min-width:110px}
-input,textarea{width:100%;padding:12px 14px;border-radius:16px;border:1px solid var(--bdr);background:#0c1117;color:var(--fg);font:14px inherit;margin:6px 0 10px}
+.seg{display:flex;gap:6px;margin:6px 0 10px}
+.seg .btn{flex:1;min-width:0;padding:9px 8px;font-size:13px}
+.lbl{display:block;font-size:12px;font-weight:600;color:var(--mut);margin:6px 0 2px}
+.chk{display:flex;align-items:center;justify-content:space-between;background:#0c1117;border:1px solid var(--bdr);border-radius:16px;padding:10px 14px;margin:6px 0 10px;font-size:13px;font-weight:600;cursor:pointer}
+.chk input{width:18px;height:18px;margin:0;accent-color:var(--acc)}
+input,textarea{width:100%;padding:12px 14px;border-radius:16px;border:1px solid var(--bdr);background:#0c1117;color:var(--fg);font:14px inherit;margin:4px 0 8px}
+input::placeholder{color:#5e6e82}
+.sep{height:1px;background:var(--bdr);margin:12px 0}
 pre{background:#0b1016;border:1px solid var(--bdr);border-radius:18px;padding:12px;font-size:12px;color:#9bb0c7;overflow:auto;max-height:220px}
-.mut{color:var(--mut);font-size:13px;margin:4px 0 10px})CSS";
+.mut{color:var(--mut);font-size:13px;margin:4px 0 8px})CSS";

@@ -37,23 +37,25 @@ SpeedTracer is running on real outdoor hardware in daily field testing (validate
   * Auto-Pause with hysteresis + displacement checks, plus Manual Pause with automatic 10-second `"You seem to have resumed your activity"` confirmation prompt.
   * Short-session guard (`< 200m`) prompting `"Save anyways"` or `"Don't Save"` on stop.
 * **Offline Vector Maps & Turn-by-Turn Navigation**:
-  * Zoom-14 vector basemap `.pak` tile engine (`/maps/*.pak`) backed by a 3x3 (9-tile) PSRAM LRU cache.
-  * Async **OSRM** routing & **Nominatim** destination search over Wi-Fi with turn-by-turn HUD and real-time heading projection.
-* **Fast GPS Lock (u-blox AssistNow + Multipath Filtering)**:
-  * Built-in **GPS Assist** app with on-screen keyboard to provision your own u-blox Thingstream ZTP token / chipcode (no hardcoded tokens), auto-sync 1/3/7/14-day `/assistnow.ubx` predictive orbits, and an on-device `"See How To"` setup guide.
-  * UBX `hAcc` / `sAcc` / `pDOP` quality gates, post-dropout 2-point coherence settling, 1-point lookahead triangle detour rejection, sport velocity ceilings, and automatic `<trkseg>` breaks across indoor dead zones.
+  * Zoom-14 vector basemap `.pak` tile engine (`/maps/*.pak`) with `O(log N)` binary-search index lookup, precomputed per-feature AABB culling, and a **16-slot PSRAM LRU cache** (9 active viewport tiles + 7 warm neighbors).
+  * Centered heading-up `mapAutoFollow` pointer locking, async **OSRM** routing, **Nominatim** destination search, Google Maps link/coordinate launcher from the phone web portal, and `200ms` multi-waypoint turn-by-turn HUD advancement.
+* **Fast GPS Lock (u-blox AssistNow + Adaptive Power & Filtering)**:
+  * Built-in **GPS Assist** app with on-screen keyboard to provision your own u-blox Thingstream ZTP token / chipcode (no hardcoded tokens), auto-sync 1/3/7/14-day `/assistnow.ubx` predictive orbits, download quota tracking, and an on-device `"See How To"` setup guide.
+  * Adaptive GPS polling intervals (`200ms` active ride/map/nav, `1000ms` paused, `2000ms` idle UI, `5000ms` screen blanked), UBX `double`-precision coordinates with `hAcc` / `sAcc` / `pDOP` quality gates, post-dropout coherence settling, triangle detour rejection, and automatic `<trkseg>` breaks across indoor dead zones.
 * **Dual-Core Wireless Sensors (Core 0 Radios)**:
-  * **ANT+ TDMA (`esp32-ant`)**: Native ANT+ Heart Rate, Bike Speed/Cadence, and Power Meter decoding.
-  * **BLE (`NimBLE-Arduino`)**: Up to 3 concurrent BLE peripherals (`0x180D` HRM, `0x1816` CSC, `0x1818` Power) plus Apple Current Time Service (`0x1805`).
+  * **ANT+ TDMA (`esp32-ant`)**: Native continuous 5-channel wildcard slave receiver (`HRM`, `Power`, `Speed/Cadence`, `Speed`, `Cadence`) on Core 0.
+  * **BLE (`NimBLE-Arduino`)**: Up to 3 concurrent BLE peripherals (`0x180D` HRM, `0x1816` CSC, `0x1818` Power) plus Apple Current Time Service (`0x1805`). Active BLE scans/pairings pause ANT+ cleanly during BLE `WAIT` and automatically resume ANT+ coexistence afterward.
+  * **Sensors & HeartRate Apps**: On-device BLE pairing inside the `HeartRate` (live ECG pulse waveform + debug stats) and `Sensors` (`HRM`, `SPEED`, `CADENCE`, `POWER`) screens, with status-bar center icons and real-time multi-sensor fusion into FIT/CSV.
 * **Weather, Compass / Level & Utility Apps**:
-  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Compass`, `Weather`, `Sensors`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`).
-  * **Weather App**: Open-Meteo current conditions + 7-day forecast using **Erik Flowers Weather Icons** and offline SD cache (`/weather.json`).
+  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Compass`, `Weather`, `Sensors`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`, `StravaSync`, `HeartRate`).
+  * **Weather App**: Open-Meteo current conditions + 7-day forecast with locality geocoding, **Erik Flowers Weather Icons**, and offline SD cache (`/weather.json`).
   * **Compass & Level Mode**: Smooth spring-damped compass rose + live pitch/roll digital level bubble.
-  * **Icon System**: `174` anti-aliased custom LVGL alpha masks built from **Erik Flowers Weather Icons** (`icons/weather/`) and **Google Material Symbols Rounded** (`icons/material/`).
-* **FIT / GPX / CSV Recording & Strava Archive**:
-  * Writes binary Garmin **FIT 1.0** files alongside **GPX 1.1**, 1 Hz **CSV**, and `.summary.json` into `/activities/` on MicroSD.
-  * **Past Routes & Saved Activities** viewer with square mini-maps, zoomable route inspection, HR/Speed/Power charts, total step counts for walks, and Strava sync support.
-  * Built-in Web Companion UI (`CycloComp` AP at `192.168.4.1`) for GPX/CSV download, config editing, BLE management, and live status.
+  * **Icon System**: Custom anti-aliased LVGL alpha masks built from **Erik Flowers Weather Icons** (`icons/weather/`) and **Google Material Symbols Rounded** (`icons/material/`).
+* **FIT / GPX / CSV Recording & StravaSync**:
+  * Streams binary Garmin **FIT 1.0** files alongside **GPX 1.1**, 1 Hz **CSV**, and `.summary.json` into `/activities/` on MicroSD with real-time HR, Speed, Cadence, Power, Step Count, Elevation, Grade, and Calories.
+  * **StravaSync App**: Direct HTTPS Strava API v3 upload with automatic OAuth2 `refresh_token` renewal, optional Auto-Sync on save, manual `.fit` upload picker, and Wi-Fi / Hotspot QR code companion links.
+  * **Past Routes & Saved Activities** viewer with square mini-maps, zoomable route inspection, HR/Speed/Power charts, total step counts (`K` formatting for walks), and Strava sync controls.
+  * **Web Companion Portal** (`CycloComp` AP at `192.168.4.1` or local Wi-Fi IP): Export `.fit`/`.gpx`/`.csv` activities, decode Google Maps short/full links directly into device Turn-by-Turn Nav, configure Strava OAuth & AssistNow tokens, manage BLE sensors, and view live telemetry.
 
 ---
 
@@ -103,7 +105,8 @@ SpeedTracerProject/
 │   │   ├── settings_app.h        # Settings UI, PIN lock, battery/power & theme/font/layout controls
 │   │   ├── async_nav_routing.h   # Wi-Fi manager, OSRM routing, turn-by-turn HUD
 │   │   ├── assistnow_service.h   # u-blox AssistNow ZTP provisioning & UBX ephemeris injection
-│   │   ├── map_tile_cache.h      # Zoom-14 .pak vector basemap reader & 3x3 PSRAM LRU cache
+│   │   ├── strava_sync.h         # Direct Strava API v3 FIT uploader & OAuth2 token refresh
+│   │   ├── map_tile_cache.h      # Zoom-14 .pak vector basemap reader & 16-slot PSRAM LRU cache
 │   │   ├── weather_service.h     # Open-Meteo current + 7-day forecast & SD cache
 │   │   ├── geprc.h               # GEPRC M1025Q UBX-NAV-PVT/GSV GPS & QMC5883L compass driver
 │   │   ├── qmi8658.h             # QMI8658 IMU road pitch/grade & pedometer/stride engine

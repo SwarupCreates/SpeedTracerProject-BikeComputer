@@ -8,3 +8,4 @@
 #define LV_BUILD_EXAMPLES 0
 #define LV_BUILD_DEMOS 0
 #define LV_USE_THEME_DEFAULT 0
+#define LV_USE_QRCODE 1

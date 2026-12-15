@@ -51,9 +51,12 @@ static float dynamicSeaLevelPa = 0.0f;
 static bool altCalibrated = false;
 static bool userAltCalibrated = false;
 static float userBaroOffsetPa = 0.0f; // Sensor bias relative to live weather model pMsl
+static bool  userBaroOffsetValid = false;
 static float lastWeatherMslPa = 0.0f;
 static bool  s_hasLiveWeatherMsl = false;
 static float lastPressurePa = 0.0f;
+static float lastBaroAltM = 0.0f;
+static bool  hasLastBaroAlt = false;
 
 static void saveSeaLevelPressure(float seaLevelPa) {
   static float lastSavedPa = 0.0f;
@@ -67,6 +70,7 @@ static void saveSeaLevelPressure(float seaLevelPa) {
       p.putBool("altCal", altCalibrated);
       p.putBool("userAltCal", userAltCalibrated);
       p.putFloat("baroOffPa", userBaroOffsetPa);
+      p.putBool("baroOffOk", userBaroOffsetValid);
       p.end();
     }
   }
@@ -94,12 +98,24 @@ void updateSeaLevelBaselineFromWeather(float pMslPa) {
     lastWeatherMslPa = pMslPa;
     s_hasLiveWeatherMsl = true;
     if (userAltCalibrated) {
+      if (!userBaroOffsetValid && dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
+        // User calibrated before live weather fetched: anchor bias to preserve user-set altitude
+        userBaroOffsetPa = dynamicSeaLevelPa - pMslPa;
+        userBaroOffsetValid = true;
+        saveSeaLevelPressure(dynamicSeaLevelPa);
+        Serial.printf("Weather pressure anchor set: pMsl=%.1f Pa, offset=%.1f Pa, seaLevel=%.1f Pa\n",
+                      pMslPa, userBaroOffsetPa, dynamicSeaLevelPa);
+        return;
+      }
       // Track real weather pressure fluctuations while preserving the user's calibrated local elevation!
       float targetSeaLevel = pMslPa + userBaroOffsetPa;
-      dynamicSeaLevelPa = (0.95f * dynamicSeaLevelPa) + (0.05f * targetSeaLevel);
-      saveSeaLevelPressure(dynamicSeaLevelPa);
-      Serial.printf("Weather pressure tracking: pMsl=%.1f Pa, offset=%.1f Pa -> seaLevel=%.1f Pa\n",
-                    pMslPa, userBaroOffsetPa, dynamicSeaLevelPa);
+      if (targetSeaLevel >= 87000.0f && targetSeaLevel <= 112000.0f &&
+          fabsf(targetSeaLevel - dynamicSeaLevelPa) <= 1500.0f) {
+        dynamicSeaLevelPa = (0.95f * dynamicSeaLevelPa) + (0.05f * targetSeaLevel);
+        saveSeaLevelPressure(dynamicSeaLevelPa);
+        Serial.printf("Weather pressure tracking: pMsl=%.1f Pa, offset=%.1f Pa -> seaLevel=%.1f Pa\n",
+                      pMslPa, userBaroOffsetPa, dynamicSeaLevelPa);
+      }
     } else {
       updateSeaLevelBaseline(pMslPa, !altCalibrated);
     }
@@ -263,7 +279,7 @@ struct MapProjectedSeg {
   float x0, y0, x1, y1;
   uint8_t fillW;
 };
-static MapProjectedSeg s_sharedRoadFills[384];
+static MapProjectedSeg* s_sharedRoadFills = nullptr;
 
 // Shared subpixel anti-aliased circle fill using distance field coverage (0..15 alpha).
 static void mapFillCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t color,
@@ -996,18 +1012,28 @@ void calibrateAltitudeTo(float targetAltM) {
       dynamicSeaLevelPa = pSea;
       altCalibrated = true;
       userAltCalibrated = true;
-      userBaroOffsetPa = s_hasLiveWeatherMsl ? (pSea - lastWeatherMslPa) : 0.0f;
+      if (s_hasLiveWeatherMsl) {
+        userBaroOffsetPa = pSea - lastWeatherMslPa;
+        userBaroOffsetValid = true;
+      } else {
+        userBaroOffsetPa = 0.0f;
+        userBaroOffsetValid = false;
+      }
       Preferences p;
       if (p.begin("cyclo", false)) {
         p.putFloat("seaLevelPa", pSea);
         p.putBool("altCal", true);
         p.putBool("userAltCal", true);
         p.putFloat("baroOffPa", userBaroOffsetPa);
+        p.putBool("baroOffOk", userBaroOffsetValid);
         p.end();
       }
+      lastBaroAltM = targetAltM;
+      hasLastBaroAlt = true;
       ride.altM = targetAltM;
       uiRevision++;
-      Serial.printf("Altimeter calibrated to %.1fm (Sea Level: %.1f Pa, Offset: %.1f Pa)\n", targetAltM, pSea, userBaroOffsetPa);
+      Serial.printf("Altimeter calibrated to %.1fm (Sea Level: %.1f Pa, Offset: %.1f Pa, Valid: %d)\n",
+                    targetAltM, pSea, userBaroOffsetPa, (int)userBaroOffsetValid);
     }
   }
 }
@@ -1099,8 +1125,8 @@ uint32_t externalSensorMs=0;
 NavState    nav;
 
 #define MAX_ROUTE 512
-RoutePoint route[MAX_ROUTE];
-int        routeLen = 0;
+RoutePoint* route = nullptr;
+int         routeLen = 0;
 
 static void snapActiveRoute() {
   if (routeLen < 2) return;
@@ -1135,6 +1161,7 @@ static uint32_t s_lastFitNoGpsMs=0, s_lastFitStepSeen=0;
 static uint32_t rideStartMs  = 0;
 static bool     rideStarted  = false;
 static float    lastLat      = 0, lastLon = 0, lastAltM = 0;
+double          preciseLat   = 0.0, preciseLon = 0.0;
 static float    distAccum    = 0;
 float           distAnchorLat = 0.0f, distAnchorLon = 0.0f;
 static float    lastTrackLat = 0.0f, lastTrackLon = 0.0f;
@@ -1147,8 +1174,6 @@ static float    candTrackLat = 0.0f, candTrackLon = 0.0f, candTrackAlt = 0.0f;
 static uint32_t candTrackSec = 0, candTrackMs = 0;
 static bool     s_gpsQualityOk = false, s_gpsSettledNow = false;
 static uint8_t  baroFailStreak = 0;
-static float    lastBaroAltM = 0.0f;
-static bool     hasLastBaroAlt = false;
 bool            autoPauseEnabled = true;
 bool            autoPaused = false;
 uint32_t        autoPauseStartMs = 0;
@@ -1575,9 +1600,10 @@ static void updateBattery(bool force = false) {
         float trendDelta = rawVbat - oldestVbat;
 
         if (!batteryCharging && !usbHost) {
-          // Detect device powered on while already connected to iPhone charger:
-          // Must show high sustained upward trend >= +80mV (impossible from battery relaxation)
-          if (trendDelta >= 0.080f && rawVbat >= 3.60f) {
+          // Detect device powered on while already connected to standalone charger:
+          // Require a stronger sustained upward voltage climb (+130mV over history window)
+          // so normal post-load battery voltage relaxation cannot falsely latch charging mode.
+          if (trendDelta >= 0.130f && rawVbat >= 3.70f) {
             batteryCharging = true;
           }
         }
@@ -1743,17 +1769,30 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
     bool bleConnected = (bCount > 0);
 
     // Check ANT+ active sensor connection
-    bool antConnected = antReady && (
-      (antHRMs > 0 && (nowMs - antHRMs < 5000)) ||
-      (antPowerMs > 0 && (nowMs - antPowerMs < 5000)) ||
-      (antSpeedMs > 0 && (nowMs - antSpeedMs < 5000)) ||
-      (antCadMs > 0 && (nowMs - antCadMs < 5000))
-    );
+    bool antHrConn  = antReady && (antHRMs > 0 && (nowMs - antHRMs < 5000) && antHR > 0);
+    bool antPwrConn = antReady && (antPowerMs > 0 && (nowMs - antPowerMs < 5000));
+    bool antSpdConn = antReady && (antSpeedMs > 0 && (nowMs - antSpeedMs < 5000));
+    bool antCadConn = antReady && (antCadMs > 0 && (nowMs - antCadMs < 5000));
+    bool antConnected = (antHrConn || antPwrConn || antSpdConn || antCadConn);
 
-    // Determine sensor icon to display (BLE or ANT)
-    // In idle, BLE is ready but not connected -> do not show or blink.
-    // Show white BLE icon when connected to device, or white ANT icon when connected to sensor.
-    // Blinking red icon ONLY when service is unavailable (!bleReady).
+    // Per-sensor-type connected flags (either BLE or ANT+)
+    bool bleSlotHr = false, bleSlotSpd = false, bleSlotCad = false, bleSlotPwr = false;
+    if (bleMutex) {
+      xSemaphoreTake(bleMutex, portMAX_DELAY);
+      for (const auto& s : bleSlots) {
+        if (!s.connected) continue;
+        if (bleFresh(s.hrMs))    bleSlotHr  = true;
+        if (bleFresh(s.speedMs)) bleSlotSpd = true;
+        if (bleFresh(s.cadMs))   bleSlotCad = true;
+        if (bleFresh(s.powerMs)) bleSlotPwr = true;
+      }
+      xSemaphoreGive(bleMutex);
+    }
+    bool sensorHrConn  = bleSlotHr  || antHrConn;
+    bool sensorSpdConn = bleSlotSpd || antSpdConn;
+    bool sensorCadConn = bleSlotCad || antCadConn;
+    bool sensorPwrConn = bleSlotPwr || antPwrConn;
+
     bool showBleIcon = false;
     uint16_t bleColor = uiFg();
     bool showAntIcon = false;
@@ -1778,35 +1817,62 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
                          uint32_t(WiFi.softAPIP()) != 0;
     const bool wifiAvailable = WiFi.status() == WL_CONNECTED || apReady;
 
-    const int iconSize = 16, gap = 6;
-    int count = (recording ? 1 : 0) + 1 /* Satellite */ + (showBleIcon ? 1 : 0) + (showAntIcon ? 1 : 0) + 1 /* Wi-Fi */;
+    int count = (recording ? 1 : 0) + 1 /* Satellite */ +
+                (showBleIcon ? 1 : 0) + (showAntIcon ? 1 : 0) +
+                (sensorHrConn ? 1 : 0) + (sensorSpdConn ? 1 : 0) +
+                (sensorCadConn ? 1 : 0) + (sensorPwrConn ? 1 : 0) +
+                1 /* Wi-Fi */;
+    int iconSize = 16, gap = 6;
+    if (count == 5) { iconSize = 14; gap = 5; }
+    else if (count == 6) { iconSize = 13; gap = 4; }
+    else if (count == 7) { iconSize = 12; gap = 3; }
+    else if (count >= 8) { iconSize = 10; gap = 2; }
+    int iconY = 5 + (16 - iconSize) / 2;
     int x = (DISP_W - (count * iconSize + (count - 1) * gap)) / 2;
 
     if (recording) {
       const uint16_t actCol = darkTheme ? 0x3CE0 : 0x05E0;
       const CustomIcon actIcon = currentSportSmallIcon();
-      drawCustomIcon(display, x, 5, blinkOn ? actCol : uiBg(), actIcon, 16, 16);
+      drawCustomIcon(display, x, iconY, blinkOn ? actCol : uiBg(), actIcon, iconSize, iconSize);
       x += iconSize + gap;
     }
 
     // Satellite (GPS)
-    drawSatelliteIcon(display, x, 5, ride.gpsFixed ? uiFg() : unavailable);
+    drawSatelliteIcon(display, x, iconY, ride.gpsFixed ? uiFg() : unavailable, iconSize, iconSize);
     x += iconSize + gap;
 
     // Bluetooth Icon (White when connected, Red blinking only if service unavailable)
     if (showBleIcon) {
-      drawCustomIcon(display, x, 5, bleColor, bleConnected ? CustomIcon::bluetoothConnectedIcon : CustomIcon::bluetoothDisconnectedIcon, 16, 16);
+      drawCustomIcon(display, x, iconY, bleColor, bleConnected ? CustomIcon::bluetoothConnectedIcon : CustomIcon::bluetoothDisconnectedIcon, iconSize, iconSize);
       x += iconSize + gap;
     }
 
     // ANT+ Icon (White when connected to an ANT+ sensor)
     if (showAntIcon) {
-      drawCustomIcon(display, x, 5, antColor, CustomIcon::antIcon, 16, 16);
+      drawCustomIcon(display, x, iconY, antColor, CustomIcon::antIcon, iconSize, iconSize);
+      x += iconSize + gap;
+    }
+
+    // Connected Sensor Type Icons in status bar center
+    if (sensorHrConn) {
+      drawCustomIcon(display, x, iconY, darkTheme ? 0xF800 : 0xC800, CustomIcon::msHeartIcon, iconSize, iconSize);
+      x += iconSize + gap;
+    }
+    if (sensorSpdConn) {
+      drawCustomIcon(display, x, iconY, darkTheme ? 0x3DF7 : 0x0395, CustomIcon::msSpeedIcon, iconSize, iconSize);
+      x += iconSize + gap;
+    }
+    if (sensorCadConn) {
+      drawCustomIcon(display, x, iconY, darkTheme ? 0xFA60 : 0xD400, CustomIcon::msBikeIcon, iconSize, iconSize);
+      x += iconSize + gap;
+    }
+    if (sensorPwrConn) {
+      drawCustomIcon(display, x, iconY, darkTheme ? 0xFE64 : 0xAC63, CustomIcon::msBoltIcon, iconSize, iconSize);
       x += iconSize + gap;
     }
 
     // Wi-Fi Icon (White when connected, muted grey in idle)
-    drawWifiStateIcon(display, x, 5, wifiOff ? uiMuted() : (wifiAvailable ? uiFg() : uiMuted()), wifiAvailable);
+    drawWifiStateIcon(display, x, iconY, wifiOff ? uiMuted() : (wifiAvailable ? uiFg() : uiMuted()), wifiAvailable, iconSize, iconSize);
   }
 
   // Battery Status (Frame 27 Parity with User Spec Ranges & NO BATTERY Detection)
@@ -2028,21 +2094,21 @@ static void updateFusedHeading() {
     filterAlpha = 0.25f;
 
     if (highSpeedStraight) {
-      // Blend GPS course on higher-speed straight patches to lock true geographic course
+      // Blend GPS course decisively on higher-speed runs so Course-Up map rotation tracks turns smoothly
       float gpsCourse = (float)gps.course.deg();
       float diff = gpsCourse - compass.heading;
       while (diff < -180.0f) diff += 360.0f;
       while (diff > 180.0f)  diff -= 360.0f;
 
-      if (fabsf(diff) < 45.0f) {
-        targetHeading = fmodf(compass.heading + diff * 0.75f + 360.0f, 360.0f);
-        filterAlpha = 0.30f;
+      if (fabsf(diff) < 90.0f) {
+        targetHeading = fmodf(compass.heading + diff * 0.80f + 360.0f, 360.0f);
+        filterAlpha = 0.45f;
       }
     }
   } else if (gpsValid && ride.speedKmh >= 2.0f) {
     // Fallback to GPS course if compass unavailable
     targetHeading = (float)gps.course.deg();
-    filterAlpha = 0.25f;
+    filterAlpha = 0.40f;
   }
 
   if (!s_fusedHeadingInit) {
@@ -2132,7 +2198,23 @@ static void updateMaxSpeed(float currentSpeed) {
   }
 }
 
+static void syncExternalSensorMetrics() {
+  if (!isFootSport() && sensors.speedPhysical && millis() - externalSensorMs < 5000)
+    ride.speedKmh = sensors.physSpeedKmh;
+  if (!isFootSport() && bleSpeedReady)
+    ride.speedKmh = bleSpeed;
+
+  ride.cadenceRpm = (sensors.cadencePhysical && millis() - externalSensorMs < 5000)
+                    ? sensors.physCadenceRpm
+                    : 0;
+  if (bleCadReady) ride.cadenceRpm = bleCad;
+  if (isFootSport()) ride.cadenceRpm = ride.stepCadenceSpm;
+
+  ride.powerW = (!isFootSport() && blePowerReady) ? blePower : 0;
+}
+
 static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg) {
+  syncExternalSensorMetrics();
   if (breakSeg && activityFile) {
     archiveBreakSegment();
   }
@@ -2197,6 +2279,7 @@ static void discardActivity() {
 }
 #include "async_nav_routing.h"
 #include "assistnow_service.h"
+#include "strava_sync.h"
 #include "quick_settings.h"
 static bool activityRecording(){return rideStarted && !ridePaused && !autoPaused;}
 
@@ -2556,190 +2639,30 @@ static void drawMapScreen() {
     centeredLabel(124, 247, 108, distStr, 3, uiFg());
     return;
   }
-  double centerLat = hasGpsCenter ? ride.lat : route[0].lat;
-  double centerLon = hasGpsCenter ? ride.lon : route[0].lon;
+  double centerLat = hasGpsCenter ? ((fabs(preciseLat) > 0.0001) ? preciseLat : (double)ride.lat) : (double)route[0].lat;
+  double centerLon = hasGpsCenter ? ((fabs(preciseLon) > 0.0001) ? preciseLon : (double)ride.lon) : (double)route[0].lon;
 
-  // Dynamic LRU 3x3 sliding window in PSRAM: load neighbouring chunks, automatically unload out-of-range chunks
-  g_mapCache.updatePosition(centerLat, centerLon);
-
-  // Fixed Max Zoom Level 4 for maximum performance, zero lag, and crisp street detail
+  // Fixed Zoom 0.85 for crisp street detail
   const float scale = 0.85f;
+  float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
 
-  int centerTX, centerTY;
-  float cfx, cfy;
-  MapTileCache::latLonToTile(centerLat, centerLon, centerTX, centerTY, cfx, cfy);
-  int centerU = (int)lround(cfx * 4096.0f);
-  int centerV = (int)lround(cfy * 4096.0f);
+  // Shared AABB-culled, LRU-cached vector tile renderer (no duplicate tile loop)
+  renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
 
   double latRad = centerLat * (PI / 180.0);
-  float metersPerUnit = (float)((40075016.686 * cos(latRad) / 16384.0) / 4096.0);
-  float pxPerUnit = metersPerUnit * scale;
-
-  // Course-Up (default): counter-rotate map by -s_fusedHeading so travel direction is straight UP.
-  // North-Up: rotHeading = 0 (map locked to North at top).
-  float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
+  double degLatToPx = 111320.0 * (double)scale;
+  double degLonToPx = 111320.0 * cos(latRad) * (double)scale;
   float rad = radians(rotHeading);
   float cosA = cosf(rad);
   float sinA = sinf(rad);
-  float cosP = cosA * pxPerUnit;
-  float sinP = sinA * pxPerUnit;
-
-  // Rotation-invariant radial bound for culling
-  int maxDistU = (int)(160.0f / pxPerUnit) + 120;
-
-  auto projectTilePointF = [&](int du, int dv, float &outX, float &outY) {
-    outX = (float)cardCenterX + (float)du * cosP + (float)dv * sinP;
-    outY = (float)cardCenterY - (float)du * sinP + (float)dv * cosP;
-  };
-
-  static float s_mapPolyX[256];
-  static float s_mapPolyY[256];
-
-  const uint16_t parkFill    = darkTheme ? 0x1A44 : 0xC673;
-  const uint16_t parkBorder  = darkTheme ? 0x1222 : 0xAE30;
-  const uint16_t waterFill   = darkTheme ? 0x1A36 : 0x9E5F;
-  const uint16_t waterBorder = darkTheme ? 0x1171 : 0x7CD8;
-  const uint16_t roadCasing  = darkTheme ? 0x3186 : 0xD69A;
-  const uint16_t roadFill    = darkTheme ? 0x52AA : 0xFFFF;
-
   uint16_t* fb = display.getBuffer();
 
-  // PASS 1: FILLED POLYGONS (Parks & Water)
-  for (int s = 0; s < MapTileCache::CACHE_SIZE; s++) {
-    if (!g_mapCache.tiles[s].loaded || !g_mapCache.tiles[s].features || !g_mapCache.tiles[s].points) continue;
-    int tx = g_mapCache.tiles[s].tileX;
-    int ty = g_mapCache.tiles[s].tileY;
-    if (abs(tx - centerTX) > 1 || abs(ty - centerTY) > 1) continue;
-
-    int tileDeltaX = (tx - centerTX) * 4096 - centerU;
-    int tileDeltaY = (ty - centerTY) * 4096 - centerV;
-
-    // Fast bounding box culling for the whole tile
-    if (tileDeltaX > maxDistU || tileDeltaX + 4096 < -maxDistU ||
-        tileDeltaY > maxDistU || tileDeltaY + 4096 < -maxDistU) continue;
-
-    MapFeatureRecord* feats = g_mapCache.tiles[s].features;
-    MapPoint12* pts = g_mapCache.tiles[s].points;
-    uint16_t featCount = g_mapCache.tiles[s].header.featureCount;
-
-    for (uint16_t f = 0; f < featCount; f++) {
-      uint8_t ft = feats[f].type;
-      if (ft != FEAT_WATER && ft != FEAT_PARK) continue;
-      uint8_t cnt = feats[f].pointCount;
-      uint16_t off = feats[f].pointOffset;
-      if (cnt < 2 || cnt > 255) continue;
-
-      int p0X = tileDeltaX + pts[off].u;
-      int p0Y = tileDeltaY + pts[off].v;
-      int pEndX = tileDeltaX + pts[off + cnt - 1].u;
-      int pEndY = tileDeltaY + pts[off + cnt - 1].v;
-      if ((p0X > maxDistU && pEndX > maxDistU) || (p0X < -maxDistU && pEndX < -maxDistU) ||
-          (p0Y > maxDistU && pEndY > maxDistU) || (p0Y < -maxDistU && pEndY < -maxDistU)) continue;
-
-      bool hasJump = false;
-      for (uint8_t k = 1; k < cnt; k++) {
-        if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-          hasJump = true; break;
-        }
-      }
-      if (hasJump) continue;
-
-      bool isClosed = (cnt >= 3 && abs(pts[off].u - pts[off + cnt - 1].u) <= 35 &&
-                                   abs(pts[off].v - pts[off + cnt - 1].v) <= 35);
-      for (uint8_t k = 0; k < cnt; k++) {
-        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, s_mapPolyX[k], s_mapPolyY[k]);
-      }
-      if (ft == FEAT_PARK || isClosed) {
-        uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
-        uint16_t bCol = (ft == FEAT_PARK) ? parkBorder : waterBorder;
-        mapFillPolygonAA(s_mapPolyX, s_mapPolyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb);
-        for (uint8_t k = 1; k < cnt; k++) {
-          mapRenderLineAA(s_mapPolyX[k - 1], s_mapPolyY[k - 1], s_mapPolyX[k], s_mapPolyY[k], bCol, 1, clipX1, clipY1, clipX2, clipY2, fb);
-        }
-      } else {
-        for (uint8_t k = 1; k < cnt; k++) {
-          mapRenderLineAA(s_mapPolyX[k - 1], s_mapPolyY[k - 1], s_mapPolyX[k], s_mapPolyY[k], waterFill, 3, clipX1, clipY1, clipX2, clipY2, fb);
-        }
-      }
-    }
-  }
-
-  // PASS 2: Road Casings (seamless junction outlines)
-  const int minorCasingW = 5, minorFillW = 3;
-  const int majorCasingW = 7, majorFillW = 5;
-  int rideRoadFillCount = 0;
-
-  for (int s = 0; s < MapTileCache::CACHE_SIZE; s++) {
-    if (!g_mapCache.tiles[s].loaded || !g_mapCache.tiles[s].features || !g_mapCache.tiles[s].points) continue;
-    int tx = g_mapCache.tiles[s].tileX;
-    int ty = g_mapCache.tiles[s].tileY;
-    if (abs(tx - centerTX) > 1 || abs(ty - centerTY) > 1) continue;
-
-    int tileDeltaX = (tx - centerTX) * 4096 - centerU;
-    int tileDeltaY = (ty - centerTY) * 4096 - centerV;
-
-    // Fast bounding box culling for the whole tile
-    if (tileDeltaX > maxDistU || tileDeltaX + 4096 < -maxDistU ||
-        tileDeltaY > maxDistU || tileDeltaY + 4096 < -maxDistU) continue;
-
-    MapFeatureRecord* feats = g_mapCache.tiles[s].features;
-    MapPoint12* pts = g_mapCache.tiles[s].points;
-    uint16_t featCount = g_mapCache.tiles[s].header.featureCount;
-
-    for (uint16_t f = 0; f < featCount; f++) {
-      uint8_t ft = feats[f].type;
-      if (ft != FEAT_MOTORWAY && ft != FEAT_PRIMARY && ft != FEAT_SECONDARY &&
-          ft != FEAT_RESIDENTIAL && ft != FEAT_CYCLEWAY) continue;
-      uint8_t cnt = feats[f].pointCount;
-      uint16_t off = feats[f].pointOffset;
-      if (cnt < 2) continue;
-
-      int p0X = tileDeltaX + pts[off].u;
-      int p0Y = tileDeltaY + pts[off].v;
-      int pEndX = tileDeltaX + pts[off + cnt - 1].u;
-      int pEndY = tileDeltaY + pts[off + cnt - 1].v;
-      if ((p0X > maxDistU && pEndX > maxDistU) || (p0X < -maxDistU && pEndX < -maxDistU) ||
-          (p0Y > maxDistU && pEndY > maxDistU) || (p0Y < -maxDistU && pEndY < -maxDistU)) continue;
-
-      bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
-      int wCasing = isMajor ? majorCasingW : minorCasingW;
-      int wFill   = isMajor ? majorFillW : minorFillW;
-
-      float sx0, sy0;
-      projectTilePointF(p0X, p0Y, sx0, sy0);
-      for (uint8_t k = 1; k < cnt; k++) {
-        if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-          projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx0, sy0);
-          continue;
-        }
-        float sx1, sy1;
-        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx1, sy1);
-        mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, wCasing, clipX1, clipY1, clipX2, clipY2, fb);
-        if (rideRoadFillCount < 384) {
-          s_sharedRoadFills[rideRoadFillCount++] = {sx0, sy0, sx1, sy1, (uint8_t)wFill};
-        }
-        sx0 = sx1;
-        sy0 = sy1;
-      }
-    }
-  }
-
-  // PASS 3: Road Inner Fills (Fast re-stroke from cached screen segments!)
-  for (int i = 0; i < rideRoadFillCount; i++) {
-    mapRenderLineAA(s_sharedRoadFills[i].x0, s_sharedRoadFills[i].y0,
-                    s_sharedRoadFills[i].x1, s_sharedRoadFills[i].y1,
-                    roadFill, s_sharedRoadFills[i].fillW, clipX1, clipY1, clipX2, clipY2, fb);
-  }
-
-  // Fast Lat/Lon to pixel projection helper (with dynamic map counter-rotation)
+  // Fast local-meter Lat/Lon to pixel projection helper (zero per-vertex trig)
   auto projectLatLonF = [&](double pLat, double pLon, float &outX, float &outY) {
-    int pTX, pTY;
-    float pfx, pfy;
-    MapTileCache::latLonToTile(pLat, pLon, pTX, pTY, pfx, pfy);
-    float dX = (float)((pTX - centerTX) * 4096) + pfx * 4096.0f - (float)centerU;
-    float dY = (float)((pTY - centerTY) * 4096) + pfy * 4096.0f - (float)centerV;
-    outX = (float)cardCenterX + dX * cosP + dY * sinP;
-    outY = (float)cardCenterY - dX * sinP + dY * cosP;
+    float unrotX = (float)((pLon - centerLon) * degLonToPx);
+    float unrotY = -(float)((pLat - centerLat) * degLatToPx);
+    outX = (float)cardCenterX + unrotX * cosA + unrotY * sinA;
+    outY = (float)cardCenterY - unrotX * sinA + unrotY * cosA;
   };
 
   const uint16_t stravaOrange = 0xFA40; // Vibrant Strava Orange (#FC5200)
@@ -2751,6 +2674,11 @@ static void drawMapScreen() {
     for (int i = 1; i < routeLen; i++) {
       float sx1, sy1;
       projectLatLonF(route[i].lat, route[i].lon, sx1, sy1);
+      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex);
+      if (!keepNode) {
+        float ddx = sx1 - sx0, ddy = sy1 - sy0;
+        if ((ddx * ddx + ddy * ddy) < 4.0f) continue;
+      }
       uint16_t segCol = (i <= nav.routeIndex) ? 0xFA40 : 0x05BF;
       mapRenderLineAA(sx0, sy0, sx1, sy1, segCol, 3, clipX1, clipY1, clipX2, clipY2, fb);
       sx0 = sx1;
@@ -2771,15 +2699,15 @@ static void drawMapScreen() {
       for (int i = 1; i < trackLen; i++) {
         float tx1, ty1;
         projectLatLonF(track[i].lat, track[i].lon, tx1, ty1);
-        if (fabsf(tx1 - tx0) >= 1.5f || fabsf(ty1 - ty0) >= 1.5f || i == trackLen - 1) {
+        if (fabsf(tx1 - tx0) >= 2.0f || fabsf(ty1 - ty0) >= 2.0f || i == trackLen - 1) {
           mapRenderLineAA(tx0, ty0, tx1, ty1, stravaOrange, 3, clipX1, clipY1, clipX2, clipY2, fb);
           tx0 = tx1;
           ty0 = ty1;
         }
       }
-      if (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0) {
+      if (hasGpsCenter) {
         float cx1, cy1;
-        projectLatLonF(ride.lat, ride.lon, cx1, cy1);
+        projectLatLonF(centerLat, centerLon, cx1, cy1);
         mapRenderLineAA(tx0, ty0, cx1, cy1, stravaOrange, 3, clipX1, clipY1, clipX2, clipY2, fb);
       }
     }
@@ -3014,58 +2942,145 @@ static void handleRoot() {
   server.sendContent_P(SVG_DOWNLOAD);
   server.sendContent_P(PSTR(" Export Activities (.FIT / .GPX)</a></div>"));
 
-  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
-  server.sendContent_P(SVG_CLOCK);
-  server.sendContent_P(PSTR(" Clock &amp; Time Sync</div><p class='mut' id='clockMsg'>Tap to sync phone time to RTC.</p>"
-    "<button class='btn btn-full btn-ghost' onclick='syncClock()'>Sync Time Now</button></div>"));
+  // 1. Navigation & Route Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
+  server.sendContent_P(SVG_PIN);
+  server.sendContent_P(PSTR("<span>Navigation &amp; Route</span></div><span class='status-tag' id='navTag'>Ready</span></div>"
+    "<label class='lbl'>Google Maps Link or Coordinates</label>"
+    "<input id='navIn' placeholder='Paste Maps link or lat, lon' oninput='previewNav()'>"
+    "<p class='mut' id='navMsg'>Paste a Google Maps share URL or lat, lon.</p>"
+    "<button class='btn btn-full btn-orange' onclick='goNav()'>"));
+  server.sendContent_P(SVG_NAV);
+  server.sendContent_P(PSTR(" Navigate</button><div class='sep'></div>"
+    "<input type='file' id='route' accept='.json,application/json' hidden onchange=\"rfLbl.textContent=this.files[0]?this.files[0].name:'Choose Route JSON...'\">"
+    "<label for='route' class='btn btn-full btn-ghost' style='margin-bottom:8px'>"));
+  server.sendContent_P(SVG_ROUTE);
+  server.sendContent_P(PSTR(" <span id='rfLbl'>Choose Route JSON...</span></label>"
+    "<button class='btn btn-full btn-ghost' onclick='upload()'>"));
+  server.sendContent_P(SVG_UPLOAD);
+  server.sendContent_P(PSTR(" Upload Route JSON</button>"
+    "<div class='actions' style='margin-top:8px'><a class='btn btn-ghost' href='/export'>"));
+  server.sendContent_P(SVG_ROUTE);
+  server.sendContent_P(PSTR(" Live GPX</a><a class='btn btn-ghost' href='/log'>"));
+  server.sendContent_P(SVG_DOWNLOAD);
+  server.sendContent_P(PSTR(" Ride CSV</a></div></div>"));
 
-  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
-  server.sendContent_P(SVG_TUNE);
-  server.sendContent_P(PSTR(" Display &amp; Quick Controls</div><div class='actions' style='margin-bottom:8px'>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:0})\">Dash</button>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:1})\">Map</button>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{screen:2})\">Metrics</button>"
-    "</div><div class='actions'>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{dark:false})\">Light</button>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{dark:true})\">Dark</button>"
-    "<button class='btn btn-ghost' onclick=\"post('/ui',{quick:true})\">Drawer</button></div></div>"));
+  // 2. Strava Auth Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
+  server.sendContent_P(SVG_STRAVA);
+  server.sendContent_P(PSTR("<span>Strava Auth</span></div><span class='status-tag' id='strTag'>--</span></div>"
+    "<label class='lbl'>Client ID</label><input id='strId' placeholder='e.g. 123456' autocomplete='off'>"
+    "<label class='lbl'>Client Secret</label><input id='strSec' type='password' placeholder='Enter Client Secret' autocomplete='off'>"
+    "<label class='lbl'>Refresh Token</label><input id='strTok' type='password' placeholder='Enter Refresh Token' autocomplete='off'>"
+    "<label class='chk'><span>Auto-Sync Activity on Save</span><input type='checkbox' id='strAuto'></label>"
+    "<p class='mut' id='strMsg'>OAuth token refreshes automatically on upload.</p>"
+    "<button class='btn btn-full btn-orange' onclick='saveStrava()'>"));
+  server.sendContent_P(SVG_SAVE);
+  server.sendContent_P(PSTR(" Save Strava Auth</button></div>"));
 
-  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
+  // 3. GPS Assist (AssistNow) Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
+  server.sendContent_P(SVG_SAT);
+  server.sendContent_P(PSTR("<span>GPS Assist</span></div><span class='status-tag' id='astTag'>--</span></div>"
+    "<label class='lbl'>Thingstream ZTP Token</label><input id='ztpTok' placeholder='UUID from portal.thingstream.io' autocomplete='off'>"
+    "<label class='lbl'>Chipcode (Optional &mdash; Auto via ZTP)</label><input id='ztpCc' placeholder='Leave blank for auto ZTP' autocomplete='off'>"
+    "<label class='lbl'>Orbit Horizon</label><div class='seg'>"
+    "<button type='button' class='btn btn-ghost' id='hd1' onclick='setHor(1)'>1 Day</button>"
+    "<button type='button' class='btn btn-ghost' id='hd3' onclick='setHor(3)'>3 Days</button>"
+    "<button type='button' class='btn btn-ghost' id='hd7' onclick='setHor(7)'>7 Days</button></div>"
+    "<label class='chk'><span>Auto-Sync on Wi-Fi</span><input type='checkbox' id='astAuto'></label>"
+    "<p class='mut' id='astMsg'>7-day offline satellite orbits for instant GPS lock.</p>"
+    "<div class='actions'><button class='btn btn-blue' onclick='saveAssist(false)'>"));
+  server.sendContent_P(SVG_SAVE);
+  server.sendContent_P(PSTR(" Save Token</button><button class='btn btn-ghost' onclick='saveAssist(true)'>"));
+  server.sendContent_P(SVG_SYNC);
+  server.sendContent_P(PSTR(" Sync Orbits</button></div></div>"));
+
+  // 4. BLE Sensors Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
   server.sendContent_P(SVG_BT);
-  server.sendContent_P(PSTR(" BLE Sensors</div><p class='mut' id='bleMsg'>Heart rate, cadence, and power meters.</p>"
-    "<button class='btn btn-full btn-blue' onclick=\"bleAction('scan')\">Scan for BLE Sensors</button>"
+  server.sendContent_P(PSTR("<span>BLE Sensors</span></div><span class='status-tag' id='bleTag'>Ready</span></div>"
+    "<p class='mut' id='bleMsg'>Heart rate, cadence, and power meters.</p>"
+    "<button class='btn btn-full btn-blue' onclick=\"bleAction('scan')\">"));
+  server.sendContent_P(SVG_BT);
+  server.sendContent_P(PSTR(" Scan for BLE Sensors</button>"
     "<div id='bleList' style='margin-top:8px'></div></div>"));
 
-  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
-  server.sendContent_P(SVG_PIN);
-  server.sendContent_P(PSTR(" Navigation &amp; Route</div>"
-    "<input id='coord' placeholder='Destination: lat, lon'>"
-    "<button class='btn btn-full btn-ghost' onclick='nav()'>Set Destination</button>"
-    "<div style='height:10px'></div><input type='file' id='route'>"
-    "<button class='btn btn-full btn-ghost' onclick='upload()'>Upload Route JSON</button>"
-    "<div class='actions' style='margin-top:10px'>"
-    "<a class='btn btn-ghost' href='/export'>Live GPX</a>"
-    "<a class='btn btn-ghost' href='/log'>Ride CSV</a></div></div>"));
+  // 5. Clock & Time Sync Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
+  server.sendContent_P(SVG_CLOCK);
+  server.sendContent_P(PSTR("<span>Clock &amp; Time Sync</span></div></div>"
+    "<p class='mut' id='clockMsg'>Syncs your phone clock to device RTC.</p>"
+    "<button class='btn btn-full btn-ghost' onclick='syncClock()'>"));
+  server.sendContent_P(SVG_SYNC);
+  server.sendContent_P(PSTR(" Sync Time Now</button></div>"));
 
-  server.sendContent_P(PSTR("<div class='card'><div class='card-h'>"));
-  server.sendContent_P(SVG_MAP);
-  server.sendContent_P(PSTR(" Device Configuration</div>"
+  // 6. Bike & Rider Config Card
+  server.sendContent_P(PSTR("<div class='card'><div class='card-h'><div class='card-ht'>"));
+  server.sendContent_P(SVG_TUNE);
+  server.sendContent_P(PSTR("<span>Bike &amp; Rider Config</span></div></div>"
     "<textarea id='conf' rows='3'>{\"gearRatio\":2.94,\"wheelCircumM\":2.096,\"mass\":75,\"targetDistanceKm\":50,\"vo2maxManual\":0}</textarea>"
-    "<button class='btn btn-full btn-ghost' onclick='post(\"/config\",JSON.parse(conf.value))'>Save Config</button></div>"
+    "<button class='btn btn-full btn-ghost' onclick='saveCfg()'>"));
+  server.sendContent_P(SVG_SAVE);
+  server.sendContent_P(PSTR(" Save Config</button></div>"
     "<pre id='out'>Loading telemetry...</pre></div>"));
 
+  // Dynamic button SVG templates + Portal Script
   server.sendContent_P(PSTR("<script>"
+    "const IC_CHK=\"<svg class='ico' viewBox='0 -960 960 960' fill='currentColor'><path d='m378-332 363-363q9-9 21-9t22 9q9 9 9 21t-9 22L399-267q-9 9-21 9t-21-9L175-449q-9-9-9-21t9-22q9-9 22-9t21 9l160 160Z'/></svg>\";"
+    "const IC_DEL=\"<svg class='ico' viewBox='0 -960 960 960' fill='currentColor'><path d='M280-120q-33 0-56.5-23.5T200-200v-520q-17 0-28.5-11.5T160-760q0-17 11.5-28.5T200-800h160q0-17 11.5-28.5T400-840h160q17 0 28.5 11.5T600-800h160q17 0 28.5 11.5T800-760q0 17-11.5 28.5T760-720v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360Z'/></svg>\";"
+    "let astDays=7;"
+    "function setHor(d){astDays=d;[1,3,7].forEach(x=>{let b=document.getElementById('hd'+x);if(b)b.className='btn '+(x===d?'btn-sel':'btn-ghost')});}"
+    "function parseMapsText(s){if(!s)return null;s=decodeURIComponent(s.trim());"
+    "let m=s.match(/!3d([-+]?\\d+(?:\\.\\d+)?)!4d([-+]?\\d+(?:\\.\\d+)?)/)||"
+    "s.match(/@([-+]?\\d+(?:\\.\\d+)?),\\s*([-+]?\\d+(?:\\.\\d+)?)/)||"
+    "s.match(/[?&](?:q|ll|query|destination|center)=([-+]?\\d+(?:\\.\\d+)?)[,+ ]+([-+]?\\d+(?:\\.\\d+)?)/)||"
+    "s.match(/\\/search\\/([-+]?\\d+(?:\\.\\d+)?)[,+ ]+([-+]?\\d+(?:\\.\\d+)?)/)||"
+    "s.match(/geo:([-+]?\\d+(?:\\.\\d+)?),\\s*([-+]?\\d+(?:\\.\\d+)?)/)||"
+    "s.match(/^\\s*([-+]?\\d+(?:\\.\\d+)?)[,\\s]+([-+]?\\d+(?:\\.\\d+)?)\\s*$/);"
+    "if(!m)return null;let la=parseFloat(m[1]),lo=parseFloat(m[2]);"
+    "if(!Number.isFinite(la)||!Number.isFinite(lo)||Math.abs(la)>90||Math.abs(lo)>180||(la===0&&lo===0))return null;"
+    "return{lat:la,lon:lo};}"
+    "function previewNav(){let v=navIn.value.trim(),p=parseMapsText(v);"
+    "if(p){navMsg.textContent='Coords: '+p.lat.toFixed(6)+', '+p.lon.toFixed(6);navTag.textContent='Decoded';navTag.className='status-tag tag-ok';}"
+    "else if(/maps\\.app\\.goo\\.gl|goo\\.gl\\/maps|g\\.co\\//i.test(v)){navMsg.textContent='Short link detected — device will resolve on Navigate';navTag.textContent='Short URL';navTag.className='status-tag tag-warn';}"
+    "else{navMsg.textContent='Paste a Google Maps share URL or lat, lon.';navTag.textContent='Ready';navTag.className='status-tag';}}"
+    "async function goNav(){let v=navIn.value.trim();if(!v){navMsg.textContent='Enter link or lat, lon first.';return;}"
+    "let p=parseMapsText(v);navMsg.textContent=p?'Launching Maps...':'Resolving Maps link...';"
+    "let payload=p?{lat:p.lat,lon:p.lon,openMaps:true}:{url:v,openMaps:true};"
+    "try{let r=await fetch('/nav',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});"
+    "let tx=await r.text();try{let j=JSON.parse(tx);navMsg.textContent='Navigating to '+Number(j.lat).toFixed(5)+', '+Number(j.lon).toFixed(5)+' ('+j.status+')';navTag.textContent='Active';navTag.className='status-tag tag-ok';}catch(_){navMsg.textContent=tx;}}catch(e){navMsg.textContent='Navigation request failed.'}}"
+    "async function loadStrava(){try{let d=await(await fetch('/strava-auth')).json();"
+    "strId.value=d.clientId||'';"
+    "strSec.placeholder=d.secretSet?'Saved (leave blank to keep)':'Enter Client Secret';"
+    "strTok.placeholder=d.refreshSet?'Saved (leave blank to keep)':'Enter Refresh Token';"
+    "strAuto.checked=!!d.autoSync;"
+    "strTag.textContent=d.configured?'Configured':'Not Set';strTag.className='status-tag '+(d.configured?'tag-ok':'tag-warn');}catch(e){}}"
+    "async function saveStrava(){let body={clientId:strId.value.trim(),autoSync:strAuto.checked};"
+    "if(strSec.value.trim())body.clientSecret=strSec.value.trim();"
+    "if(strTok.value.trim())body.refreshToken=strTok.value.trim();"
+    "try{let r=await fetch('/strava-auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
+    "strMsg.textContent=await r.text();strSec.value='';strTok.value='';loadStrava();}catch(e){strMsg.textContent='Save failed.';}}"
+    "async function loadAssist(){try{let d=await(await fetch('/assist')).json();"
+    "ztpTok.value=d.ztpToken||'';ztpCc.value=d.chipcode||'';astAuto.checked=!!d.autoSync;"
+    "setHor(d.orbitDays||7);"
+    "astTag.textContent=(d.downloads||0)+'/'+(d.maxDownloads||300);"
+    "astTag.className='status-tag '+(d.hasCache||d.provisioned?'tag-ok':(d.configured?'tag-warn':''));"
+    "if(d.status)astMsg.textContent=d.status;}catch(e){}}"
+    "async function saveAssist(syncNow){let body={ztpToken:ztpTok.value.trim(),chipcode:ztpCc.value.trim(),orbitDays:astDays,autoSync:astAuto.checked,action:syncNow?'sync':'save'};"
+    "try{let r=await fetch('/assist',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
+    "astMsg.textContent=await r.text();setTimeout(loadAssist,600);}catch(e){astMsg.textContent='Assist request failed.';}}"
     "async function syncClock(){try{let r=await fetch('/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})});clockMsg.textContent=await r.text()}catch(e){clockMsg.textContent='Sync failed.'}}syncClock();"
     "async function bleAction(a,i=-1){let r=await fetch('/ble',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a,index:i})});bleMsg.textContent=await r.text()}"
     "async function bleRefresh(){try{let d=await(await fetch('/ble')).json();bleList.replaceChildren();"
-    "let p=document.createElement('p');p.className='mut';p.textContent=d.ready?(d.busy?'Scanning BLE...':'Bluetooth ready'):'BLE offline';bleList.append(p);"
-    "for(let x of (d.found||[])){let b=document.createElement('button');b.className='btn btn-full btn-ghost';b.style.marginBottom='6px';b.textContent='Connect '+x.name;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}"
-    "for(let x of (d.saved||[])){if(!x.address)continue;let row=document.createElement('div');row.className='actions';row.style.marginBottom='6px';"
-    "let lbl=document.createElement('span');lbl.className='mut';lbl.textContent=x.name+' ('+(x.connected?'Connected':x.status)+')';"
-    "let b=document.createElement('button');b.className='btn btn-ghost';b.textContent='Forget';b.onclick=()=>bleAction('forget',x.slot);row.append(lbl,b);bleList.append(row)}}catch(e){}}"
-    "setInterval(bleRefresh,2500);bleRefresh();"
+    "bleTag.textContent=d.ready?(d.busy?'Scanning':'Ready'):'Offline';bleTag.className='status-tag '+(d.ready?'tag-ok':'tag-warn');"
+    "for(let x of (d.found||[])){let b=document.createElement('button');b.className='btn btn-full btn-ghost';b.style.marginBottom='6px';b.innerHTML=IC_CHK+' Connect '+x.name;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}"
+    "for(let x of (d.saved||[])){if(!x.address)continue;let row=document.createElement('div');row.className='actions';row.style.marginBottom='6px';row.style.alignItems='center';"
+    "let lbl=document.createElement('span');lbl.className='mut';lbl.style.flex='1';lbl.textContent=x.name+' ('+(x.connected?'Connected':x.status)+')';"
+    "let b=document.createElement('button');b.className='btn btn-ghost';b.style.flex='0 0 auto';b.innerHTML=IC_DEL+' Forget';b.onclick=()=>bleAction('forget',x.slot);row.append(lbl,b);bleList.append(row)}}catch(e){}}"
+    "setInterval(bleRefresh,2500);bleRefresh();loadStrava();loadAssist();"
     "async function post(p,d){let r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)});out.textContent=await r.text()}"
-    "function nav(){let a=coord.value.split(',').map(Number);if(a.length===2&&a.every(Number.isFinite))post('/nav',{lat:a[0],lon:a[1]})}"
+    "async function saveCfg(){try{await post('/config',JSON.parse(conf.value));}catch(e){out.textContent='Invalid JSON config';}}"
     "async function upload(){if(route.files[0])post('/upload',JSON.parse(await route.files[0].text()))}"
     "setInterval(async()=>{try{let j=await(await fetch('/status')).json();stSpd.textContent=(j.speedKmh||0).toFixed(1)+' km/h';stSat.textContent=j.gpsFixed?'FIX':'WAIT';stBat.textContent=(j.batteryPercent!==null&&j.batteryPercent!==undefined)?j.batteryPercent+'%':'--';out.textContent=JSON.stringify(j,null,2)}catch(e){}},2000);"
     "</script></body></html>"));
@@ -3207,10 +3222,14 @@ static void handleActivitiesPage() {
       server.sendContent(" Download .FIT</a>");
     }
     if (entries[i].hasGpx) {
-      server.sendContent("<a class='btn btn-blue' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".gpx") + "'>.GPX</a>");
+      server.sendContent("<a class='btn btn-blue' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".gpx") + "'>");
+      server.sendContent_P(SVG_DOWNLOAD);
+      server.sendContent(" .GPX</a>");
     }
     if (entries[i].hasCsv) {
-      server.sendContent("<a class='btn btn-ghost' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".csv") + "'>.CSV</a>");
+      server.sendContent("<a class='btn btn-ghost' href='/download?path=" + urlEncodeParam("/activities/" + entries[i].base + ".csv") + "'>");
+      server.sendContent_P(SVG_DOWNLOAD);
+      server.sendContent(" .CSV</a>");
     }
     server.sendContent("</div></div>");
   }
@@ -3314,26 +3333,300 @@ static void handleStatus() {
   server.send(200, "application/json", out);
 }
 
+static bool extractPairAfterPrefix(const String& s, int startIdx, double& outLat, double& outLon, char sep1 = ',', const char* sep2Prefix = nullptr) {
+  auto parseDoubleAt = [&](int idx, int& nextIdx, double& val) -> bool {
+    while (idx < (int)s.length() && (s[idx] == ' ' || s[idx] == '+')) idx++;
+    int b = idx;
+    if (idx < (int)s.length() && (s[idx] == '-' || s[idx] == '+')) idx++;
+    bool hasDigit = false, hasDot = false;
+    while (idx < (int)s.length()) {
+      char c = s[idx];
+      if (isdigit((unsigned char)c)) { hasDigit = true; idx++; }
+      else if (c == '.' && !hasDot) { hasDot = true; idx++; }
+      else break;
+    }
+    if (!hasDigit) return false;
+    val = s.substring(b, idx).toDouble();
+    nextIdx = idx;
+    return isfinite(val);
+  };
+  int pos1 = 0;
+  double lat = 0.0, lon = 0.0;
+  if (!parseDoubleAt(startIdx, pos1, lat)) return false;
+  int pos2 = pos1;
+  if (sep2Prefix) {
+    if (!s.substring(pos1).startsWith(sep2Prefix)) return false;
+    pos2 = pos1 + (int)strlen(sep2Prefix);
+  } else {
+    while (pos2 < (int)s.length() && (s[pos2] == ' ' || s[pos2] == '+')) pos2++;
+    if (pos2 >= (int)s.length() || (s[pos2] != sep1 && s[pos2] != ' ')) return false;
+    if (s[pos2] == sep1) pos2++;
+  }
+  int pos3 = 0;
+  if (!parseDoubleAt(pos2, pos3, lon)) return false;
+  if (fabs(lat) > 90.0 || fabs(lon) > 180.0 || (lat == 0.0 && lon == 0.0)) return false;
+  outLat = lat;
+  outLon = lon;
+  return true;
+}
+
+static bool extractLatLonFromText(String raw, double& outLat, double& outLon, bool allowPlainAtZero = true) {
+  raw.trim();
+  raw.replace("&amp;", "&");
+  raw.replace("%2C", ",");
+  raw.replace("%2c", ",");
+  raw.replace("%20", " ");
+  raw.replace("%2B", "+");
+  raw.replace("%2b", "+");
+  raw.replace("%3D", "=");
+  raw.replace("%26", "&");
+  // 1. Place pin markers !3dLAT!4dLON
+  int idx = raw.lastIndexOf("!3d");
+  if (idx >= 0 && extractPairAfterPrefix(raw, idx + 3, outLat, outLon, '!', "!4d")) return true;
+  // 2. Viewport / Pin @LAT,LON (scan all '@' in case HTML has '@font' first)
+  int atPos = 0;
+  while ((atPos = raw.indexOf('@', atPos)) >= 0) {
+    if (extractPairAfterPrefix(raw, atPos + 1, outLat, outLon, ',')) return true;
+    atPos++;
+  }
+  // 3. Query / staticmap parameters
+  const char* const keys[] = {"?q=", "&q=", "?ll=", "&ll=", "query=", "destination=", "center=", "markers=", "/search/", "geo:"};
+  for (const char* k : keys) {
+    int p = 0;
+    while ((p = raw.indexOf(k, p)) >= 0) {
+      if (extractPairAfterPrefix(raw, p + (int)strlen(k), outLat, outLon, ',')) return true;
+      p += (int)strlen(k);
+    }
+  }
+  // 4. Plain lat, lon
+  return allowPlainAtZero && extractPairAfterPrefix(raw, 0, outLat, outLon, ',');
+}
+
+class NavCoordSink : public Stream {
+public:
+  bool allowPreviewCapture = true;
+  bool found = false;
+  bool hasFallback = false;
+  double lat = 0.0, lon = 0.0;
+  double fbLat = 0.0, fbLon = 0.0;
+  String previewUrl;
+  size_t totalRead = 0;
+  String window;
+  explicit NavCoordSink(bool capturePreview = true) : allowPreviewCapture(capturePreview) {
+    window.reserve(2600);
+  }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  size_t write(uint8_t b) override { return write(&b, 1); }
+  size_t write(const uint8_t* buf, size_t len) override {
+    if (!buf || len == 0 || found || totalRead >= 65536) return 0;
+    size_t take = min(len, (size_t)(65536 - totalRead));
+    totalRead += take;
+    if (window.length() > 2200) window.remove(0, window.length() - 512);
+    size_t prevLen = window.length();
+    if (window.reserve(prevLen + take + 1)) {
+      for (size_t i = 0; i < take; i++) window += (char)buf[i];
+    }
+    if (allowPreviewCapture && previewUrl.length() == 0) {
+      int pIdx = window.indexOf("/maps/preview/place?");
+      if (pIdx >= 0) {
+        int qEnd = window.indexOf('"', pIdx);
+        if (qEnd > pIdx) {
+          previewUrl = window.substring(pIdx, qEnd);
+          previewUrl.replace("&amp;", "&");
+          return 0; // Follow preview JSON immediately instead of generic staticmap viewport
+        }
+        return take; // Wait for closing quote of preload URL
+      }
+    }
+    if (extractLatLonFromText(window, lat, lon, false)) {
+      if (!allowPreviewCapture) {
+        found = true;
+        return 0;
+      }
+      hasFallback = true;
+      fbLat = lat;
+      fbLon = lon;
+      if (totalRead >= 8192) {
+        found = true;
+        return 0;
+      }
+    }
+    return take;
+  }
+};
+
+static bool expandMapsShortLink(const String& startUrl, double& outLat, double& outLon, int& outHttpCode) {
+  outHttpCode = 0;
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  // Enforce public DNS (8.8.8.8 with secondary fallback) if current DNS returns dead/poisoned ISP IP (e.g. 49.44.x.x)
+  IPAddress curIp;
+  if (!WiFi.hostByName("maps.app.goo.gl", curIp) || (curIp[0] == 49 && curIp[1] == 44)) {
+    AsyncNavRouting::instance().ensurePublicDns();
+  }
+
+  bool haveCoords = false;
+  bool allowPreview = true;
+  double fbLat = 0.0, fbLon = 0.0;
+  bool hasFallback = false;
+  String curUrl = startUrl;
+  bool dnsRetried = false;
+  for (int hop = 0; hop < 7 && !haveCoords; hop++) {
+    // Normalize URLs like "https://maps.google.com?q=..." missing a path '/' before '?' (ESP32 HTTPClient needs '/')
+    int sch = curUrl.indexOf("://");
+    if (sch > 0) {
+      int authStart = sch + 3;
+      int sl = curUrl.indexOf('/', authStart);
+      int qm = curUrl.indexOf('?', authStart);
+      if (qm >= 0 && (sl < 0 || qm < sl)) {
+        curUrl = curUrl.substring(0, qm) + "/" + curUrl.substring(qm);
+      }
+    }
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(10);
+    HTTPClient http;
+    http.setTimeout(10000);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.setUserAgent("curl/8.5.0");
+    http.addHeader("Accept-Encoding", "identity");
+    const char* hdrKeys[] = {"Location", "location"};
+    http.collectHeaders(hdrKeys, 2);
+    if (!http.begin(client, curUrl)) { outHttpCode = -1; break; }
+    int code = http.GET();
+    outHttpCode = code;
+    Serial.printf("[NAV] hop=%d code=%d url=%s\n", hop, code, curUrl.c_str());
+    if (code < 0 && !dnsRetried) {
+      dnsRetried = true;
+      http.end();
+      AsyncNavRouting::instance().ensurePublicDns();
+      hop--;
+      continue;
+    }
+    String loc = http.header("Location");
+    if (!loc.length()) loc = http.header("location");
+    if (loc.length() > 0) {
+      Serial.printf("[NAV] redirect -> %s\n", loc.c_str());
+      if (loc.startsWith("/")) loc = "https://www.google.com" + loc;
+      haveCoords = extractLatLonFromText(loc, outLat, outLon, false);
+      curUrl = loc;
+      http.end();
+      continue;
+    }
+    if (code == 200) {
+      NavCoordSink sink(allowPreview);
+      http.writeToStream(&sink);
+      http.end();
+      if (sink.hasFallback && !hasFallback) {
+        hasFallback = true;
+        fbLat = sink.fbLat;
+        fbLon = sink.fbLon;
+      }
+      if (sink.previewUrl.length() > 0 && allowPreview) {
+        Serial.printf("[NAV] following preview place (%u bytes scanned)\n", (unsigned)sink.totalRead);
+        curUrl = "https://www.google.com" + sink.previewUrl;
+        allowPreview = false;
+        continue;
+      }
+      if (sink.found) {
+        outLat = sink.lat;
+        outLon = sink.lon;
+        haveCoords = true;
+      } else if (hasFallback) {
+        outLat = fbLat;
+        outLon = fbLon;
+        haveCoords = true;
+      }
+      Serial.printf("[NAV] body scanned=%u found=%d (%.6f,%.6f)\n",
+                    (unsigned)sink.totalRead, (int)haveCoords, outLat, outLon);
+      break;
+    }
+    http.end();
+    break;
+  }
+
+  if (!haveCoords && hasFallback) {
+    outLat = fbLat;
+    outLon = fbLon;
+    haveCoords = true;
+  }
+  return haveCoords;
+}
+
 static void handleNavSet() {
   if (!server.hasArg("plain")) { server.send(400, "text/plain", "No body"); return; }
   JsonDocument doc;
   if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "text/plain", "Bad JSON"); return; }
-  if(!doc["lat"].is<double>()||!doc["lon"].is<double>()||fabs(doc["lat"].as<double>())>90||fabs(doc["lon"].as<double>())>180){server.send(400,"text/plain","Latitude -90..90, longitude -180..180 required");return;}
-  float dLat = doc["lat"] | 0.0f;
-  float dLon = doc["lon"] | 0.0f;
+
+  double rawLat = 0.0, rawLon = 0.0;
+  bool haveCoords = false;
+  int lastHttpCode = 0;
+  if (doc["lat"].is<double>() && doc["lon"].is<double>()) {
+    rawLat = doc["lat"].as<double>();
+    rawLon = doc["lon"].as<double>();
+    haveCoords = isfinite(rawLat) && isfinite(rawLon) && fabs(rawLat) <= 90.0 && fabs(rawLon) <= 180.0 && (rawLat != 0.0 || rawLon != 0.0);
+  }
+  if (!haveCoords && doc["url"].is<const char*>()) {
+    String urlStr = String(doc["url"].as<const char*>());
+    urlStr.trim();
+    haveCoords = extractLatLonFromText(urlStr, rawLat, rawLon);
+    if (!haveCoords && (urlStr.indexOf("maps.app.goo.gl") >= 0 || urlStr.indexOf("goo.gl/maps") >= 0 || urlStr.indexOf("g.co/") >= 0)) {
+      if (WiFi.status() == WL_CONNECTED) {
+        haveCoords = expandMapsShortLink(urlStr, rawLat, rawLon, lastHttpCode);
+      } else {
+        server.send(400, "text/plain", "Connect device to Wi-Fi to expand short Maps link, or paste full Maps URL / lat, lon");
+        return;
+      }
+    }
+  }
+  if (!haveCoords) {
+    String err = "Failed to decode Maps link (HTTP " + String(lastHttpCode) + ")";
+    server.send(400, "text/plain", err);
+    return;
+  }
+
+  float dLat = (float)rawLat;
+  float dLon = (float)rawLon;
   nav.destLat        = dLat;
   nav.destLon        = dLon;
   nav.hasDestination = true;
   nav.remainDistKm   = haversineKm(ride.lat, ride.lon, nav.destLat, nav.destLon);
   nav.bearingDeg     = bearingTo(ride.lat, ride.lon, nav.destLat, nav.destLon);
 
+  mapDestLat         = rawLat;
+  mapDestLon         = rawLon;
+  mapHasDest         = true;
+  mapViewerLat       = rawLat;
+  mapViewerLon       = rawLon;
+  mapViewerZoom      = 3;
+  mapAutoFollow      = false;
+  mapSelfLocOpen     = false;
+  mapOptionsOpen     = false;
+  g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 16);
+
+  bool openMaps = doc["openMaps"] | true;
+  if (openMaps) {
+    if (screenBlanked) wakeScreenFromSleep("web_nav");
+    screenLocked = false;
+    shutdownDialog = false;
+    gpsWaiting = false;
+    gpsRadarInspector = false;
+    quickOpen = false;
+    quickDetail = 0;
+    welcomeOpen = true;
+    homePage = HOME_MAPS;
+  }
+  uiRevision++;
+
   bool requestRouting = doc["route"] | doc["autoRoute"] | true;
   if (requestRouting) {
     AsyncNavRouting::instance().requestRoute(dLat, dLon);
-    server.send(200, "application/json", "{\"status\":\"routing_queued\",\"lat\":" + String(dLat, 6) + ",\"lon\":" + String(dLon, 6) + "}");
+    String resp = "{\"status\":\"routing_queued\",\"lat\":" + String(dLat, 6) + ",\"lon\":" + String(dLon, 6) + "}";
+    server.send(200, "application/json", resp);
   } else {
-    uiRevision++;
-    server.send(200, "text/plain", "Destination set");
+    server.send(200, "application/json", "{\"status\":\"destination_set\",\"lat\":" + String(dLat, 6) + ",\"lon\":" + String(dLon, 6) + "}");
   }
 }
 
@@ -3446,13 +3739,21 @@ void setup() {
   analogSetPinAttenuation(BAT_ADC_PIN, ADC_11db);
   updateBattery(true);
 
-  // 2. Initialize PSRAM FIRST so 8MB external RAM is active for framebuffer
+  // 2. Initialize PSRAM FIRST so 8MB external RAM is active for framebuffer and large buffers
   psramInit();
   if (psramFound()) {
     track = (TrackPoint*)ps_malloc(MAX_TRACK * sizeof(TrackPoint));
     if (track) memset(track, 0, MAX_TRACK * sizeof(TrackPoint));
+    route = (RoutePoint*)ps_malloc(MAX_ROUTE * sizeof(RoutePoint));
+    if (route) memset(route, 0, MAX_ROUTE * sizeof(RoutePoint));
+    preview = (ArchivePoint*)ps_malloc(MAX_ROUTE * sizeof(ArchivePoint));
+    if (preview) memset(preview, 0, MAX_ROUTE * sizeof(ArchivePoint));
+    s_sharedRoadFills = (MapProjectedSeg*)ps_malloc(1024 * sizeof(MapProjectedSeg));
   } else {
     track = (TrackPoint*)malloc(1024 * sizeof(TrackPoint));
+    route = (RoutePoint*)malloc(MAX_ROUTE * sizeof(RoutePoint));
+    preview = (ArchivePoint*)malloc(MAX_ROUTE * sizeof(ArchivePoint));
+    s_sharedRoadFills = (MapProjectedSeg*)malloc(1024 * sizeof(MapProjectedSeg));
   }
 
   if(prefs.begin("cyclo", true)){
@@ -3501,7 +3802,7 @@ void setup() {
   }
   gpsSerial.setRxBufferSize(4096);
   gpsSerial.begin(115200, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-  geprcGps.configure(gpsSerial, (sportMode == SPORT_WALK) ? 3 : 0, 500);
+  geprcGps.configure(gpsSerial, (sportMode == SPORT_WALK) ? 3 : 0, 2000);
 
   server.on("/compass", HTTP_POST, [](){
     JsonDocument d; if(deserializeJson(d, server.arg("plain"))){ server.send(400, "text/plain", "Invalid JSON"); return; }
@@ -3597,6 +3898,7 @@ void setup() {
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
   userBaroOffsetPa     = prefs.getFloat("baroOffPa", 0.0f);
+  userBaroOffsetValid  = prefs.getBool("baroOffOk", fabsf(userBaroOffsetPa) > 0.1f);
   if (dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
     Serial.printf("Restored sea level pressure baseline from NVS: %.1f Pa (calibrated=%d, userCal=%d, offset=%.1f)\n",
                   dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated, userBaroOffsetPa);
@@ -3604,6 +3906,7 @@ void setup() {
   prefs.end();
 
   AssistNowService::instance().begin();
+  StravaSyncService::instance().begin();
 
   // 7. Start Wi-Fi AP & Web Server
   WiFi.mode(WIFI_AP);
@@ -3633,6 +3936,105 @@ void setup() {
   });
   server.on("/status", HTTP_GET,  handleStatus);
   server.on("/nav",    HTTP_POST, handleNavSet);
+  server.on("/strava-auth", HTTP_GET, [](){
+    StravaSyncService& st = StravaSyncService::instance();
+    JsonDocument doc;
+    doc["configured"] = st.hasAuthConfig();
+    doc["clientId"]   = st.getClientId();
+    doc["secretSet"]  = st.getClientSecret().length() > 0;
+    doc["refreshSet"] = st.getRefreshToken().length() > 0;
+    doc["autoSync"]   = st.getAutoSync();
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+  server.on("/strava-auth", HTTP_POST, [](){
+    if (!server.hasArg("plain")) { server.send(400, "text/plain", "No body"); return; }
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "text/plain", "Invalid JSON"); return; }
+    StravaSyncService& st = StravaSyncService::instance();
+    if (doc["clear"] | false) {
+      st.setCredential(0, "");
+      st.setCredential(1, "");
+      st.setCredential(2, "");
+      uiRevision++;
+      server.send(200, "text/plain", "Strava Auth cleared");
+      return;
+    }
+    if (doc["clientId"].is<const char*>()) {
+      String v = String(doc["clientId"].as<const char*>()); v.trim();
+      st.setCredential(0, v);
+    }
+    if (doc["clientSecret"].is<const char*>()) {
+      String v = String(doc["clientSecret"].as<const char*>()); v.trim();
+      if (v.length() > 0) st.setCredential(1, v);
+    }
+    if (doc["refreshToken"].is<const char*>()) {
+      String v = String(doc["refreshToken"].as<const char*>()); v.trim();
+      if (v.length() > 0) st.setCredential(2, v);
+    }
+    if (doc["autoSync"].is<bool>()) {
+      st.setAutoSync(doc["autoSync"].as<bool>());
+    }
+    uiRevision++;
+    server.send(200, "text/plain", st.hasAuthConfig() ? "Strava Auth saved & ready" : "Saved (enter remaining fields)");
+  });
+  server.on("/assist", HTTP_GET, [](){
+    AssistNowService& svc = AssistNowService::instance();
+    JsonDocument doc;
+    doc["configured"]   = svc.isConfigured();
+    doc["provisioned"]  = svc.isProvisioned();
+    doc["ztpToken"]     = svc.getZtpToken();
+    doc["chipcode"]     = svc.getChipcode();
+    doc["orbitDays"]    = svc.getOrbitDays();
+    doc["autoSync"]     = svc.getAutoSync();
+    doc["downloads"]    = svc.getMonthlyDownloads();
+    doc["maxDownloads"] = 300;
+    doc["hasCache"]     = svc.hasCache();
+    doc["downloading"]  = svc.isDownloading();
+    doc["wifiConnected"] = (WiFi.status() == WL_CONNECTED);
+    doc["status"]       = svc.getUiStatusMsg();
+    String out; serializeJson(doc, out);
+    server.send(200, "application/json", out);
+  });
+  server.on("/assist", HTTP_POST, [](){
+    if (!server.hasArg("plain")) { server.send(400, "text/plain", "No body"); return; }
+    JsonDocument doc;
+    if (deserializeJson(doc, server.arg("plain"))) { server.send(400, "text/plain", "Invalid JSON"); return; }
+    AssistNowService& svc = AssistNowService::instance();
+    String action = doc["action"] | "save";
+    if (action == "clear") {
+      svc.clearCredentials();
+      uiRevision++;
+      server.send(200, "text/plain", "GPS Assist cleared");
+      return;
+    }
+    if (doc["ztpToken"].is<const char*>()) {
+      svc.setZtpToken(String(doc["ztpToken"].as<const char*>()));
+    }
+    if (doc["chipcode"].is<const char*>()) {
+      svc.setChipcode(String(doc["chipcode"].as<const char*>()));
+    }
+    if (doc["orbitDays"].is<int>()) {
+      int d = doc["orbitDays"].as<int>();
+      if (d == 1 || d == 3 || d == 7) svc.setOrbitDays((uint8_t)d);
+    }
+    if (doc["autoSync"].is<bool>()) {
+      svc.setAutoSync(doc["autoSync"].as<bool>());
+    }
+    uiRevision++;
+    if (action == "sync") {
+      if (!svc.isConfigured()) {
+        server.send(400, "text/plain", "Enter ZTP Token first");
+      } else if (WiFi.status() != WL_CONNECTED) {
+        server.send(200, "text/plain", "Token saved (connect device to Wi-Fi to download orbits)");
+      } else {
+        svc.requestDownload(true);
+        server.send(202, "text/plain", "Saved & Orbit Sync started");
+      }
+      return;
+    }
+    server.send(200, "text/plain", svc.isConfigured() ? "GPS Assist ZTP Token saved" : "GPS Assist settings saved");
+  });
   server.on("/upload", HTTP_POST, handleUploadRoute);
   server.on("/config", HTTP_POST, handleConfig);
   server.on("/sensor", HTTP_POST, handleSensor);
@@ -3877,9 +4279,13 @@ static void handleSerialTransfer() {
     return;
   }
   if (line == "CMD:COMPASS_DEBUG") {
+    float dbgPitchRad = 0.0f, dbgRollRad = 0.0f;
+    bool dbgAtt = imu.getAttitudeRad(dbgPitchRad, dbgRollRad);
     Serial.printf("COMPASS_READY:%d\n", (int)compass.ready);
-    Serial.printf("COMPASS_CALIBRATED:%d\n", (int)compass.calibrated);
-    Serial.printf("COMPASS_HEADING:%.1f\n", compass.heading);
+    Serial.printf("COMPASS_CALIBRATED:%d ZCAL:%d YAW_OFF:%.1f\n", (int)compass.calibrated, (int)compass.zCalibrated, compass.yawOffset);
+    Serial.printf("COMPASS_HEADING:%.1f RAW_MAG:%.1f IMU_PR:%d (%.1f,%.1f)\n",
+                  compass.heading, compass.lastRawMagHeading, (int)dbgAtt,
+                  dbgPitchRad * (180.0f / PI), dbgRollRad * (180.0f / PI));
     Serial.printf("COMPASS_RAW:%d,%d,%d\n", compass.raw[0], compass.raw[1], compass.raw[2]);
     uint32_t sampleAge = compass.lastSample ? (millis() - compass.lastSample) : 999999;
     Serial.printf("COMPASS_SAMPLE_AGE_MS:%lu\n", (unsigned long)sampleAge);
@@ -3947,6 +4353,12 @@ static void handleSerialTransfer() {
   if (line == "CMD:ASSIST_CLEAR") {
     AssistNowService::instance().clearCredentials();
     Serial.println("OK:ASSIST_CLEARED");
+    return;
+  }
+  if (line.startsWith("CMD:ASSIST_SET_DL ")) {
+    int cnt = constrain(line.substring(18).toInt(), 0, 65535);
+    AssistNowService::instance().setMonthlyDownloads((uint16_t)cnt);
+    Serial.printf("OK:ASSIST_DL_COUNT:%u/300\n", (unsigned)AssistNowService::instance().getMonthlyDownloads());
     return;
   }
   if (line == "CMD:GPS_LOG" || line.startsWith("CMD:GPS_LOG")) {
@@ -4130,6 +4542,25 @@ static void handleSerialTransfer() {
                   AsyncNavRouting::instance().getStatusMessage());
     return;
   }
+  if (line.startsWith("CMD:NAV_TEST ")) {
+    String u = line.substring(13); u.trim();
+    double la = 0.0, lo = 0.0;
+    int hc = 0;
+    bool ok = extractLatLonFromText(u, la, lo);
+    if (!ok) ok = expandMapsShortLink(u, la, lo, hc);
+    Serial.printf("NAV_TEST: ok=%d http=%d lat=%.6f lon=%.6f\n", (int)ok, hc, la, lo);
+    return;
+  }
+  if (line == "CMD:STRAVA_STATUS") {
+    StravaSyncService::instance().printDebugStatus(Serial);
+    return;
+  }
+  if (line.startsWith("CMD:STRAVA_TEST ")) {
+    String p = line.substring(16); p.trim();
+    bool started = StravaSyncService::instance().startUpload(p);
+    Serial.printf("STRAVA_TEST_STARTED: %d path=%s\n", (int)started, p.c_str());
+    return;
+  }
   if (line == "CMD:FILE_CLOSE") {
     if (uploadFile) {
       uploadFile.flush();
@@ -4208,11 +4639,21 @@ void loop() {
   while (gpsSerial.available()){gpsByteMs=millis();geprcGps.feed(gpsSerial.read(),gps);}
   static uint32_t lastNmeaCount=0, validGpsMs=0;
   if(gps.passedChecksum()!=lastNmeaCount){lastNmeaCount=gps.passedChecksum();validGpsMs=millis();}
-  gpsDataReady=(validGpsMs && millis()-validGpsMs<3000) ||
-    (geprcGps.lastMessage && millis()-geprcGps.lastMessage<3000);
+  bool sessionPaused = rideStarted && (ridePaused || autoPaused);
+  bool gpsHighRateNeeded = gpsWaiting || gpsRadarInspector ||
+                           (rideStarted && !sessionPaused) ||
+                           AsyncNavRouting::instance().isNavigating() ||
+                           (!screenBlanked && !quickOpen &&
+                            ((welcomeOpen && (homePage == HOME_MAPS || homePage == HOME_MAP_SEARCH)) ||
+                             (!welcomeOpen && currentScreen == SCR_MAP)));
+  uint16_t gpsRateMs = gpsHighRateNeeded ? 200 : (sessionPaused ? 1000 : (screenBlanked ? 5000 : 2000));
+  uint32_t gpsFreshMs = max<uint32_t>(3000UL, (uint32_t)gpsRateMs * 2UL + 1500UL);
+
+  gpsDataReady=(validGpsMs && millis()-validGpsMs<gpsFreshMs) ||
+    (geprcGps.lastMessage && millis()-geprcGps.lastMessage<gpsFreshMs);
   // Seed the system clock from fresh GPS UTC, then let it keep ticking through signal loss.
   static uint32_t clockSyncMs=0;
-  if(gps.date.isValid() && gps.time.isValid() && gps.date.age()<2000 && gps.time.age()<2000 &&
+  if(gps.date.isValid() && gps.time.isValid() && gps.date.age()<gpsFreshMs && gps.time.age()<gpsFreshMs &&
      (clockSyncMs==0 || millis()-clockSyncMs>=60000) && gps.date.year()>=2024){
     int64_t ep = RtcClock::utcCalendarToEpoch(gps.date.year(), gps.date.month(), gps.date.day(),
                                               gps.time.hour(), gps.time.minute(), gps.time.second());
@@ -4229,11 +4670,8 @@ void loop() {
     AsyncNavRouting::instance().isFetchingRoute() || WeatherService::instance().isFetching(),
     rideStarted || gpsWaiting
   );
-  bool sessionPaused = rideStarted && (ridePaused || autoPaused);
   uint8_t gpsDynModel = (sportMode == SPORT_WALK) ? 3 : 0;
-  uint16_t gpsRateMs = (gpsWaiting || (rideStarted && !sessionPaused)) ? 200 : (sessionPaused ? 1000 : 500);
   geprcGps.poll(gpsSerial, gpsDynModel, gpsRateMs);
-  compass.update(!sessionPaused);
 
   imu.setStandby(sessionPaused);
   if (!sessionPaused) {
@@ -4248,16 +4686,23 @@ void loop() {
       ride.walkingPaceMinKm = imu.getPaceMinPerKm();
     }
   }
+  float imuPitchRad = 0.0f, imuRollRad = 0.0f;
+  bool imuAttOk = imu.getAttitudeRad(imuPitchRad, imuRollRad);
+  compass.update(!sessionPaused, imuAttOk, imuPitchRad, imuRollRad);
 
   if (gps.location.isValid() && gps.location.isUpdated()) {
-    float nLat = (float)gps.location.lat(), nLon = (float)gps.location.lng();
     uint32_t nowMs = millis();
+    double rawLatD = (geprcGps.lastValidPvtMs && (nowMs - geprcGps.lastValidPvtMs < gpsFreshMs) && fabs(geprcGps.latDeg) > 0.0001)
+                     ? geprcGps.latDeg : gps.location.lat();
+    double rawLonD = (geprcGps.lastValidPvtMs && (nowMs - geprcGps.lastValidPvtMs < gpsFreshMs) && fabs(geprcGps.lonDeg) > 0.0001)
+                     ? geprcGps.lonDeg : gps.location.lng();
+    float nLat = (float)rawLatD, nLon = (float)rawLonD;
 
     // Strict outdoor fix quality gate: require PDOP/HDOP, hAccM, and >=4 satellites used
     bool goodFixQuality = true;
-    if (geprcGps.lastPvt && (nowMs - geprcGps.lastPvt < 3000)) {
+    if (geprcGps.lastPvt && (nowMs - geprcGps.lastPvt < gpsFreshMs)) {
       goodFixQuality = (geprcGps.pdop <= 3.6f) && (geprcGps.hAccM <= 22.0f) && (geprcGps.satellitesUsed >= 4);
-    } else if (gps.hdop.isValid() && (gps.hdop.age() < 5000)) {
+    } else if (gps.hdop.isValid() && (gps.hdop.age() < gpsFreshMs)) {
       goodFixQuality = (gps.hdop.hdop() <= 3.5f) && (startSatellites() >= 4);
     } else {
       goodFixQuality = (startSatellites() >= 4);
@@ -4410,10 +4855,12 @@ void loop() {
       }
     }
     if (gpsSettled) {
+      preciseLat = rawLatD;
+      preciseLon = rawLonD;
       lastLat = ride.lat = nLat;
       lastLon = ride.lon = nLon;
     }
-    ride.gpsFixed = gps.location.isValid() && (gps.location.age() < 3000) && goodFixQuality;
+    ride.gpsFixed = gps.location.isValid() && (gps.location.age() < gpsFreshMs) && goodFixQuality;
 
     // Update nav
     if (gpsSettled && nav.hasDestination) {
@@ -4504,11 +4951,11 @@ void loop() {
     s_gpsSettledNow = false;
   }
 
-  ride.gpsFixed = gps.location.isValid() && (gps.location.age() < 3000) && s_gpsQualityOk;
+  ride.gpsFixed = gps.location.isValid() && (gps.location.age() < gpsFreshMs) && s_gpsQualityOk;
   float maxSportSpeedKmh = (sportMode == SPORT_WALK) ? 15.0f : ((sportMode == SPORT_RUN) ? 28.0f : 75.0f);
   bool gpsSpeedTrusted = ride.gpsFixed && s_gpsSettledNow &&
-                         (!geprcGps.lastPvt || (millis() - geprcGps.lastPvt >= 3000) || (geprcGps.sAccKmh <= (isFootSport() ? 6.0f : 15.0f)));
-  float rawGpsSpeed = (gpsSpeedTrusted && gps.speed.isValid() && gps.speed.age() < 3000) ? (float)gps.speed.kmph() : 0.0f;
+                         (!geprcGps.lastPvt || (millis() - geprcGps.lastPvt >= gpsFreshMs) || (geprcGps.sAccKmh <= (isFootSport() ? 6.0f : 15.0f)));
+  float rawGpsSpeed = (gpsSpeedTrusted && gps.speed.isValid() && gps.speed.age() < gpsFreshMs) ? (float)gps.speed.kmph() : 0.0f;
 
   // Reject impossible sport velocity spikes or huge 1-sample multipath jumps
   if (rawGpsSpeed > maxSportSpeedKmh) {
@@ -4544,6 +4991,7 @@ void loop() {
       imu.isReady() && imu.getCadenceSpm() > 0 && imu.stepSpeedKmh >= 0.5f) {
     ride.speedKmh = imu.stepSpeedKmh;
   }
+  syncExternalSensorMetrics();
 
   // Fallback FIT record during prolonged GPS dropout or indoor workout when live non-GPS sensors are active
   if (rideStarted && !ridePaused && !autoPaused && activityFile) {
@@ -4716,8 +5164,8 @@ void loop() {
       baroFailStreak = 0;
       lastPressurePa = currentPressure;
       // GPS altitude drift calibration:
-      // If uncalibrated, snap immediately. Once calibrated, slowly pull towards solid outdoor GPS altitude (sats >= 8, hdop < 1.3)
-      if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f))) {
+      // If uncalibrated, snap immediately. Once calibrated, slowly pull towards solid outdoor GPS altitude (sats >= 8, vAcc <= 18m)
+      if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f && geprcGps.vAccM <= 18.0f))) {
         float gpsAlt = (float)gps.altitude.meters();
         if (gpsAlt > 0.0f && gpsAlt < 9000.0f) {
           float pTarget = currentPressure / powf(1.0f - (gpsAlt / 44330.0f), 5.255f);
@@ -4823,24 +5271,9 @@ void loop() {
       ride.gradePercent = 0.0f;
     }
   }
-  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
+  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;preciseLat=0.0;preciseLon=0.0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
 
-  // Speed source
-  if (!isFootSport() && sensors.speedPhysical && millis()-externalSensorMs<5000)
-    ride.speedKmh = sensors.physSpeedKmh;
-
-  if(!isFootSport() && bleSpeedReady)ride.speedKmh=bleSpeed;
-
-  // Cadence source
-  ride.cadenceRpm = (sensors.cadencePhysical && millis()-externalSensorMs<5000)
-                    ? sensors.physCadenceRpm
-                    : 0;
-
-  if(bleCadReady)ride.cadenceRpm=bleCad;
-  if(isFootSport())ride.cadenceRpm=ride.stepCadenceSpm;
-
-  // Power + VO2
-  ride.powerW = !isFootSport() && blePowerReady?blePower:0;
+  syncExternalSensorMetrics();
   ride.vo2est = cfg.maximumHR>cfg.restingHR && cfg.restingHR>=30 ? 15.3f*cfg.maximumHR/cfg.restingHR : 0; // HR-ratio population estimate, not a live measurement.
 
   // Sample only fresh, measured data, at one-second intervals.
@@ -4962,13 +5395,14 @@ void loop() {
       uint32_t uiRev;
       uint32_t elapsedSec;
       uint32_t stepCount;
-      float speedKmh, distanceKm, lat, lon, altM, destLat, destLon;
+      float speedKmh, distanceKm, altM, destLat, destLon;
+      int32_t latE6, lonE6, vLatE6, vLonE6;
       int cadence, power, heading, routeL, trackL;
       int16_t arcStep, promptSec, scrollPos;
-      uint16_t hrVal;
-      uint8_t screen, zoom, theme, ble, wifiMode, wifiStatus, gpsFixed, gpsReady, sats;
+      uint16_t hrVal, navDist5;
+      uint8_t screen, zoom, vZoom, theme, ble, wifiMode, wifiStatus, gpsFixed, gpsReady, sats;
       uint8_t aPaused, rPaused, endConf, batPct, batChg, batPhase;
-      uint8_t locked, lockMode, lockM3, blanked;
+      uint8_t locked, lockMode, lockM3, blanked, sensorMask, navActive, navTurn, tilePend;
       int8_t ctrlSlider;
     };
     int cHeading = (compass.ready && isfinite(compass.heading)) ? (int)roundf(compass.heading) : ride.heading;
@@ -4991,26 +5425,43 @@ void loop() {
       uiRevision++;
     }
     bool needFastUi = (gpsWaiting || gpsRadarInspector || countdownStart || countdownGoStart ||
-                       ((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_MAPS)) ||
+                       StravaSyncService::instance().isUploading() ||
+                       ((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_HEARTRATE)) ||
                        isScrollingActive());
-    bool needBlink = (batteryAlert || (rideStarted && !ridePaused && !autoPaused) || !ride.gpsFixed || !bleReady);
+    bool tbtFlashing = AsyncNavRouting::instance().isTurnAlertActive();
+    bool needBlink = (batteryAlert || (rideStarted && !ridePaused && !autoPaused) || !ride.gpsFixed || !bleReady || tbtFlashing);
+    uint32_t sensNow = millis();
+    uint8_t sensorMask =
+      (bleHRReady ? 1 : 0) |
+      (bleSpeedReady ? 2 : 0) |
+      (bleCadReady ? 4 : 0) |
+      (blePowerReady ? 8 : 0) |
+      ((blePhoneConnected() || bleCount() > 0) ? 16 : 0) |
+      ((antReady && ((antHRMs && sensNow - antHRMs < 5000) || (antSpeedMs && sensNow - antSpeedMs < 5000) || (antCadMs && sensNow - antCadMs < 5000) || (antPowerMs && sensNow - antPowerMs < 5000))) ? 32 : 0);
     UIState curState = {
-      (uint32_t)(needFastUi ? (millis() / 16) : (arcAnimating ? (millis() / 30) : 0)),
-      (uint32_t)(needBlink ? (millis() / 500) : 0),
+      (uint32_t)(needFastUi ? (millis() / 16) : (arcAnimating ? (millis() / 30) : (g_mapCache.hasPendingTiles ? (millis() / 32) : 0))),
+      (uint32_t)(needBlink ? (millis() / (tbtFlashing ? 200 : 500)) : 0),
       (uint32_t)(time(nullptr) / 60),
       uiRevision,
       ride.elapsedSec,
       ride.stepCount,
-      ride.speedKmh, ride.distanceKm, ride.lat, ride.lon, ride.altM, nav.destLat, nav.destLon,
+      ride.speedKmh, ride.distanceKm, ride.altM, nav.destLat, nav.destLon,
+      (int32_t)llround(preciseLat * 1e6), (int32_t)llround(preciseLon * 1e6),
+      (int32_t)llround(mapViewerLat * 1e6), (int32_t)llround(mapViewerLon * 1e6),
       ride.cadenceRpm, ride.powerW, cHeading, routeLen, trackLen,
       arcStep, promptSec, activeScroll,
       (uint16_t)(bleHRReady ? bleHR : 0),
-      (uint8_t)(welcomeOpen ? (int)homePage : (int)currentScreen), (uint8_t)mapZoom, (uint8_t)darkTheme, (uint8_t)bleCount(),
+      (uint16_t)(AsyncNavRouting::instance().getDistanceToNextTurnM() / 5.0f),
+      (uint8_t)(welcomeOpen ? (int)homePage : (int)currentScreen), (uint8_t)mapZoom, (uint8_t)mapViewerZoom,
+      (uint8_t)darkTheme, (uint8_t)bleCount(),
       (uint8_t)WiFi.getMode(), (uint8_t)WiFi.status(), (uint8_t)ride.gpsFixed, (uint8_t)gpsDataReady, (uint8_t)startSatellites(),
       (uint8_t)autoPaused, (uint8_t)ridePaused, (uint8_t)(activityEndConfirm ? (activityShortDiscardConfirm ? 2 : 1) : 0),
       (uint8_t)batteryPercent, (uint8_t)batteryCharging,
       (uint8_t)(batteryCharging ? ((millis() / 300) % 5) : 0),
-      (uint8_t)screenLocked, (uint8_t)lockScreenMode, (uint8_t)lockMetric3, (uint8_t)screenBlanked,
+      (uint8_t)screenLocked, (uint8_t)lockScreenMode, (uint8_t)lockMetric3, (uint8_t)screenBlanked, sensorMask,
+      (uint8_t)AsyncNavRouting::instance().isNavigating(),
+      AsyncNavRouting::instance().getCurrentTurnIndex(),
+      (uint8_t)g_mapCache.hasPendingTiles,
       (int8_t)controlSliderOffset
     };
     static UIState prevState = {};

@@ -29,6 +29,7 @@ public:
   static constexpr uint32_t BACKOFF_429_SEC      = 24UL * 3600UL;
   static constexpr uint32_t BACKOFF_ERR_SEC      = 6UL * 3600UL;
   static constexpr size_t   MAX_ORBIT_BYTES      = 163840UL;
+  static constexpr uint16_t MONTHLY_QUOTA_LIMIT  = 300;
 
   enum InjectState {
     INJ_IDLE,
@@ -53,6 +54,13 @@ public:
       m_backoffUntilEpoch = p.getULong("backoffEp", 0);
       m_lastHttpCode      = p.getLong("lastHttp", 0);
       m_lastBytes         = p.getULong("lastBytes", 0);
+      m_dlMonthKey        = p.getULong("dlMonth", 0);
+      m_dlCountMonth      = p.getUShort("dlCount", 0);
+      if (!p.isKey("dlCount") && m_lastFetchEpoch >= 1704067200UL && sdOk && SD_MMC.exists(CACHE_PATH)) {
+        m_dlCountMonth = 1;
+        struct tm fu = {}; time_t ft = (time_t)m_lastFetchEpoch; gmtime_r(&ft, &fu);
+        m_dlMonthKey = (uint32_t)((fu.tm_year + 1900) * 12 + fu.tm_mon);
+      }
       m_hasLastFix        = p.getBool("hasFix", false);
       m_lastLat           = p.getFloat("fixLat", 0.0f);
       m_lastLon           = p.getFloat("fixLon", 0.0f);
@@ -79,6 +87,7 @@ public:
   uint32_t getLastBytes() const { return m_lastBytes; }
   uint32_t getLastFetchEpoch() const { return m_lastFetchEpoch; }
   uint32_t getBackoffUntilEpoch() const { return m_backoffUntilEpoch; }
+  uint16_t getMonthlyDownloads() const { return m_dlCountMonth; }
   const char* getUiStatusMsg() const { return m_uiStatusMsg; }
 
   void setZtpToken(const String& tok) {
@@ -87,12 +96,14 @@ public:
     if (clean != m_ztpToken) {
       m_ztpToken = clean;
       if (clean.length() > 8) {
-        // Token changed: clear previously provisioned chipcode so device re-provisions cleanly
+        // Token changed: clear previously provisioned chipcode and reset monthly counter for the new profile
         m_chipcode = "";
         m_backoffUntilEpoch = 0;
         m_lastHttpCode = 0;
+        m_dlCountMonth = 0;
       }
       saveConfig();
+      saveMeta();
       snprintf(m_uiStatusMsg, sizeof(m_uiStatusMsg), clean.length() > 8 ? "Token saved" : "Not configured");
       uiRevision++;
     }
@@ -130,6 +141,17 @@ public:
   void setAutoSync(bool en) {
     m_autoSync = en;
     saveConfig();
+    uiRevision++;
+  }
+
+  void setMonthlyDownloads(uint16_t count) {
+    m_dlCountMonth = count;
+    uint32_t now = (uint32_t)time(nullptr);
+    if (RtcClock::instance().liveUtcTrusted && now >= 1704067200UL) {
+      struct tm cu = {}; time_t ct = (time_t)now; gmtime_r(&ct, &cu);
+      m_dlMonthKey = (uint32_t)((cu.tm_year + 1900) * 12 + cu.tm_mon);
+    }
+    saveMeta();
     uiRevision++;
   }
 
@@ -196,10 +218,28 @@ public:
     uint32_t now = (uint32_t)time(nullptr);
     bool timeOk = RtcClock::instance().liveUtcTrusted && (now >= 1704067200UL);
 
+    // Roll monthly download counter forward cleanly when UTC enters a new calendar month
+    if (timeOk) {
+      struct tm cu = {}; time_t ct = (time_t)now; gmtime_r(&ct, &cu);
+      uint32_t curMonthKey = (uint32_t)((cu.tm_year + 1900) * 12 + cu.tm_mon);
+      if (m_dlMonthKey != 0 && curMonthKey != m_dlMonthKey) {
+        m_dlCountMonth = 0;
+        m_dlMonthKey = curMonthKey;
+        saveMeta();
+      } else if (m_dlMonthKey == 0) {
+        m_dlMonthKey = curMonthKey;
+      }
+    }
+
     // 1. Commit any completed Core 1 download/ZTP to NVS & SD_MMC (Core 1 owns SD_MMC exclusively)
     if (m_dlResultReady) {
       m_dlResultReady = false;
       m_lastHttpCode = m_stagedHttpCode;
+      if (m_lastHttpCode == HTTP_CODE_OK && (!m_taskNeedZtp || m_stagedSuccess)) {
+        // Count completed orbit download against Thingstream's 300/month evaluation quota
+        if (m_dlCountMonth < 65535) m_dlCountMonth++;
+        saveMeta();
+      }
 
       if (m_stagedZtpOk && strlen(m_stagedChipcode) > 8) {
         m_chipcode = String(m_stagedChipcode);
@@ -294,7 +334,9 @@ public:
     out.printf("ASSIST_CONFIGURED:%d ZTP_LEN:%u CHIPCODE_SET:%d DAYS:%u AUTO:%d\n",
                (int)isConfigured(), (unsigned)m_ztpToken.length(), (int)isProvisioned(),
                (unsigned)m_orbitDays, (int)m_autoSync);
-    out.printf("ASSIST_CACHE:%d SIZE:%lu\n", (int)exists, (unsigned long)fileSize);
+    out.printf("ASSIST_CACHE:%d SIZE:%lu DL_MONTH:%u/%u\n",
+               (int)exists, (unsigned long)fileSize,
+               (unsigned)m_dlCountMonth, (unsigned)MONTHLY_QUOTA_LIMIT);
     out.printf("ASSIST_FETCH_EPOCH:%lu AGE_H:%ld\n",
                (unsigned long)m_lastFetchEpoch,
                (m_lastFetchEpoch > 0 && now > m_lastFetchEpoch) ? (long)((now - m_lastFetchEpoch) / 3600UL) : -1L);
@@ -321,6 +363,8 @@ private:
   uint32_t m_backoffUntilEpoch = 0;
   int32_t  m_lastHttpCode = 0;
   uint32_t m_lastBytes = 0;
+  uint32_t m_dlMonthKey = 0;
+  uint16_t m_dlCountMonth = 0;
   bool     m_hasLastFix = false;
   float    m_lastLat = 0.0f;
   float    m_lastLon = 0.0f;
@@ -371,6 +415,8 @@ private:
       p.putULong("backoffEp", m_backoffUntilEpoch);
       p.putLong("lastHttp", m_lastHttpCode);
       p.putULong("lastBytes", m_lastBytes);
+      p.putULong("dlMonth", m_dlMonthKey);
+      p.putUShort("dlCount", m_dlCountMonth);
       p.end();
     }
   }

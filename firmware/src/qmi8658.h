@@ -423,6 +423,13 @@ public:
     gradePercent = constrain(gradePercent, -35.0f, 35.0f);
   }
 
+  bool getAttitudeRad(float &pitchRad, float &rollRad) const {
+    if (!ready || !initialized) return false;
+    pitchRad = fusedPitch * (PI / 180.0f);
+    rollRad  = fusedRoll  * (PI / 180.0f);
+    return true;
+  }
+
   // Getters for diagnostics
   void getRaw(int16_t &a_x, int16_t &a_y, int16_t &a_z, int16_t &g_x, int16_t &g_y, int16_t &g_z) const {
     a_x = rawAx; a_y = rawAy; a_z = rawAz;

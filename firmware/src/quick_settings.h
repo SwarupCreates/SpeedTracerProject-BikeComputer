@@ -1,6 +1,7 @@
 #pragma once
 #include "smooth_digits48.h"
 #include "ant_sensors.h"
+#include <src/libs/qrcode/qrcodegen.h>
 // CST3530 protocol follows Waveshare's esp_lcd_touch_cst3530 driver.
 // https://github.com/waveshareteam/Waveshare-ESP32-components
 TwoWire touchBus(1);
@@ -35,7 +36,7 @@ bool gpsRadarInspector=false;
 int gpsScroll=0;
 int settingsScroll=0;
 // Home subpages stay independent of dashboard navigation and touch calibration.
-enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS, HOME_WEATHER, HOME_GPS_ASSIST };
+enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS, HOME_WEATHER, HOME_GPS_ASSIST, HOME_STRAVSYNC, HOME_HEARTRATE };
 HomePage homePage=HOME_MAIN;
 bool homeHeroClock = false;
 static int homeSliderOffset = 0;
@@ -56,18 +57,33 @@ static int assistFieldIndex = 0; // 0 = ZTP Token, 1 = Chipcode
 static String assistEditBuf = "";
 static int assistScroll = 0;
 static int assistGuideScroll = 0;
-const int ASSIST_FORM_MAX_SCROLL = 210;
+const int ASSIST_FORM_MAX_SCROLL = 270;
 const int ASSIST_GUIDE_MAX_SCROLL = 260;
 
 static inline int getAppsMaxScroll() {
-  if (appsLayoutMode == 1) return 410;       // List (10 apps)
-  if (appsLayoutMode == 2) return 100;       // Honeycomb (10 apps)
-  return 310;                                // Grid (10 apps)
+  if (appsLayoutMode == 1) return 520;       // List (12 apps)
+  if (appsLayoutMode == 2) return 100;       // Honeycomb (12 apps)
+  return 128;                                // 3-col Grid (12 apps, 4 rows)
 }
+static constexpr int16_t kHoneyPos[12][2] = {
+  {  84,  94 }, // Row 0 (2): Maps
+  { 156,  94 }, //            Compass
+  {  48, 156 }, // Row 1 (3): Weather
+  { 120, 156 }, //            Sensors
+  { 192, 156 }, //            My Activities
+  {  84, 218 }, // Row 2 (2): Past Routes
+  { 156, 218 }, //            Settings
+  {  48, 280 }, // Row 3 (3): Activity Settings
+  { 120, 280 }, //            My Files
+  { 192, 280 }, //            GPS Assist
+  {  84, 342 }, // Row 4 (2): StravaSync
+  { 156, 342 }  //            HeartRate
+};
 static int appsPage = 0;
 static double mapViewerLat = 0.0;
 static double mapViewerLon = 0.0;
 static int mapViewerZoom = 2; // 1..4
+static bool mapAutoFollow = true; // Stays locked to user center until user explicitly pans away
 static String mapSearchLat = "";
 static String mapSearchLon = "";
 static int mapSearchField = 0; // 0 for LAT, 1 for LON
@@ -118,6 +134,10 @@ static void getAppLoadingMeta(HomePage page, CustomIcon &icon, uint16_t &color) 
       icon = CustomIcon::folderIconLarge; color = 0x0CA1; break;
     case HOME_GPS_ASSIST:
       icon = CustomIcon::satelliteIconLarge; color = 0x05EB; break;
+    case HOME_STRAVSYNC:
+      icon = CustomIcon::stravaIcon; color = 0xFA80; break;
+    case HOME_HEARTRATE:
+      icon = CustomIcon::msHeartIcon; color = 0xE800; break;
     default:
       icon = CustomIcon::activitiesIconLarge; color = 0xFA61; break;
   }
@@ -139,7 +159,11 @@ static void drawLoadingScreen(const char* title = "Loading asset ...", const cha
   display.fillCircle(cx, cy, circleR, appColor);
 
   // White app icon in the center of the circular container
-  drawCustomIcon(display, cx - 18, cy - 18, 0xFFFF, appIcon, 36, 36);
+  if (appIcon == CustomIcon::stravaIcon) {
+    drawCustomIcon(display, cx - 13, cy - 19, 0xFFFF, appIcon, 26, 38);
+  } else {
+    drawCustomIcon(display, cx - 18, cy - 18, 0xFFFF, appIcon, 36, 36);
+  }
 
   // Display specific app loading title (font size 2 = 18pt smooth font)
   centeredLabel(10, 186, 220, (title && strlen(title) > 0) ? title : "Loading ...", 2, uiFg());
@@ -405,6 +429,89 @@ static void drawGlobalNav();
 #include "weather_service.h"
 int archiveScroll=0;
 bool archiveShareOpen=false;
+uint8_t archiveShareMode=0; // 0 = select mode, 1 = Hotspot QR, 2 = Home Wi-Fi QR, 3 = Direct form, 5 = FIT picker, 6 = Upload loading/result
+
+struct StravaFitEntry {
+  String path;
+  String title;
+  String meta;
+  uint8_t sport;
+};
+static const int MAX_STRAVA_FIT_ENTRIES = 24;
+static StravaFitEntry s_stravaFits[MAX_STRAVA_FIT_ENTRIES];
+static int s_stravaFitCount = 0;
+static int stravaFilesScroll = 0;
+static int stravaFilesMaxScroll = 0;
+
+static void drawVirtualKeyboard(const String& headerText, const String& inputVal, const char* placeholderText = "", bool masked = false);
+static bool handleVirtualKeyboardTouch(int x, int y, String& inputVal);
+static void drawColoredArc(int cx, int cy, int r, float startDeg, float spanDeg, int thickness, uint16_t color);
+static uint8_t detectActivitySport(const String& name, const JsonDocument* summary);
+
+static void loadStravaFitList() {
+  s_stravaFitCount = 0;
+  stravaFilesScroll = 0;
+  if (!sdOk) { stravaFilesMaxScroll = 0; return; }
+  File dir = SD_MMC.open("/activities", FILE_READ);
+  if (dir && dir.isDirectory()) {
+    while (true) {
+      File f = dir.openNextFile();
+      if (!f) break;
+      if (!f.isDirectory()) {
+        String n = f.name();
+        int sl = n.lastIndexOf('/'); if (sl >= 0) n = n.substring(sl + 1);
+        String low = n; low.toLowerCase();
+        if (low.endsWith(".fit") && s_stravaFitCount < MAX_STRAVA_FIT_ENTRIES) {
+          String fullPath = "/activities/" + n;
+          String base = n.substring(0, n.length() - 4);
+          String sumPath = "/activities/" + base + ".summary.json";
+          String titleStr = "";
+          String metaStr = "";
+          uint8_t sp = detectActivitySport(base, nullptr);
+          File sf = SD_MMC.open(sumPath, FILE_READ);
+          if (sf) {
+            JsonDocument doc;
+            if (!deserializeJson(doc, sf)) {
+              sp = detectActivitySport(base, &doc);
+              if (doc["title"].is<const char*>() && strlen(doc["title"].as<const char*>()) > 0) {
+                titleStr = String(doc["title"].as<const char*>());
+              }
+              float dkm = doc["distanceKm"] | 0.0f;
+              if (dkm > 0.001f) metaStr = String(dkm, 2) + "km";
+            }
+            sf.close();
+          }
+          if (titleStr.length() == 0) {
+            titleStr = base;
+            titleStr.replace("walk-", ""); titleStr.replace("run-", ""); titleStr.replace("ride-", "");
+            titleStr.replace("_", " ");
+          }
+          if (metaStr.length() == 0) {
+            uint64_t sz = f.size();
+            metaStr = (sz >= 1024) ? (String((unsigned long)(sz / 1024)) + "KB") : (String((unsigned long)sz) + "B");
+          }
+          s_stravaFits[s_stravaFitCount].path = fullPath;
+          s_stravaFits[s_stravaFitCount].title = titleStr;
+          s_stravaFits[s_stravaFitCount].meta = metaStr;
+          s_stravaFits[s_stravaFitCount].sport = sp;
+          s_stravaFitCount++;
+        }
+      }
+      f.close();
+    }
+    dir.close();
+  }
+  for (int i = 0; i < s_stravaFitCount - 1; i++) {
+    for (int j = i + 1; j < s_stravaFitCount; j++) {
+      if (s_stravaFits[j].path > s_stravaFits[i].path) {
+        StravaFitEntry tmp = s_stravaFits[i];
+        s_stravaFits[i] = s_stravaFits[j];
+        s_stravaFits[j] = tmp;
+      }
+    }
+  }
+  stravaFilesMaxScroll = max(0, s_stravaFitCount * 62 - 210);
+}
 const int ARCHIVE_MAX_SCROLL=370;
 // Dedicated activity/route library, independent of the general file browser.
 String libraryNames[4],libraryPaths[4],librarySelection,libraryMessage;
@@ -462,7 +569,8 @@ static void loadAndStitchSelectedRoute() {
   mapViewerLat = curLat;
   mapViewerLon = curLon;
   mapViewerZoom = 3;
-  g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+  mapAutoFollow = true;
+  g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 16);
 
   nav.routeIndex = 0;
   nav.hasDestination = true;
@@ -479,7 +587,7 @@ static void loadAndStitchSelectedRoute() {
 
 static bool isLibrary(){return homePage==HOME_ACTIVITY || homePage==HOME_RIDES || homePage==HOME_ROUTES;}
 static void loadLibrary(){
-  archiveShareOpen=false;
+  archiveShareOpen=false; archiveShareMode=0;
   libraryCount=0;libraryMore=false;libraryMessage="";librarySelection="";
   if(!sdOk){libraryMessage="SD card unavailable";return;}
   int found=0;
@@ -524,7 +632,20 @@ static void openLibrary(HomePage page){homePage=page;const char* t=(page==HOME_R
 static bool refreshPending=false;
 static bool showAppRefresh(){ return false; }
 static void drawAppRefresh(){}
-static void serviceAppRefresh(){}
+static void serviceAppRefresh(){
+  static uint32_t s_lastBgWeatherCheckMs = 0;
+  uint32_t nowMs = millis();
+  if (nowMs - s_lastBgWeatherCheckMs < 15000UL) return;
+  s_lastBgWeatherCheckMs = nowMs;
+  if (!rideStarted && WiFi.status() == WL_CONNECTED && ride.gpsFixed &&
+      isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0) &&
+      !WeatherService::instance().isFetching() &&
+      !StravaSyncService::instance().isUploading() &&
+      !AssistNowService::instance().isDownloading() &&
+      WeatherService::instance().isDataStale((float)ride.lat, (float)ride.lon)) {
+    WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
+  }
+}
 static uint8_t detectActivitySport(const String& name, const JsonDocument* summary = nullptr) {
   if (summary && (*summary)["sport"].is<const char*>()) {
     String s = String((*summary)["sport"].as<const char*>());
@@ -545,6 +666,356 @@ static CustomIcon sportLargeIconFor(uint8_t s) {
   if (s == SPORT_WALK) return CustomIcon::walkIconLarge;
   if (s == SPORT_RUN)  return CustomIcon::runIconLarge;
   return CustomIcon::bikeIconLarge;
+}
+
+static bool isPhoneHotspotConnected() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  IPAddress lip = WiFi.localIP();
+  if ((lip[0] == 172 && lip[1] == 20) || (lip[0] == 192 && lip[1] == 168 && lip[2] == 43)) return true;
+  String s = WiFi.SSID();
+  s.toLowerCase();
+  return (s.indexOf("iphone") >= 0 || s.indexOf("hotspot") >= 0 || s.indexOf("android") >= 0 || s.indexOf("pixel") >= 0 || s.indexOf("galaxy") >= 0);
+}
+
+static void drawQrCodeBox(int boxX, int boxY, int boxSize, const char* text) {
+  uint8_t tempBuf[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+  uint8_t qrBuf[qrcodegen_BUFFER_LEN_FOR_VERSION(6)];
+  display.fillRoundRect(boxX, boxY, boxSize, boxSize, 14, 0xFFFF);
+  if (!darkTheme) display.drawRoundRect(boxX, boxY, boxSize, boxSize, 14, 0xD6BA);
+  if (!text || !text[0] ||
+      !qrcodegen_encodeText(text, tempBuf, qrBuf, qrcodegen_Ecc_MEDIUM, 1, 6, qrcodegen_Mask_AUTO, true)) {
+    centeredLabel(boxX, boxY + boxSize / 2 - 8, boxSize, "QR ERR", 1, 0xF800);
+    return;
+  }
+  int qrSize = qrcodegen_getSize(qrBuf);
+  if (qrSize <= 0) return;
+  int modPx = max(2, (boxSize - 10) / qrSize);
+  int gridPx = qrSize * modPx;
+  int ox = boxX + (boxSize - gridPx) / 2;
+  int oy = boxY + (boxSize - gridPx) / 2;
+  for (int y = 0; y < qrSize; y++) {
+    for (int x = 0; x < qrSize; x++) {
+      if (qrcodegen_getModule(qrBuf, x, y)) {
+        display.fillRect(ox + x * modPx, oy + y * modPx, modPx, modPx, 0x0000);
+      }
+    }
+  }
+}
+
+static void drawStravaAuthSettingsPage() {
+  uint16_t cardBg = uiCard();
+  uint16_t cardBorder = darkTheme ? 0x2945 : 0xD6BA;
+  uint16_t stravaOrange = 0xFA80;
+  uint16_t greenFg = darkTheme ? 0x5E8A : 0x04A3;
+  StravaSyncService& strava = StravaSyncService::instance();
+
+  if (settingsPage == SET_STRAVA_AUTH_KB) {
+    display.fillRect(0, 0, 240, 290, uiBg());
+    statusBar(true, false);
+    const char* hdr = (stravaAuthField == 0) ? "Client ID" : ((stravaAuthField == 1) ? "Client Secret" : "Refresh Token");
+    const char* ph  = (stravaAuthField == 0) ? "Enter Client ID..." : ((stravaAuthField == 1) ? "Enter Client Secret..." : "Enter Refresh Token...");
+    drawVirtualKeyboard(hdr, stravaAuthEdit, ph, false);
+    drawGlobalNav();
+    return;
+  }
+
+  display.fillRect(0, 26, 240, 264, uiBg());
+
+  // Header centered
+  const char* hdrLbl = "Strava Auth";
+  int hw = 16 + 8 + textWidth(hdrLbl, 2);
+  int hx = (DISP_W - hw) / 2;
+  drawCustomIcon(display, hx, 32, stravaOrange, CustomIcon::stravaIcon, 16, 22);
+  label(hx + 24, 35, hdrLbl, 2, uiFg());
+
+  int cap2 = textFont(2).cap;
+  int cap1 = textFont(1).cap;
+  const char* rowLabels[3] = {"Client ID", "Client Secret", "Refresh Token"};
+  for (int i = 0; i < 3; i++) {
+    int ry = 66 + i * 64;
+    String cur = strava.getCredential((uint8_t)i);
+    String prev = StravaSyncService::formatPreview(cur, "Enter");
+    display.fillRoundRect(8, ry, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, ry, 224, 54, 27, cardBorder);
+    label(20, ry + (54 - cap2) / 2, rowLabels[i], 2, uiFg());
+    int pw = textWidth(prev, 1);
+    label(214 - pw, ry + (54 - cap1) / 2, prev, 1, cur.length() ? uiFg() : uiMuted());
+  }
+
+  bool authOk = strava.hasAuthConfig();
+  centeredLabel(10, 262, 220,
+                authOk ? "Auth Configured • Auto-refreshes token" : "Fill all 3 fields for direct sync",
+                1, authOk ? greenFg : uiMuted());
+
+  statusBar(true, false);
+  display.fillRect(0, 286, 240, 34, uiBg());
+  drawGlobalNav();
+}
+
+static void tapStravaAuthSettingsPage(int x, int y) {
+  if (settingsPage == SET_STRAVA_AUTH_KB) {
+    if (handleVirtualKeyboardTouch(x, y, stravaAuthEdit)) uiRevision++;
+    return;
+  }
+  if (x >= 8 && x <= 232) {
+    for (int i = 0; i < 3; i++) {
+      int ry = 66 + i * 64;
+      if (y >= ry && y <= ry + 54) {
+        stravaAuthField = (uint8_t)i;
+        stravaAuthEdit = StravaSyncService::instance().getCredential((uint8_t)i);
+        settingsPage = SET_STRAVA_AUTH_KB;
+        uiRevision++;
+        return;
+      }
+    }
+  }
+}
+
+static void drawStravSyncScreens() {
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBorder = darkTheme ? 0x2945 : 0xD6BA;
+  uint16_t stravaOrange = 0xFA80;
+  uint16_t greenBg = darkTheme ? 0x1A40 : 0xE7FA;
+  uint16_t greenBdr = darkTheme ? 0x3460 : 0x5E8A;
+  uint16_t greenFg = darkTheme ? 0x5E8A : 0x04A3;
+  uint16_t redFg = darkTheme ? 0xFBAE : 0xB800;
+  bool staConn = (WiFi.status() == WL_CONNECTED);
+  StravaSyncService& strava = StravaSyncService::instance();
+
+  display.fillRect(0, 0, 240, 290, uiBg());
+  statusBar(true, false);
+
+  if (archiveShareMode == 0) {
+    const char* hdrLbl = (homePage == HOME_STRAVSYNC) ? "StravaSync" : "Sync to Strava";
+    int hw = 16 + 8 + textWidth(hdrLbl, 2);
+    int hx = (DISP_W - hw) / 2;
+    drawCustomIcon(display, hx, 32, stravaOrange, CustomIcon::stravaIcon, 16, 22);
+    label(hx + 24, 35, hdrLbl, 2, uiFg());
+
+    int cap2 = textFont(2).cap;
+    uint16_t hsCol = darkTheme ? 0x5EFB : 0x0395;
+    uint16_t wfCol = staConn ? greenFg : (darkTheme ? 0xFD20 : 0xC800);
+
+    // Pill 1: Mobile Hotspot (y=74..128)
+    display.fillRoundRect(8, 74, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 74, 224, 54, 27, cardBorder);
+    drawCustomIcon(display, 22, 89, hsCol, CustomIcon::msHotspotIcon, 24, 24);
+    label(58, 74 + (54 - cap2) / 2, "Mobile Hotspot", 2, uiFg());
+    drawCustomIcon(display, 206, 93, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+
+    // Pill 2: Home Wi-Fi (y=140..194)
+    display.fillRoundRect(8, 140, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 140, 224, 54, 27, cardBorder);
+    drawCustomIcon(display, 22, 155, wfCol, staConn ? CustomIcon::msWifiIcon : CustomIcon::msWifiOffIcon, 24, 24);
+    label(58, 140 + (54 - cap2) / 2, "Home Wi-Fi", 2, uiFg());
+    drawCustomIcon(display, 206, 159, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+
+    // Pill 3: Sync Directly (y=206..260)
+    display.fillRoundRect(8, 206, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 206, 224, 54, 27, cardBorder);
+    drawCustomIcon(display, 25, 220, stravaOrange, CustomIcon::stravaIcon, 18, 26);
+    label(58, 206 + (54 - cap2) / 2, "Sync Directly", 2, uiFg());
+    if (strava.hasAuthConfig()) {
+      drawCustomIcon(display, 186, 225, greenFg, CustomIcon::msCheckIcon, 16, 16);
+    }
+    drawCustomIcon(display, 206, 225, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+  } else if (archiveShareMode == 3) {
+    // StravaSync -> Sync Directly: Auto Sync, Manual Sync, and Strava Auth Settings shortcut
+    const char* hdrLbl = "Sync Directly";
+    int hw = 16 + 8 + textWidth(hdrLbl, 2);
+    int hx = (DISP_W - hw) / 2;
+    drawCustomIcon(display, hx, 32, stravaOrange, CustomIcon::stravaIcon, 16, 22);
+    label(hx + 24, 35, hdrLbl, 2, uiFg());
+
+    int cap2 = textFont(2).cap;
+    bool authReady = strava.hasAuthConfig();
+
+    // Row 1 (y=72..126): Auto Sync Toggle Pill
+    display.fillRoundRect(8, 72, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 72, 224, 54, 27, cardBorder);
+    label(22, 72 + (54 - cap2) / 2, "Auto Sync", 2, uiFg());
+    drawToggleSwitch(168, 72 + 27, strava.getAutoSync());
+
+    // Row 2 (y=138..192): Sync Manually Pill (opens .FIT picker)
+    display.fillRoundRect(8, 138, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 138, 224, 54, 27, cardBorder);
+    drawCustomIcon(display, 25, 152, stravaOrange, CustomIcon::stravaIcon, 18, 26);
+    label(58, 138 + (54 - cap2) / 2, "Sync Manually", 2, uiFg());
+    drawCustomIcon(display, 206, 157, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+
+    // Row 3 (y=204..258): Strava Auth Settings Shortcut Pill
+    display.fillRoundRect(8, 204, 224, 54, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 204, 224, 54, 27, cardBorder);
+    drawCustomIcon(display, 22, 219, uiFg(), CustomIcon::configureIconLarge, 24, 24);
+    label(58, 204 + (54 - cap2) / 2, "Strava Auth", 2, uiFg());
+    drawCustomIcon(display, 186, 223, authReady ? greenFg : uiMuted(),
+                   authReady ? CustomIcon::msCheckIcon : CustomIcon::msWarningIcon, 16, 16);
+    drawCustomIcon(display, 206, 223, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+  } else if (archiveShareMode == 5) {
+    // FIT File Picker Page
+    if (s_stravaFitCount == 0) {
+      centeredLabel(0, 34, DISP_W, "Sync Manually", 2, uiFg());
+      centeredLabel(12, 138, 216, "No .FIT activities found", 2, uiMuted());
+    } else {
+      int cap0 = textFont(0).cap;
+      for (int i = 0; i < s_stravaFitCount; i++) {
+        int ry = 68 + i * 62 - stravaFilesScroll;
+        if (ry + 54 < 58 || ry > 290) continue;
+        display.fillRoundRect(8, ry, 224, 54, 27, cardBg);
+        if (!darkTheme) display.drawRoundRect(8, ry, 224, 54, 27, cardBorder);
+        CustomIcon spIco = (s_stravaFits[i].sport == SPORT_WALK) ? CustomIcon::walkIcon
+                         : ((s_stravaFits[i].sport == SPORT_RUN) ? CustomIcon::runIcon : CustomIcon::bikeIcon);
+        uint16_t spCol = (s_stravaFits[i].sport == SPORT_WALK) ? 0x2EC8
+                       : ((s_stravaFits[i].sport == SPORT_RUN) ? 0xFA40 : TEAL);
+        drawCustomIcon(display, 22, ry + 15, spCol, spIco, 24, 24);
+        String tLbl = fitBrowserText(s_stravaFits[i].title, 114);
+        label(54, ry + (54 - cap0) / 2, tLbl, 0, uiFg());
+        int mw = textWidth(s_stravaFits[i].meta, 1);
+        label(202 - mw, ry + (54 - textFont(1).cap) / 2, s_stravaFits[i].meta, 1, uiMuted());
+        drawCustomIcon(display, 206, ry + 19, uiMuted(), CustomIcon::goNextIcon, 16, 16);
+      }
+      display.fillRect(0, 28, DISP_W, 34, uiBg());
+      centeredLabel(0, 34, DISP_W, "Sync Manually", 2, uiFg());
+    }
+  } else if (archiveShareMode == 6) {
+    // Direct Upload Loading / Result Screen (auto-refreshes stale auth token & retries in background)
+    const int cx = 120, cy = 120, r = 82, thicc = 6;
+    uint16_t trackBg = darkTheme ? 0x2104 : 0xCE79;
+    StravaSyncService::UploadState st = strava.getUploadState();
+
+    drawColoredArc(cx, cy, r, 0.0f, 360.0f, thicc, trackBg);
+
+    if (st == StravaSyncService::UP_UPLOADING) {
+      float sweepDeg = constrain((float)strava.getProgress() * 3.6f, 45.0f, 350.0f);
+      float rotDeg = -90.0f + (float)((millis() / 8UL) % 360UL);
+      drawColoredArc(cx, cy, r, rotDeg, max(75.0f, sweepDeg * 0.55f), thicc, stravaOrange);
+      drawCustomIcon(display, cx - 15, cy - 22, stravaOrange, CustomIcon::stravaIcon, 30, 44);
+      centeredLabel(10, 222, 220, "Uploading...", 2, uiFg());
+      centeredLabel(10, 248, 220, fitBrowserText(strava.getStatusMsg(), 218), 1, uiMuted());
+    } else if (st == StravaSyncService::UP_SUCCEEDED) {
+      drawColoredArc(cx, cy, r, 0.0f, 360.0f, thicc, greenFg);
+      drawCustomIcon(display, cx - 22, cy - 22, greenFg, CustomIcon::msCheckIcon, 44, 44);
+      centeredLabel(10, 222, 220, "Upload Succeeded", 2, greenFg);
+      centeredLabel(10, 248, 220, fitBrowserText(strava.getStatusMsg(), 218), 1, uiMuted());
+    } else {
+      drawColoredArc(cx, cy, r, 0.0f, 360.0f, thicc, redFg);
+      drawCustomIcon(display, cx - 22, cy - 22, redFg, CustomIcon::msCloseIcon, 44, 44);
+      centeredLabel(10, 222, 220, "Upload Failed", 2, redFg);
+      centeredLabel(10, 248, 220, fitBrowserText(strava.getStatusMsg(), 218), 1, uiMuted());
+    }
+  } else {
+    // QR Code View (archiveShareMode == 1 Mobile Hotspot OR 2 Home Wi-Fi)
+    bool useHotspot = (archiveShareMode == 1);
+    bool canShowHomeQr = (!useHotspot && staConn);
+    bool usePhoneHotspotSta = (useHotspot && isPhoneHotspotConnected());
+    bool needWifiSetup = (!useHotspot && !staConn);
+
+    const char* hdrTitle = useHotspot ? "Mobile Hotspot" : "Home Wi-Fi";
+    centeredLabel(0, 32, DISP_W, hdrTitle, 2, uiFg());
+
+    if (needWifiSetup) {
+      display.fillRoundRect(12, 68, 216, 136, 24, cardBg);
+      if (!darkTheme) display.drawRoundRect(12, 68, 216, 136, 24, cardBorder);
+      drawCustomIcon(display, 104, 86, 0xFD20, CustomIcon::msWifiOffIcon, 32, 32);
+      centeredLabel(16, 130, 208, "Wi-Fi Not Connected", 2, uiFg());
+      centeredLabel(16, 160, 208, "Join Home Wi-Fi to generate QR", 0, uiMuted());
+
+      display.fillRoundRect(8, 218, 224, 54, 27, greenBg);
+      display.drawRoundRect(8, 218, 224, 54, 27, greenBdr);
+      centeredLabel(8, 236, 224, "Connect Wi-Fi", 2, greenFg);
+    } else {
+      String qrUrl = (canShowHomeQr || usePhoneHotspotSta)
+                     ? ("http://" + WiFi.localIP().toString() + "/activities")
+                     : "http://192.168.4.1/activities";
+      drawQrCodeBox(42, 64, 156, qrUrl.c_str());
+
+      String netLine = (canShowHomeQr || usePhoneHotspotSta)
+                       ? ("Wi-Fi: " + WiFi.SSID())
+                       : "CycloComp  |  cycling1234";
+      int l1Sz = (textWidth(netLine, 0) <= 228) ? 0 : 1;
+      int l2Sz = (textWidth(qrUrl, 0) <= 228) ? 0 : 1;
+      centeredLabel(6, 234, 228, netLine, l1Sz, uiFg());
+      centeredLabel(6, 260, 228, fitBrowserText(qrUrl, 228), l2Sz, darkTheme ? 0x5EFB : 0x0395);
+    }
+  }
+
+  display.fillRect(0, 290, 240, 30, uiBg());
+  drawGlobalNav();
+}
+
+static void handleStravSyncTap(int x, int y) {
+  StravaSyncService& strava = StravaSyncService::instance();
+  if (archiveShareMode == 0) {
+    if (x >= 8 && x <= 232 && y >= 74 && y <= 128) {
+      archiveShareMode = 1;
+      uiRevision++;
+      return;
+    }
+    if (x >= 8 && x <= 232 && y >= 140 && y <= 194) {
+      archiveShareMode = 2;
+      uiRevision++;
+      return;
+    }
+    if (x >= 8 && x <= 232 && y >= 206 && y <= 260) {
+      if (isLibrary() && archiveShareOpen && librarySelection.length() > 0) {
+        strava.startUpload(librarySelection);
+        archiveShareMode = 6;
+      } else {
+        archiveShareMode = 3;
+      }
+      uiRevision++;
+      return;
+    }
+  } else if (archiveShareMode == 3) {
+    if (x >= 8 && x <= 232 && y >= 72 && y <= 126) {
+      strava.setAutoSync(!strava.getAutoSync());
+      uiRevision++;
+      return;
+    }
+    if (x >= 8 && x <= 232 && y >= 138 && y <= 192) {
+      loadStravaFitList();
+      archiveShareMode = 5;
+      uiRevision++;
+      return;
+    }
+    if (x >= 8 && x <= 232 && y >= 204 && y <= 258) {
+      stravaAuthReturnToSync = true;
+      homePage = HOME_SETTINGS;
+      settingsPage = SET_STRAVA_AUTH;
+      settingsScroll = 0;
+      uiRevision++;
+      return;
+    }
+  } else if (archiveShareMode == 5) {
+    if (y >= 62 && x >= 8 && x <= 232) {
+      for (int i = 0; i < s_stravaFitCount; i++) {
+        int ry = 68 + i * 62 - stravaFilesScroll;
+        if (y >= ry && y <= ry + 54) {
+          strava.startUpload(s_stravaFits[i].path);
+          archiveShareMode = 6;
+          uiRevision++;
+          return;
+        }
+      }
+    }
+  } else if (archiveShareMode == 6) {
+    if (!strava.isUploading()) {
+      if (isLibrary() && archiveShareOpen) {
+        archiveShareOpen = false;
+        archiveShareMode = 0;
+      } else {
+        archiveShareMode = 3;
+      }
+      uiRevision++;
+    }
+  } else if (archiveShareMode == 2 && WiFi.status() != WL_CONNECTED) {
+    if (x >= 8 && x <= 232 && y >= 218 && y <= 272) {
+      quickOpen = true;
+      quickDetail = 1;
+      uiRevision++;
+      return;
+    }
+  }
 }
 
 static void drawLibrary(){
@@ -631,53 +1102,9 @@ static void drawLibrary(){
       return;
     }
 
-    // Past Activity / Ride History: Wireless Export Overlay or Vertical Report
+    // Past Activity / Ride History: Shared StravSync flow
     if (archiveShareOpen) {
-      String fnShare = librarySelection;
-      int shSlash = fnShare.lastIndexOf('/');
-      if (shSlash >= 0) fnShare = fnShare.substring(shSlash + 1);
-      fnShare.replace(".fit", ""); fnShare.replace(".gpx", ""); fnShare.replace(".csv", "");
-
-      uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
-      uint16_t cardBorder = darkTheme ? 0x2945 : 0xD6BA;
-      uint16_t stravaOrange = 0xFA80;
-
-      display.fillRect(0, 0, 240, 290, uiBg());
-      statusBar(true, false);
-
-      // Header Pill
-      drawCustomIcon(display, 14, 34, stravaOrange, CustomIcon::msCloudUploadIcon, 24, 24);
-      label(44, 38, "Phone Wi-Fi Export", 2, uiFg());
-
-      // File Preview Pill
-      display.fillRoundRect(8, 66, 224, 34, 17, cardBg);
-      display.drawRoundRect(8, 66, 224, 34, 17, cardBorder);
-      centeredLabel(12, 77, 216, truncateHeading(fnShare, 22), 0, uiFg());
-
-      // Connection Card (Hotspot URL if STA connected, + Built-in AP URL)
-      bool staConn = (WiFi.status() == WL_CONNECTED);
-      display.fillRoundRect(8, 108, 224, 114, 20, cardBg);
-      display.drawRoundRect(8, 108, 224, 114, 20, cardBorder);
-      if (staConn) {
-        String staUrl = "http://" + WiFi.localIP().toString() + "/activities";
-        centeredLabel(12, 118, 216, "SAME WI-FI / HOTSPOT URL", 1, 0x2EC8);
-        centeredLabel(12, 134, 216, fitBrowserText(staUrl, 214), 0, uiFg());
-        display.drawFastHLine(24, 154, 192, cardBorder);
-        centeredLabel(12, 162, 216, "OR AP: CycloComp / cycling1234", 1, uiMuted());
-        centeredLabel(12, 178, 216, "http://192.168.4.1/activities", 0, darkTheme ? 0x5EFB : 0x0395);
-      } else {
-        centeredLabel(12, 120, 216, "JOIN WI-FI: CycloComp", 0, uiFg());
-        centeredLabel(12, 140, 216, "PASS: cycling1234", 0, uiMuted());
-        centeredLabel(12, 164, 216, "http://192.168.4.1/activities", 0, darkTheme ? 0x5EFB : 0x0395);
-      }
-      centeredLabel(12, 200, 216, "Download .FIT -> Open in Staupload", 1, stravaOrange);
-
-      // Done Pill Button (y=232..282)
-      display.fillRoundRect(8, 232, 224, 50, 25, stravaOrange);
-      centeredLabel(8, 249, 224, "Done", 2, 0xFFFF);
-
-      display.fillRect(0, 290, 240, 30, uiBg());
-      drawGlobalNav();
+      drawStravSyncScreens();
       return;
     }
 
@@ -951,16 +1378,14 @@ static void libraryTap(int x,int y){
     } else {
       // Past Activity / Ride History Details
       if (archiveShareOpen) {
-        if (x >= 8 && x <= 232 && y >= 232 && y <= 284) {
-          archiveShareOpen = false;
-          uiRevision++;
-        }
+        handleStravSyncTap(x, y);
         return;
       }
       int topY = 70 - archiveScroll;
       int btnY = topY + 534;
       if (x >= 8 && x <= 232 && y >= btnY && y < btnY + 48) {
         archiveShareOpen = true;
+        archiveShareMode = 0;
         uiRevision++;
         return;
       }
@@ -1032,6 +1457,8 @@ static int wifiListCount = 0;
 
 // Shared tray reserves y=290..319 on every interactive page.
 static int compassSubpage = 0; // 0 = Compass, 1 = Level Mode (Clinometer)
+static bool compassCalModalOpen = false;
+static bool compassCalFailHint = false;
 static bool globalHasNext(){
   if(quickOpen && quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) return true;
   if(gpsWaiting || gpsRadarInspector) return true;
@@ -1040,11 +1467,14 @@ static bool globalHasNext(){
   if(homePage==HOME_FILES && fileDetailOpen)return false;
   if(homePage==HOME_MAPS && !mapOptionsOpen) return true;
   if(homePage==HOME_MAP_SEARCH) return true;
-  if(homePage==HOME_COMPASS) return true;
+  if(homePage==HOME_COMPASS) return !compassCalModalOpen;
   if(homePage==HOME_WEATHER) return true;
   if(homePage==HOME_GPS_ASSIST) return (assistView == ASSIST_VIEW_KEYBOARD);
+  if(homePage==HOME_SETTINGS && settingsPage == SET_STRAVA_AUTH_KB) return true;
+  if(homePage==HOME_STRAVSYNC) return false;
   if(homePage==HOME_APPS) return false;
   if(isLibrary()){
+    if(archiveShareOpen) return false;
     if(homePage==HOME_ROUTES && librarySelection.length()) return false;
     return librarySelection.length()?true:libraryMore;
   }
@@ -1076,6 +1506,12 @@ static void globalNext(){
     uiRevision++;
     return;
   }
+  if(homePage == HOME_SETTINGS && settingsPage == SET_STRAVA_AUTH_KB) {
+    StravaSyncService::instance().setCredential(stravaAuthField, stravaAuthEdit);
+    settingsPage = SET_STRAVA_AUTH;
+    uiRevision++;
+    return;
+  }
   if(homePage == HOME_MAPS && !mapOptionsOpen) {
     mapOptionsOpen = true;
     uiRevision++;
@@ -1095,7 +1531,8 @@ static void globalNext(){
         mapHasDest = true;
         mapViewerLat = lat;
         mapViewerLon = lon;
-        g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+        mapAutoFollow = false;
+        g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 16);
       }
       homePage = HOME_MAPS;
       uiRevision++;
@@ -1119,6 +1556,9 @@ static void globalNext(){
     return;
   }
   if(isLibrary()){
+    if(archiveShareOpen){
+      return;
+    }
     if(librarySelection.length()){
       archiveScroll = (archiveScroll < ARCHIVE_MAX_SCROLL / 2) ? ARCHIVE_MAX_SCROLL : 0;
     } else {
@@ -1160,7 +1600,10 @@ static void globalHome(){
   quickOpen=false;quickDetail=0;welcomeOpen=true;homePage=HOME_MAIN;appsPage=0;appsScroll=0;
   settingsPage=SET_MAIN;settingsScroll=0;settingChangePin=false;settingFormatConfirm=false;pinInput="";
   compassSubpage = 0;
+  compassCalModalOpen = false;
+  compassCalFailHint = false;
   assistView = ASSIST_VIEW_FORM; assistScroll = 0; assistGuideScroll = 0;
+  archiveShareOpen = false; archiveShareMode = 0;
   mapOptionsOpen = false;
   uiRevision++;
 }
@@ -1187,6 +1630,13 @@ static void globalBack(){
       homePage = HOME_APPS;
     }
     else if(homePage == HOME_COMPASS) {
+      if(compassCalModalOpen) {
+        if (compass.calibrating) compass.calibrating = false;
+        compassCalModalOpen = false;
+        compassCalFailHint = false;
+        uiRevision++;
+        return;
+      }
       if(compassSubpage == 1) {
         compassSubpage = 0;
         uiRevision++;
@@ -1246,6 +1696,23 @@ static void globalBack(){
       uiRevision++;
       return;
     }
+    else if(homePage == HOME_STRAVSYNC) {
+      if (archiveShareMode == 5 || archiveShareMode == 6) {
+        if (StravaSyncService::instance().isUploading()) return;
+        archiveShareMode = (archiveShareMode == 6 && s_stravaFitCount > 0) ? 5 : 3;
+      } else if (archiveShareMode != 0) {
+        archiveShareMode = 0;
+      } else {
+        homePage = HOME_APPS;
+      }
+      uiRevision++;
+      return;
+    }
+    else if(homePage == HOME_HEARTRATE) {
+      homePage = HOME_APPS;
+      uiRevision++;
+      return;
+    }
     else if(homePage == HOME_MAP_SEARCH) {
       if (mapSearchField == 1) {
         mapSearchField = 0;
@@ -1265,6 +1732,16 @@ static void globalBack(){
       if (settingsPage != SET_MAIN) {
         if (settingChangePin) { settingChangePin = false; pinInput = ""; secMessage = ""; }
         else if (settingFormatConfirm) { settingFormatConfirm = false; }
+        else if (settingsPage == SET_STRAVA_AUTH_KB) { settingsPage = SET_STRAVA_AUTH; }
+        else if (settingsPage == SET_STRAVA_AUTH) {
+          if (stravaAuthReturnToSync) {
+            stravaAuthReturnToSync = false;
+            homePage = HOME_STRAVSYNC;
+            archiveShareMode = 3;
+          } else {
+            settingsPage = SET_MAIN; settingsScroll = 0;
+          }
+        }
         else if (settingsPage == SET_LOCK_METRIC) { settingsPage = SET_SECURITY; settingsScroll = 0; }
         else if (settingsPage == SET_FONT) { settingsPage = SET_THEME; settingsScroll = 0; }
         else if (settingsPage == SET_APPS_LAYOUT) { settingsPage = SET_THEME; }
@@ -1277,7 +1754,15 @@ static void globalBack(){
     }
     else if(isLibrary()){
       if(archiveShareOpen){
-        archiveShareOpen = false;
+        if (archiveShareMode == 6) {
+          if (StravaSyncService::instance().isUploading()) return;
+          archiveShareOpen = false;
+          archiveShareMode = 0;
+        } else if (archiveShareMode != 0) {
+          archiveShareMode = 0;
+        } else {
+          archiveShareOpen = false;
+        }
       }else if(librarySelection.length()){
         if(prevActivitySelection.length()){
           drawLoadingScreen("Loading Activity...", "Please wait!", prevActivityPage);
@@ -1669,7 +2154,63 @@ static void drawLevelApp() {
   drawGlobalNav();
 }
 
+static void drawCompassCalScreen() {
+  statusBar();
+  display.fillRect(0, 30, 240, 260, uiBg());
+
+  if (compass.calibrating) {
+    // 3D rotation calibration live readout card (y=42..156)
+    display.fillRoundRect(8, 42, 224, 114, 24, uiCard());
+    display.drawRoundRect(8, 42, 224, 114, 24, darkTheme ? 0x2945 : 0xD6BA);
+    centeredLabel(8, 56, 224, "Rotate Device in 3D", 2, uiFg());
+    int sx = compass.span(0), sy = compass.span(1), sz = compass.span(2);
+    char spanBuf[36];
+    snprintf(spanBuf, sizeof(spanBuf), "X:%d  Y:%d  Z:%d", sx, sy, sz);
+    bool spanReady = (sx >= 200 && sy >= 200);
+    centeredLabel(8, 88, 224, spanBuf, 1, spanReady ? 0x07E0 : 0xFD20);
+    centeredLabel(8, 110, 224, compassCalFailHint ? "Keep rotating in figure-8" : "Tumble slowly on all axes", 1, compassCalFailHint ? 0xF9A4 : uiMuted());
+    centeredLabel(8, 128, 224, (sz >= 350) ? "3D Sphere Ready" : "Tilt up/down for 3D tilt lock", 1, (sz >= 350) ? 0x07E0 : uiMuted());
+
+    // Finish Cal (y=166..218)
+    display.fillRoundRect(8, 166, 224, 52, 26, darkTheme ? 0x0940 : 0xD753);
+    display.drawRoundRect(8, 166, 224, 52, 26, darkTheme ? 0x07E0 : 0x2400);
+    centeredLabel(8, 184, 224, "Finish Cal", 2, darkTheme ? 0x7FE0 : 0x2400);
+
+    // Cancel (y=228..280)
+    display.fillRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x2840 : uiCard());
+    display.drawRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x6182 : 0xF9A4);
+    centeredLabel(8, 246, 224, "Cancel", 2, 0xF9A4);
+  } else {
+    // 1. Align North (0 deg) (y=42..94)
+    display.fillRoundRect(8, 42, 224, 52, 26, darkTheme ? 0x0210 : uiCard());
+    display.drawRoundRect(8, 42, 224, 52, 26, 0x051F);
+    centeredLabel(8, 60, 224, "Align North (0\xC2\xB0)", 2, 0x051F);
+
+    // 2. 3D Calibrate (y=104..156)
+    display.fillRoundRect(8, 104, 224, 52, 26, darkTheme ? 0x0940 : uiCard());
+    display.drawRoundRect(8, 104, 224, 52, 26, darkTheme ? 0x07E0 : 0x2400);
+    centeredLabel(8, 122, 224, "3D Calibrate", 2, darkTheme ? 0x7FE0 : 0x2400);
+
+    // 3. Reset Offset (y=166..218)
+    display.fillRoundRect(8, 166, 224, 52, 26, uiCard());
+    display.drawRoundRect(8, 166, 224, 52, 26, darkTheme ? 0x2945 : 0xD6BA);
+    centeredLabel(8, 184, 224, "Reset Offset", 2, uiFg());
+
+    // 4. Cancel (y=228..280)
+    display.fillRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x2840 : uiCard());
+    display.drawRoundRect(8, 228, 224, 52, 26, darkTheme ? 0x6182 : 0xF9A4);
+    centeredLabel(8, 246, 224, "Cancel", 2, 0xF9A4);
+  }
+
+  display.fillRect(0, 290, 240, 30, uiBg());
+  drawGlobalNav();
+}
+
 static void drawCompassApp() {
+  if (compassCalModalOpen) {
+    drawCompassCalScreen();
+    return;
+  }
   if (compassSubpage == 1) {
     drawLevelApp();
     return;
@@ -1848,16 +2389,18 @@ static void drawCompassApp() {
 
 // Shared vector tile renderer for full-screen and slender card viewports
 extern float s_fusedHeading;
+extern double preciseLat;
+extern double preciseLon;
 
 static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int cardCenterX, int cardCenterY, double centerLat, double centerLon, float scale, float rotHeading = 0.0f) {
-  // Align PSRAM sliding window around current position
-  g_mapCache.updatePosition(centerLat, centerLon);
+  // Align PSRAM 16-slot LRU sliding window smoothly (center + up to 2 outer tiles per frame)
+  g_mapCache.updatePosition(centerLat, centerLon, 2);
 
   int centerTX, centerTY;
   float cfx, cfy;
   MapTileCache::latLonToTile(centerLat, centerLon, centerTX, centerTY, cfx, cfy);
-  int centerU = (int)lround(cfx * 4096.0f);
-  int centerV = (int)lround(cfy * 4096.0f);
+  float centerU = cfx * 4096.0f;
+  float centerV = cfy * 4096.0f;
 
   double latRad = centerLat * (PI / 180.0);
   float metersPerUnit = (float)((40075016.686 * cos(latRad) / 16384.0) / 4096.0);
@@ -1869,11 +2412,13 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
   float cosP = cosA * pxPerUnit;
   float sinP = sinA * pxPerUnit;
 
-  int maxDistU = (int)(180.0f / pxPerUnit) + 120;
+  float halfW = 0.5f * (float)(clipX2 - clipX1 + 1);
+  float halfH = 0.5f * (float)(clipY2 - clipY1 + 1);
+  float maxDistU = (sqrtf(halfW * halfW + halfH * halfH) / max(0.0001f, pxPerUnit)) + 120.0f;
 
-  auto projectTilePointF = [&](int du, int dv, float &outX, float &outY) {
-    outX = (float)cardCenterX + (float)du * cosP + (float)dv * sinP;
-    outY = (float)cardCenterY - (float)du * sinP + (float)dv * cosP;
+  auto projectTilePointF = [&](float du, float dv, float &outX, float &outY) {
+    outX = (float)cardCenterX + du * cosP + dv * sinP;
+    outY = (float)cardCenterY - du * sinP + dv * cosP;
   };
 
   static float s_viewerPolyX[256];
@@ -1888,37 +2433,46 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
 
   uint16_t* fb = display.getBuffer();
 
-  // PASS 1: FILLED POLYGONS (Parks & Water)
+  int minorCasingW = (scale >= 0.8f) ? 5 : (scale >= 0.45f) ? 4 : (scale >= 0.25f) ? 3 : 2;
+  int minorFillW   = (scale >= 0.8f) ? 3 : (scale >= 0.45f) ? 2 : (scale >= 0.25f) ? 1 : 1;
+  int majorCasingW = (scale >= 0.8f) ? 7 : (scale >= 0.45f) ? 5 : (scale >= 0.25f) ? 4 : 3;
+  int majorFillW   = (scale >= 0.8f) ? 5 : (scale >= 0.45f) ? 3 : (scale >= 0.25f) ? 2 : 1;
+  int roadFillCount = 0;
+
+  // PASS 1: FILLED POLYGONS (Parks & Water) using precomputed feature AABBs
   for (int s = 0; s < MapTileCache::CACHE_SIZE; s++) {
     if (!g_mapCache.tiles[s].loaded || !g_mapCache.tiles[s].features || !g_mapCache.tiles[s].points) continue;
     int tx = g_mapCache.tiles[s].tileX;
     int ty = g_mapCache.tiles[s].tileY;
     if (abs(tx - centerTX) > 1 || abs(ty - centerTY) > 1) continue;
 
-    int tileDeltaX = (tx - centerTX) * 4096 - centerU;
-    int tileDeltaY = (ty - centerTY) * 4096 - centerV;
+    float tileDeltaX = (float)((tx - centerTX) * 4096) - centerU;
+    float tileDeltaY = (float)((ty - centerTY) * 4096) - centerV;
+    if (tileDeltaX > maxDistU || tileDeltaX + 4096.0f < -maxDistU ||
+        tileDeltaY > maxDistU || tileDeltaY + 4096.0f < -maxDistU) continue;
 
-    // Fast bounding box culling for the whole tile
-    if (tileDeltaX > maxDistU || tileDeltaX + 4096 < -maxDistU ||
-        tileDeltaY > maxDistU || tileDeltaY + 4096 < -maxDistU) continue;
+    float relMinU = -maxDistU - tileDeltaX;
+    float relMaxU =  maxDistU - tileDeltaX;
+    float relMinV = -maxDistU - tileDeltaY;
+    float relMaxV =  maxDistU - tileDeltaY;
 
     MapFeatureRecord* feats = g_mapCache.tiles[s].features;
     MapPoint12* pts = g_mapCache.tiles[s].points;
+    TileFeatBox* boxes = g_mapCache.tiles[s].boxes;
     uint16_t featCount = g_mapCache.tiles[s].header.featureCount;
 
     for (uint16_t f = 0; f < featCount; f++) {
       uint8_t ft = feats[f].type;
       if (ft != FEAT_WATER && ft != FEAT_PARK) continue;
+      if (boxes) {
+        const TileFeatBox& bx = boxes[f];
+        if ((float)bx.maxU < relMinU || (float)bx.minU > relMaxU ||
+            (float)bx.maxV < relMinV || (float)bx.minV > relMaxV) continue;
+        if (((int)(bx.maxU - bx.minU) + (int)(bx.maxV - bx.minV)) * pxPerUnit < 2.0f) continue;
+      }
       uint8_t cnt = feats[f].pointCount;
       uint16_t off = feats[f].pointOffset;
       if (cnt < 2 || cnt > 255) continue;
-
-      int p0X = tileDeltaX + pts[off].u;
-      int p0Y = tileDeltaY + pts[off].v;
-      int pEndX = tileDeltaX + pts[off + cnt - 1].u;
-      int pEndY = tileDeltaY + pts[off + cnt - 1].v;
-      if ((p0X > maxDistU && pEndX > maxDistU) || (p0X < -maxDistU && pEndX < -maxDistU) ||
-          (p0Y > maxDistU && pEndY > maxDistU) || (p0Y < -maxDistU && pEndY < -maxDistU)) continue;
 
       bool hasJump = false;
       for (uint8_t k = 1; k < cnt; k++) {
@@ -1931,7 +2485,7 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
       bool isClosed = (cnt >= 3 && abs(pts[off].u - pts[off + cnt - 1].u) <= 35 &&
                                    abs(pts[off].v - pts[off + cnt - 1].v) <= 35);
       for (uint8_t k = 0; k < cnt; k++) {
-        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, s_viewerPolyX[k], s_viewerPolyY[k]);
+        projectTilePointF(tileDeltaX + (float)pts[off + k].u, tileDeltaY + (float)pts[off + k].v, s_viewerPolyX[k], s_viewerPolyY[k]);
       }
       if (ft == FEAT_PARK || isClosed) {
         uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
@@ -1948,62 +2502,58 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
     }
   }
 
-  // PASS 2: ROADS
-  int minorCasingW = (scale >= 0.8f) ? 5 : (scale >= 0.45f) ? 4 : (scale >= 0.25f) ? 3 : 2;
-  int minorFillW   = (scale >= 0.8f) ? 3 : (scale >= 0.45f) ? 2 : (scale >= 0.25f) ? 1 : 1;
-  int majorCasingW = (scale >= 0.8f) ? 7 : (scale >= 0.45f) ? 5 : (scale >= 0.25f) ? 4 : 3;
-  int majorFillW   = (scale >= 0.8f) ? 5 : (scale >= 0.45f) ? 3 : (scale >= 0.25f) ? 2 : 1;
-
-  int roadFillCount = 0;
-
-  // 2A. Road Casings (and cache visible segments for Fill Pass)
+  // PASS 2A: ROAD CASINGS (AABB-culled + sub-1.5px vertex decimation)
   for (int s = 0; s < MapTileCache::CACHE_SIZE; s++) {
     if (!g_mapCache.tiles[s].loaded || !g_mapCache.tiles[s].features || !g_mapCache.tiles[s].points) continue;
     int tx = g_mapCache.tiles[s].tileX;
     int ty = g_mapCache.tiles[s].tileY;
     if (abs(tx - centerTX) > 1 || abs(ty - centerTY) > 1) continue;
 
-    int tileDeltaX = (tx - centerTX) * 4096 - centerU;
-    int tileDeltaY = (ty - centerTY) * 4096 - centerV;
+    float tileDeltaX = (float)((tx - centerTX) * 4096) - centerU;
+    float tileDeltaY = (float)((ty - centerTY) * 4096) - centerV;
+    if (tileDeltaX > maxDistU || tileDeltaX + 4096.0f < -maxDistU ||
+        tileDeltaY > maxDistU || tileDeltaY + 4096.0f < -maxDistU) continue;
 
-    // Fast bounding box culling for the whole tile
-    if (tileDeltaX > maxDistU || tileDeltaX + 4096 < -maxDistU ||
-        tileDeltaY > maxDistU || tileDeltaY + 4096 < -maxDistU) continue;
+    float relMinU = -maxDistU - tileDeltaX;
+    float relMaxU =  maxDistU - tileDeltaX;
+    float relMinV = -maxDistU - tileDeltaY;
+    float relMaxV =  maxDistU - tileDeltaY;
 
     MapFeatureRecord* feats = g_mapCache.tiles[s].features;
     MapPoint12* pts = g_mapCache.tiles[s].points;
+    TileFeatBox* boxes = g_mapCache.tiles[s].boxes;
     uint16_t featCount = g_mapCache.tiles[s].header.featureCount;
 
     for (uint16_t f = 0; f < featCount; f++) {
       uint8_t ft = feats[f].type;
       if (ft != FEAT_MOTORWAY && ft != FEAT_PRIMARY && ft != FEAT_SECONDARY &&
           ft != FEAT_RESIDENTIAL && ft != FEAT_CYCLEWAY) continue;
+      if (boxes) {
+        const TileFeatBox& bx = boxes[f];
+        if ((float)bx.maxU < relMinU || (float)bx.minU > relMaxU ||
+            (float)bx.maxV < relMinV || (float)bx.minV > relMaxV) continue;
+      }
       uint8_t cnt = feats[f].pointCount;
       uint16_t off = feats[f].pointOffset;
       if (cnt < 2) continue;
-
-      int p0X = tileDeltaX + pts[off].u;
-      int p0Y = tileDeltaY + pts[off].v;
-      int pEndX = tileDeltaX + pts[off + cnt - 1].u;
-      int pEndY = tileDeltaY + pts[off + cnt - 1].v;
-      if ((p0X > maxDistU && pEndX > maxDistU) || (p0X < -maxDistU && pEndX < -maxDistU) ||
-          (p0Y > maxDistU && pEndY > maxDistU) || (p0Y < -maxDistU && pEndY < -maxDistU)) continue;
 
       bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
       int wCasing = isMajor ? majorCasingW : minorCasingW;
       int wFill   = isMajor ? majorFillW : minorFillW;
 
       float sx0, sy0;
-      projectTilePointF(p0X, p0Y, sx0, sy0);
+      projectTilePointF(tileDeltaX + (float)pts[off].u, tileDeltaY + (float)pts[off].v, sx0, sy0);
       for (uint8_t k = 1; k < cnt; k++) {
         if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-          projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx0, sy0);
+          projectTilePointF(tileDeltaX + (float)pts[off + k].u, tileDeltaY + (float)pts[off + k].v, sx0, sy0);
           continue;
         }
         float sx1, sy1;
-        projectTilePointF(tileDeltaX + pts[off + k].u, tileDeltaY + pts[off + k].v, sx1, sy1);
+        projectTilePointF(tileDeltaX + (float)pts[off + k].u, tileDeltaY + (float)pts[off + k].v, sx1, sy1);
+        float ddx = sx1 - sx0, ddy = sy1 - sy0;
+        if (k + 1 < cnt && (ddx * ddx + ddy * ddy) < 2.25f) continue; // Collapse tiny <1.5px sub-segments
         mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, wCasing, clipX1, clipY1, clipX2, clipY2, fb);
-        if (roadFillCount < 384) {
+        if (s_sharedRoadFills && roadFillCount < 1024) {
           s_sharedRoadFills[roadFillCount++] = {sx0, sy0, sx1, sy1, (uint8_t)wFill};
         }
         sx0 = sx1;
@@ -2012,11 +2562,13 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
     }
   }
 
-  // 2B. Road Inner Fills (instant re-stroke from cached screen segments)
-  for (int i = 0; i < roadFillCount; i++) {
-    mapRenderLineAA(s_sharedRoadFills[i].x0, s_sharedRoadFills[i].y0,
-                    s_sharedRoadFills[i].x1, s_sharedRoadFills[i].y1,
-                    roadFill, s_sharedRoadFills[i].fillW, clipX1, clipY1, clipX2, clipY2, fb);
+  // PASS 2B: ROAD INNER FILLS
+  if (s_sharedRoadFills) {
+    for (int i = 0; i < roadFillCount; i++) {
+      mapRenderLineAA(s_sharedRoadFills[i].x0, s_sharedRoadFills[i].y0,
+                      s_sharedRoadFills[i].x1, s_sharedRoadFills[i].y1,
+                      roadFill, s_sharedRoadFills[i].fillW, clipX1, clipY1, clipX2, clipY2, fb);
+    }
   }
 }
 
@@ -2093,21 +2645,25 @@ static void drawMapViewerApp() {
   float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
 
   bool hasUserGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0);
-  double userLat = hasUserGps ? ride.lat : 0.0;
-  double userLon = hasUserGps ? ride.lon : 0.0;
+  double userLat = hasUserGps ? ((fabs(preciseLat) > 0.0001) ? preciseLat : (double)ride.lat) : 0.0;
+  double userLon = hasUserGps ? ((fabs(preciseLon) > 0.0001) ? preciseLon : (double)ride.lon) : 0.0;
+
+  bool tbtActive = AsyncNavRouting::instance().isNavigating();
+  if (tbtActive) mapAutoFollow = true;
 
   double centerLat = mapViewerLat;
   double centerLon = mapViewerLon;
-  if (AsyncNavRouting::instance().isNavigating() && hasUserGps) {
+  if (hasUserGps && mapAutoFollow) {
     centerLat = userLat;
     centerLon = userLon;
     mapViewerLat = centerLat;
     mapViewerLon = centerLon;
-    if (mapViewerZoom < 2) mapViewerZoom = 3;
+    if (tbtActive && mapViewerZoom < 2) mapViewerZoom = 3;
   } else if (centerLat == 0.0 && centerLon == 0.0) {
     if (hasUserGps) {
       centerLat = mapViewerLat = userLat;
       centerLon = mapViewerLon = userLon;
+      mapAutoFollow = true;
     } else if (routeLen > 0) {
       centerLat = mapViewerLat = route[0].lat;
       centerLon = mapViewerLon = route[0].lon;
@@ -2129,28 +2685,30 @@ static void drawMapViewerApp() {
     centeredLabel(0, 166, DISP_W, "Wait for fix or search coords", 1, uiMuted());
   }
 
-  bool mapPannedAway = hasViewportCenter && (!hasUserGps || fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001);
+  bool mapPannedAway = hasViewportCenter && (!hasUserGps || (!mapAutoFollow && (fabs(mapViewerLat - userLat) > 0.0001 || fabs(mapViewerLon - userLon) > 0.0001)));
 
   float rad = radians(rotHeading);
   float cosA = cosf(rad);
   float sinA = sinf(rad);
   double latRad = centerLat * (PI / 180.0);
 
-  // 1. Draw Super-imposed Vector Route Polyline (Dual-color: Strava orange behind, Electric blue ahead)
+  // 1. Draw Super-imposed Vector Route Polyline (Dual-color, decimated & viewport-culled)
   if (routeLen > 1) {
     uint16_t* fb = display.getBuffer();
     float sx0, sy0;
     projectViewerPointF(route[0].lat, route[0].lon, sx0, sy0, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
-    if (AsyncNavRouting::instance().isNavigating() && nav.routeIndex > 0) {
+    if (tbtActive && nav.routeIndex > 0) {
       mapFillCircleAA(fb, sx0, sy0, 4.0f, 0xFA40, clipX1, clipY1, clipX2, clipY2);
     }
     for (int i = 1; i < routeLen; i++) {
       float sx1, sy1;
       projectViewerPointF(route[i].lat, route[i].lon, sx1, sy1, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
-      uint16_t segCol = 0x05BF; // Bright Map Nav Guide Blue
-      if (AsyncNavRouting::instance().isNavigating() && nav.routeIndex > 0) {
-        segCol = (i <= nav.routeIndex) ? 0xFA40 : 0x05BF; // Strava Orange behind, Bright Blue ahead
+      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex);
+      if (!keepNode) {
+        float ddx = sx1 - sx0, ddy = sy1 - sy0;
+        if ((ddx * ddx + ddy * ddy) < 4.0f) continue;
       }
+      uint16_t segCol = (tbtActive && nav.routeIndex > 0 && i <= nav.routeIndex) ? 0xFA40 : 0x05BF;
       mapRenderLineAA(sx0, sy0, sx1, sy1, segCol, 4, clipX1, clipY1, clipX2, clipY2, fb);
       sx0 = sx1;
       sy0 = sy1;
@@ -2167,10 +2725,12 @@ static void drawMapViewerApp() {
     }
   }
 
-  // 3. User self-location puck: projected only when real GPS fix exists
+  // 3. User self-location puck: pinned strictly to screen center while auto-following / TBT navigating
   if (hasUserGps && hasViewportCenter) {
-    int userScreenX, userScreenY;
-    projectViewerPoint(userLat, userLon, userScreenX, userScreenY, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+    int userScreenX = cardCenterX, userScreenY = cardCenterY;
+    if (!mapAutoFollow) {
+      projectViewerPoint(userLat, userLon, userScreenX, userScreenY, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+    }
     if (userScreenX >= -25 && userScreenX <= 265 && userScreenY >= 5 && userScreenY <= 315) {
       drawSelfLocPuck(display, userScreenX, userScreenY, markerHeading, 0.75f);
     }
@@ -2446,12 +3006,39 @@ static void drawSensorPillTile(int x, int y, int w, int h, CustomIcon icon,
   centeredLabel(x, y + 60, w, subLabel, 1, active ? fg : uiMuted());
 }
 
+static int sensorsProfileMaskForSubpage(int subpage) {
+  if (subpage == 1) return 1;            // 0x180D HRM
+  if (subpage == 2 || subpage == 3) return 2; // 0x1816 CSC (Speed / Cadence)
+  return 4;                              // 0x1818 Cycling Power
+}
+
+struct DiscoveredBleRow { int idx; char name[32]; char addr[24]; };
+
+static int collectMatchingBlePeers(int profileMask, DiscoveredBleRow* out, int maxOut) {
+  int count = 0;
+  if (!bleMutex || maxOut <= 0) return 0;
+  xSemaphoreTake(bleMutex, portMAX_DELAY);
+  for (int i = 0; i < bleFoundCount && count < maxOut; i++) {
+    if (bleFound[i].profiles & profileMask) {
+      if (out) {
+        out[count].idx = i;
+        snprintf(out[count].name, sizeof(out[count].name), "%s", bleFound[i].name);
+        snprintf(out[count].addr, sizeof(out[count].addr), "%s", bleFound[i].address);
+      }
+      count++;
+    }
+  }
+  xSemaphoreGive(bleMutex);
+  return count;
+}
+
 static void drawSensorsApp() {
   statusBar(true, false);
   display.fillRect(0, 28, DISP_W, 262, uiBg());
 
   uint16_t idleBg = darkTheme ? 0x18C3 : 0xEF5D;
-  bool scanning = (sensorsScanStartMs > 0 && (millis() - sensorsScanStartMs < 5000));
+  bool bleWaitNow = bleIsWaiting();
+  bool scanning = bleWaitNow || (!bleReady && sensorsScanStartMs > 0 && (millis() - sensorsScanStartMs < 5000));
 
   bool hrActive = (bleHRReady || (antHRMs && millis() - antHRMs < 4000 && antHR > 0));
   int curHr = bleHRReady ? bleHR : antHR;
@@ -2536,23 +3123,44 @@ static void drawSensorsApp() {
     int vw = textWidth(liveVal, 2);
     label(216 - vw, 57, liveVal, 2, active ? accentCol : uiMuted());
 
-    // Center Capsule: Minimal Status or 2 Short Setup Hints (224x104, R=27)
-    display.fillRoundRect(8, 102, 224, 104, 27, idleBg);
-    if (!darkTheme) display.drawRoundRect(8, 102, 224, 104, 27, 0xD69A);
-    if (active) {
-      centeredLabel(16, 134, 208, srcLine, 2, uiFg());
-      centeredLabel(16, 162, 208, "CONNECTED", 1, darkTheme ? 0x07E0 : 0x2400);
+    // Center Capsule or Discovered BLE Sensors to Pair (y=102..206)
+    DiscoveredBleRow bleMatches[2];
+    int matchCount = (!active && !scanning) ? collectMatchingBlePeers(sensorsProfileMaskForSubpage(sensorsGuideSubpage), bleMatches, 2) : 0;
+    if (matchCount > 0) {
+      int cap0 = textFont(0).cap;
+      uint16_t borderCol = darkTheme ? 0x2945 : 0xD69A;
+      for (int i = 0; i < matchCount; i++) {
+        int ry = 104 + i * 52;
+        display.fillRoundRect(8, ry, 224, 46, 23, idleBg);
+        if (!darkTheme) display.drawRoundRect(8, ry, 224, 46, 23, borderCol);
+        drawCustomIcon(display, 20, ry + 13, darkTheme ? 0x475F : 0x0395, CustomIcon::bluetoothConnectedIcon, 20, 20);
+        String nm = truncateHeading(String(bleMatches[i].name), 13);
+        label(46, ry + 9, nm, 1, uiFg());
+        label(46, ry + 25, String(bleMatches[i].addr).substring(max(0, (int)strlen(bleMatches[i].addr) - 8)), 0, uiMuted());
+        display.fillRoundRect(166, ry + 9, 56, 28, 14, darkTheme ? 0x0940 : 0xD753);
+        centeredLabel(166, ry + 9 + (28 - cap0) / 2, 56, "PAIR", 0, darkTheme ? 0x7FE0 : 0x2400);
+      }
     } else {
-      centeredLabel(16, 132, 208, hint1, 2, uiFg());
-      centeredLabel(16, 160, 208, hint2, 1, uiMuted());
+      display.fillRoundRect(8, 102, 224, 104, 27, idleBg);
+      if (!darkTheme) display.drawRoundRect(8, 102, 224, 104, 27, 0xD69A);
+      if (active) {
+        centeredLabel(16, 134, 208, srcLine, 2, uiFg());
+        centeredLabel(16, 162, 208, "CONNECTED", 1, darkTheme ? 0x07E0 : 0x2400);
+      } else if (bleWaitNow) {
+        centeredLabel(16, 132, 208, "Scanning BLE...", 2, darkTheme ? 0x475F : 0x0395);
+        centeredLabel(16, 160, 208, "ANT+ paused cleanly", 1, uiMuted());
+      } else {
+        centeredLabel(16, 132, 208, hint1, 2, uiFg());
+        centeredLabel(16, 160, 208, hint2, 1, uiMuted());
+      }
     }
 
-    // Bottom Circular Action Pill: PAIR / SCANNING (224x54, R=27)
+    // Bottom Circular Action Pill: SCAN / SCANNING (224x54, R=27)
     uint16_t btnBg = scanning ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x2100 : 0xFDE7);
     uint16_t btnFg = scanning ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xFA60 : 0xD400);
     display.fillRoundRect(8, 218, 224, 54, 27, btnBg);
     if (!darkTheme) display.drawRoundRect(8, 218, 224, 54, 27, btnFg);
-    const char* btnLbl = scanning ? "SCANNING" : "PAIR";
+    const char* btnLbl = scanning ? "SCANNING" : "SCAN";
     int bw = 20 + 8 + textWidth(btnLbl, 2);
     int bx = 8 + (224 - bw) / 2;
     drawCustomIcon(display, bx, 235, btnFg, CustomIcon::refreshIcon, 20, 20);
@@ -2598,11 +3206,285 @@ static void drawSensorsApp() {
   drawCustomIcon(display, sx, 235, scanFg, CustomIcon::refreshIcon, 20, 20);
   label(sx + 28, 237, scanLbl, 2, scanFg);
 
-  // Subtle radio readiness dots inside Scan capsule left/right ends
+  // Subtle radio readiness dots inside Scan capsule left/right ends (ANT+ left, BLE right)
   display.fillCircle(26, 245, 3, antReady ? 0x07E0 : 0xF800);
-  display.fillCircle(214, 245, 3, 0x051F);
+  display.fillCircle(214, 245, 3, scanning ? 0x475F : 0x051F);
 
   drawGlobalNav();
+}
+
+static uint32_t hrScanAntMs = 0;
+static uint32_t hrScanBleMs = 0;
+
+static void drawHeartRateApp() {
+  statusBar(true, false);
+  display.fillRect(0, 28, DISP_W, 262, uiBg());
+
+  uint32_t now = millis();
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t borderCol = darkTheme ? 0x2945 : 0xD6BA;
+  int cap0 = textFont(0).cap;
+  int cap1 = textFont(1).cap;
+  int cap2 = textFont(2).cap;
+  int cap4 = textFont(4).cap;
+
+  bool antHrOk = (antReady && antHRMs > 0 && (now - antHRMs < 5000) && antHR > 0);
+  bool bleHrOk = (bleHrFromBle && bleHR > 0);
+  bool hrConnected = antHrOk || bleHrOk;
+  int curHr = antHrOk ? antHR : (bleHrOk ? bleHR : 0);
+
+  // Maintain live ECG pulse waveform sweep buffer across frames
+  static const int kWaveCols = 196;
+  static int8_t waveBuf[kWaveCols];
+  static int waveHead = 0;
+  static uint32_t waveLastTickMs = 0;
+  static uint32_t lastBeatAnimMs = 0;
+  static uint32_t lastSeenSensorBeatMs = 0;
+  static bool waveCleared = false;
+
+  if (!hrConnected) {
+    if (!waveCleared) {
+      memset(waveBuf, 0, sizeof(waveBuf));
+      waveHead = 0;
+      waveLastTickMs = now;
+      waveCleared = true;
+    }
+
+    // Top Disconnected Status Capsule (8, 36, 224, 62, R=27)
+    display.fillRoundRect(8, 36, 224, 62, 27, cardBg);
+    if (!darkTheme) display.drawRoundRect(8, 36, 224, 62, 27, borderCol);
+    drawCustomIcon(display, 22, 55, darkTheme ? 0xF800 : 0xC800, CustomIcon::msHeartIcon, 24, 24);
+    label(56, 36 + (62 - cap4) / 2, "--", 4, uiMuted());
+    label(100, 36 + (62 - cap0) / 2 + 4, "BPM", 0, uiMuted());
+    DiscoveredBleRow hrmList[2];
+    int hrmFoundCount = collectMatchingBlePeers(1, hrmList, 2);
+    bool bleBusyNow = bleIsWaiting();
+    bool bleScanning  = bleBusyNow;
+    bool antSearching = !bleScanning && (hrScanAntMs > 0 && (now - hrScanAntMs < 6000));
+    const char* stStr = bleScanning ? "BLE WAIT" : (antSearching ? "ANT+ SCAN" : "NO HRM");
+    int stW = textWidth(stStr, 0);
+    label(218 - stW, 36 + (62 - cap0) / 2, stStr, 0, (bleScanning || antSearching) ? (darkTheme ? 0x7FE0 : 0x2400) : uiMuted());
+
+    // Middle Discovery / Instructions Area (y=108..216)
+    if (hrmFoundCount > 0 && !bleScanning) {
+      for (int i = 0; i < hrmFoundCount; i++) {
+        int ry = 108 + i * 56;
+        display.fillRoundRect(8, ry, 224, 48, 24, cardBg);
+        if (!darkTheme) display.drawRoundRect(8, ry, 224, 48, 24, borderCol);
+        drawCustomIcon(display, 20, ry + 14, darkTheme ? 0x475F : 0x0395, CustomIcon::bluetoothConnectedIcon, 20, 20);
+        String nm = truncateHeading(String(hrmList[i].name), 13);
+        label(46, ry + 10, nm, 1, uiFg());
+        label(46, ry + 26, String(hrmList[i].addr).substring(max(0, (int)strlen(hrmList[i].addr) - 8)), 0, uiMuted());
+        display.fillRoundRect(166, ry + 10, 56, 28, 14, darkTheme ? 0x0940 : 0xD753);
+        centeredLabel(166, ry + 10 + (28 - cap0) / 2, 56, "PAIR", 0, darkTheme ? 0x7FE0 : 0x2400);
+      }
+    } else {
+      display.fillRoundRect(8, 108, 224, 108, 24, cardBg);
+      if (!darkTheme) display.drawRoundRect(8, 108, 224, 108, 24, borderCol);
+      if (bleScanning) {
+        centeredLabel(16, 134, 208, "Scanning BLE HRMs...", 2, darkTheme ? 0x475F : 0x0395);
+        centeredLabel(16, 164, 208, "ANT+ stopped until done", 0, uiMuted());
+      } else if (antSearching) {
+        centeredLabel(16, 134, 208, "Listening ANT+ 2457MHz", 2, darkTheme ? 0xFA60 : 0xD400);
+        centeredLabel(16, 164, 208, antReady ? "Coexist scan active" : "ANT+ standby", 0, uiMuted());
+      } else {
+        centeredLabel(16, 132, 208, "Connect HR Strap", 2, uiFg());
+        centeredLabel(16, 160, 208, "Moisten strap & scan", 0, uiMuted());
+        String antSt = antReady ? "ANT+ Listening" : "ANT+ Offline";
+        centeredLabel(16, 180, 208, antSt, 0, antReady ? (darkTheme ? 0x7FE0 : 0x2400) : 0xF800);
+      }
+    }
+
+    // Bottom Dual Scan Buttons (y=226, h=54, R=27): ANT+ (Left) and BLE (Right)
+    uint16_t antBg = antSearching ? (darkTheme ? 0x0940 : 0xD753) : (bleScanning ? cardBg : (darkTheme ? 0x2100 : 0xFDE7));
+    uint16_t antFg = antSearching ? (darkTheme ? 0x7FE0 : 0x2400) : (bleScanning ? uiMuted() : (darkTheme ? 0xFA60 : 0xD400));
+    display.fillRoundRect(8, 226, 108, 54, 27, antBg);
+    if (!darkTheme) display.drawRoundRect(8, 226, 108, 54, 27, antFg);
+    int aw = 20 + 6 + textWidth(antSearching ? "WAIT" : "ANT+", 2);
+    int ax = 8 + (108 - aw) / 2;
+    drawCustomIcon(display, ax, 243, antFg, CustomIcon::antIconLarge, 20, 20);
+    label(ax + 26, 226 + (54 - cap2) / 2, antSearching ? "WAIT" : "ANT+", 2, antFg);
+
+    uint16_t bleBg = bleScanning ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x09A5 : 0xCFF7);
+    uint16_t bleFg = bleScanning ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0x475F : 0x0395);
+    display.fillRoundRect(124, 226, 108, 54, 27, bleBg);
+    if (!darkTheme) display.drawRoundRect(124, 226, 108, 54, 27, bleFg);
+    int bw = 20 + 6 + textWidth(bleScanning ? "WAIT" : "BLE", 2);
+    int bx = 124 + (108 - bw) / 2;
+    drawCustomIcon(display, bx, 243, bleFg, CustomIcon::bluetoothConnectedIcon, 20, 20);
+    label(bx + 26, 226 + (54 - cap2) / 2, bleScanning ? "WAIT" : "BLE", 2, bleFg);
+
+    drawGlobalNav();
+    return;
+  }
+
+  // ── Connected HRM Live View + ECG Waveform ─────────────────────────────────
+  waveCleared = false;
+  uint32_t sensorBeatMs = antHrOk ? antHrmLastBeatMs : bleHrmLastBeatMs;
+  uint32_t periodMs = (curHr > 0) ? constrain(60000UL / (uint32_t)curHr, 240UL, 2000UL) : 800UL;
+
+  if (sensorBeatMs != 0 && sensorBeatMs != lastSeenSensorBeatMs) {
+    lastSeenSensorBeatMs = sensorBeatMs;
+    lastBeatAnimMs = now;
+  } else if (lastBeatAnimMs == 0 || (now - lastBeatAnimMs >= periodMs)) {
+    lastBeatAnimMs = now;
+  }
+
+  if (waveLastTickMs == 0 || (now - waveLastTickMs > 500UL)) {
+    waveLastTickMs = now;
+  }
+  while (now - waveLastTickMs >= 28UL) {
+    waveLastTickMs += 28UL;
+    uint32_t phase = (waveLastTickMs >= lastBeatAnimMs) ? (waveLastTickMs - lastBeatAnimMs) : 0;
+    float amp = 0.0f;
+    if (phase < 36) {
+      amp = 0.16f * sinf((float)phase * (PI / 36.0f));
+    } else if (phase >= 44 && phase < 58) {
+      amp = -0.16f * sinf((float)(phase - 44) * (PI / 14.0f));
+    } else if (phase >= 58 && phase < 84) {
+      amp = 1.00f * sinf((float)(phase - 58) * (PI / 26.0f));
+    } else if (phase >= 84 && phase < 104) {
+      amp = -0.30f * sinf((float)(phase - 84) * (PI / 20.0f));
+    } else if (phase >= 140 && phase < 210) {
+      amp = 0.26f * sinf((float)(phase - 140) * (PI / 70.0f));
+    }
+    waveBuf[waveHead] = (int8_t)lroundf(amp * 100.0f);
+    waveHead = (waveHead + 1) % kWaveCols;
+  }
+
+  int zone = calcHrZone(curHr);
+  const HrZoneColors& zc = HR_ZONE_PALETTES[zone - 1];
+  uint16_t zBg = darkTheme ? zc.bgDark : zc.bgLight;
+  uint16_t zFg = darkTheme ? zc.textDark : zc.textLight;
+  uint16_t pulseCol = darkTheme ? 0xF800 : 0xC800;
+
+  // Top Hero BPM Capsule (8, 34, 224, 72, R=24)
+  display.fillRoundRect(8, 34, 224, 72, 24, zBg);
+  if (!darkTheme) display.drawRoundRect(8, 34, 224, 72, 24, zc.barColor);
+  bool beatThrob = (now - lastBeatAnimMs < 180UL);
+  int hSize = beatThrob ? 28 : 24;
+  drawCustomIcon(display, 20 + (28 - hSize) / 2, 70 - hSize / 2, pulseCol, CustomIcon::msHeartIcon, hSize, hSize);
+  String hrStr = String(curHr);
+  label(56, 34 + (72 - cap4) / 2, hrStr, 4, zFg);
+  int hrW = textWidth(hrStr, 4);
+  label(56 + hrW + 6, 34 + (72 - cap1) / 2 + 6, "BPM", 1, zFg);
+
+  // Zone Badge on right
+  String zLbl = "ZONE " + String(zone);
+  int zw = textWidth(zLbl, 0) + 16;
+  display.fillRoundRect(222 - zw, 44, zw, 22, 11, zc.barColor);
+  centeredLabel(222 - zw, 44 + (22 - cap0) / 2, zw, zLbl, 0, 0xFFFF);
+  if (bleHrOk && bleHrmRrMs > 0 && !antHrOk) {
+    String rrStr = String((unsigned)bleHrmRrMs) + "ms";
+    int rrw = textWidth(rrStr, 0);
+    label(220 - rrw, 76, rrStr, 0, zFg);
+  } else if (antHrOk) {
+    String beatStr = "#" + String((unsigned)antHrmBeatCount);
+    int bsw = textWidth(beatStr, 0);
+    label(220 - bsw, 76, beatStr, 0, zFg);
+  }
+
+  // Middle ECG Waveform Card (8, 114, 224, 110, R=22)
+  uint16_t graphBg = darkTheme ? 0x0841 : 0xF7BE;
+  display.fillRoundRect(8, 114, 224, 110, 22, graphBg);
+  display.drawRoundRect(8, 114, 224, 110, 22, borderCol);
+
+  const int baseY = 186;
+  const int waveX0 = 22;
+  uint16_t gridCol = darkTheme ? 0x18E3 : 0xE71C;
+  display.drawFastHLine(waveX0, 146, kWaveCols, gridCol);
+  display.drawFastHLine(waveX0, baseY, kWaveCols, gridCol);
+
+  const int gapCols = 10;
+  for (int i = 1; i < kWaveCols; i++) {
+    int prevCol = (i - 1);
+    int curCol = i;
+    int dPrev = (waveHead - 1 - prevCol + kWaveCols) % kWaveCols;
+    int dCur  = (waveHead - 1 - curCol + kWaveCols) % kWaveCols;
+    if (dPrev < gapCols || dCur < gapCols) continue;
+    int y0 = baseY - ((int)waveBuf[prevCol] * 52) / 100;
+    int y1 = baseY - ((int)waveBuf[curCol] * 52) / 100;
+    uint16_t segCol = (dCur < 36) ? pulseCol : (darkTheme ? 0xA800 : 0xD248);
+    display.drawLine(waveX0 + prevCol, y0, waveX0 + curCol, y1, segCol);
+  }
+  int headIdx = (waveHead - 1 + kWaveCols) % kWaveCols;
+  int headY = baseY - ((int)waveBuf[headIdx] * 52) / 100;
+  display.fillCircle(waveX0 + headIdx, headY, 3, pulseCol);
+
+  // Subtle live packet indicator dot at top-right of ECG card
+  uint32_t lastPktAge = antHrOk ? (now - antHRMs) : (now - bleHrmLastBeatMs);
+  display.fillCircle(216, 128, 3, (lastPktAge < 350UL) ? 0x07E0 : gridCol);
+  label(22, 124, antHrOk ? "ANT+ LIVE" : "BLE LIVE", 0, uiMuted());
+
+  // Bottom Debug Info + Quick Rescan Capsule (8, 232, 224, 50, R=25)
+  display.fillRoundRect(8, 232, 224, 50, 25, cardBg);
+  if (!darkTheme) display.drawRoundRect(8, 232, 224, 50, 25, borderCol);
+  if (antHrOk) {
+    String dbg1 = "ID #" + String(antHrmDevId) + "  " + String(antHrmRssi) + "dBm";
+    String dbg2 = "Pkts " + String((unsigned)antHrmPagesRx) + (antHrmMfgId ? ("  Mfg " + String((unsigned)antHrmMfgId)) : "");
+    label(24, 240, dbg1, 0, uiFg());
+    label(24, 258, dbg2, 0, uiMuted());
+  } else {
+    String dbg1 = truncateHeading(String(bleHrmDevName[0] ? bleHrmDevName : "BLE HRM"), 16);
+    String dbg2 = "Pkts " + String((unsigned)bleHrmPkts);
+    label(24, 240, dbg1, 0, uiFg());
+    label(24, 258, dbg2, 0, uiMuted());
+  }
+  display.fillCircle(206, 257, 16, darkTheme ? 0x2945 : 0xD6BA);
+  drawCustomIcon(display, 197, 248, uiFg(), CustomIcon::refreshIcon, 18, 18);
+
+  drawGlobalNav();
+}
+
+static void tapHeartRateApp(int x, int y) {
+  uint32_t now = millis();
+  bool antHrOk = (antReady && antHRMs > 0 && (now - antHRMs < 5000) && antHR > 0);
+  bool bleHrOk = (bleHrFromBle && bleHR > 0);
+  bool hrConnected = antHrOk || bleHrOk;
+
+  if (hrConnected) {
+    // Tapping right rescan button on bottom debug pill re-triggers search
+    if (x >= 180 && x <= 232 && y >= 230 && y <= 284) {
+      if (bleIsWaiting()) return;
+      if (antHrOk) {
+        antSearchHrm();
+        hrScanAntMs = now;
+      } else {
+        hrScanAntMs = 0;
+        if (bleRequest(1)) hrScanBleMs = now;
+      }
+      uiRevision++;
+    }
+    return;
+  }
+
+  if (bleIsWaiting()) return;
+
+  // Disconnected view: tap any discovered BLE HRM entry to pair/connect
+  DiscoveredBleRow hrmRows[2];
+  int hrmCount = collectMatchingBlePeers(1, hrmRows, 2);
+  for (int i = 0; i < hrmCount; i++) {
+    int ry = 108 + i * 56;
+    if (x >= 8 && x <= 232 && y >= ry && y <= ry + 48) {
+      hrScanAntMs = 0;
+      if (bleRequest(2, hrmRows[i].idx)) hrScanBleMs = now;
+      uiRevision++;
+      return;
+    }
+  }
+
+  // Bottom Dual Scan Buttons: ANT+ (left) and BLE (right)
+  if (y >= 224 && y <= 284) {
+    if (x >= 8 && x < 118) {
+      antSearchHrm();
+      hrScanAntMs = now;
+      uiRevision++;
+    } else if (x >= 122 && x <= 232) {
+      hrScanAntMs = 0;
+      if (bleRequest(1)) hrScanBleMs = now;
+      uiRevision++;
+    }
+  }
 }
 
 static void drawWeatherApp() {
@@ -2614,8 +3496,10 @@ static void drawWeatherApp() {
   if (!wData.valid) {
     WeatherService::instance().loadFromSdCache();
   }
-  if (!WeatherService::instance().isFetching() && WiFi.status() == WL_CONNECTED && WeatherService::instance().isDataStale()) {
-    if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f)) {
+  bool hasGpsLoc = ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0);
+  if (!WeatherService::instance().isFetching() && WiFi.status() == WL_CONNECTED &&
+      WeatherService::instance().isDataStale(hasGpsLoc ? (float)ride.lat : 0.0f, hasGpsLoc ? (float)ride.lon : 0.0f)) {
+    if (hasGpsLoc) {
       WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
     } else if (WeatherService::instance().hasSavedCoords()) {
       WeatherService::instance().fetchWeather(WeatherService::instance().savedLat(), WeatherService::instance().savedLon());
@@ -2640,7 +3524,14 @@ static void drawWeatherApp() {
       label(startX + iconW + gap, 38, tStr, 4, uiFg());
 
       // 2. Hero Line 2: "TODAY, LOCATION"
+      char coordLocBuf[28];
       const char* lName = (wData.locationName[0] != '\0' && strcmp(wData.locationName, "Live Location") != 0) ? wData.locationName : "N/A";
+      if (hasGpsLoc && WeatherService::instance().isSavedLocationDistant((float)ride.lat, (float)ride.lon, 2.0f)) {
+        snprintf(coordLocBuf, sizeof(coordLocBuf), "%.2f%c, %.2f%c",
+                 fabsf((float)ride.lat), (ride.lat >= 0.0) ? 'N' : 'S',
+                 fabsf((float)ride.lon), (ride.lon >= 0.0) ? 'E' : 'W');
+        lName = coordLocBuf;
+      }
       String locStr = "TODAY, " + String(lName);
       locStr.toUpperCase();
       centeredLabel(0, 80, DISP_W, locStr, 1, uiMuted());
@@ -3024,7 +3915,7 @@ static void drawGpsAssistApp() {
   int cy2 = (rowH - cap2) / 2;
   int cy0 = (rowH - cap0) / 2;
 
-  for (int i = 0; i < 6; i++) {
+  for (int i = 0; i < 7; i++) {
     int ry = 126 + i * rowPitch - assistScroll;
     if (ry + rowH < 118 || ry > 290) continue;
 
@@ -3054,6 +3945,17 @@ static void drawGpsAssistApp() {
       label(22, ry + cy2, "Auto Sync", 2, uiFg());
       drawToggleSwitch(168, ry + 27, autoOn);
     } else if (i == 4) {
+      uint16_t dlCnt = svc.getMonthlyDownloads();
+      uint16_t qCol = (dlCnt >= 290) ? redFg : ((dlCnt >= 240) ? 0xFD20 : greenFg);
+      uint16_t qBg  = (dlCnt >= 290) ? maroonBg : (darkTheme ? 0x2945 : 0xD6BA);
+      display.fillRoundRect(8, ry, 224, rowH, 27, cardBg);
+      display.drawRoundRect(8, ry, 224, rowH, 27, cardBorder);
+      label(22, ry + cy2, "Downloads", 2, uiFg());
+      String qStr = String((unsigned)dlCnt) + " / 300";
+      int qw = max(72, textWidth(qStr, 0) + 20);
+      display.fillRoundRect(220 - qw, ry + 10, qw, 34, 17, qBg);
+      centeredLabel(220 - qw, ry + 10 + (34 - cap0) / 2, qw, qStr, 0, qCol);
+    } else if (i == 5) {
       bool wifiOn = (WiFi.status() == WL_CONNECTED);
       display.fillRoundRect(8, ry, 224, rowH, 27, hasCfg ? greenBg : cardBg);
       display.drawRoundRect(8, ry, 224, rowH, 27, hasCfg ? greenBorder : cardBorder);
@@ -3063,7 +3965,7 @@ static void drawGpsAssistApp() {
                             (svc.isProvisioned() ? "Sync Orbits" : "Provision & Sync")));
       int sz = (textWidth(actText, 2) <= 200) ? 2 : 0;
       centeredLabel(8, ry + (rowH - textFont(sz).cap) / 2, 224, actText, sz, hasCfg ? greenFg : uiMuted());
-    } else if (i == 5) {
+    } else if (i == 6) {
       display.fillRoundRect(8, ry, 224, rowH, 27, maroonBg);
       display.drawRoundRect(8, ry, 224, rowH, 27, maroonBdr);
       centeredLabel(8, ry + cy2, 224, "Clear Setup", 2, redFg);
@@ -3133,27 +4035,13 @@ static void drawHomeSubpage(){
       {"Settings", CustomIcon::systemIconLarge, 0x79F7},        // Purple (#7C3AED)
       {"Activity Settings", CustomIcon::configureIconLarge, 0xDBC0}, // Amber (#D97706)
       {"My Files", CustomIcon::folderIconLarge, 0x0CA1},         // Teal (#0D9488)
-      {"GPS Assist", CustomIcon::satelliteIconLarge, 0x05EB}     // Emerald (#05BD5B)
+      {"GPS Assist", CustomIcon::satelliteIconLarge, 0x05EB},    // Emerald (#05BD5B)
+      {"StravaSync", CustomIcon::stravaIcon, 0xFA80},            // Strava Orange (#FC5200)
+      {"HeartRate", CustomIcon::msHeartIcon, 0xE800}             // Heart Red (#EE0000)
     };
-    const int kNumApps = 10;
+    const int kNumApps = 12;
     if (appsLayoutMode == 2) {
-      // HONEYCOMB VIEW: Apple Watch style hexagonal icon cluster without text labels
-      struct HoneyPos {
-        int16_t x;
-        int16_t y;
-      };
-      static const HoneyPos kHoneyPos[10] = {
-        {  84,  94 }, // Row 0, Left:  Maps
-        { 156,  94 }, // Row 0, Right: Compass
-        {  48, 156 }, // Row 1, Left:  Weather
-        { 120, 156 }, // Row 1, Mid:   Sensors
-        { 192, 156 }, // Row 1, Right: My Activities
-        {  84, 218 }, // Row 2, Left:  Past Routes
-        { 156, 218 }, // Row 2, Right: Settings
-        {  84, 280 }, // Row 3, Left:  Activity Settings
-        { 156, 280 }, // Row 3, Right: My Files
-        { 120, 342 }  // Row 4, Mid:   GPS Assist
-      };
+      // HONEYCOMB VIEW: Staggered 2-3-2-3-1 hexagonal cluster
 
       // Header: "::: All Apps" centered at top
       int hw = 14 + 6 + textWidth("All Apps", 1);
@@ -3164,16 +4052,20 @@ static void drawHomeSubpage(){
         label(hx + 20, hy, "All Apps", 1, uiFg());
       }
 
-      const int btnR = 27; // Diameter 54px, exactly matches Figma Frame 17
+      const int btnR = 27; // Diameter 54px
       for (int i = 0; i < kNumApps; i++) {
-        int cx = kHoneyPos[i].x;
-        int cy = kHoneyPos[i].y - appsScroll;
+        int cx = kHoneyPos[i][0];
+        int cy = kHoneyPos[i][1] - appsScroll;
 
         // Cull items completely offscreen
         if (cy + btnR < 26 || cy - btnR > 290) continue;
 
         display.fillCircle(cx, cy, btnR, kApps[i].color);
-        drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
+        if (kApps[i].icon == CustomIcon::stravaIcon) {
+          drawCustomIcon(display, cx - 10, cy - 15, 0xFFFF, kApps[i].icon);
+        } else {
+          drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
+        }
       }
     } else if (appsListView) {
       // LIST VIEW: 1 app per row, large button with label beside, clean minimal background
@@ -3190,28 +4082,48 @@ static void drawHomeSubpage(){
         // Circular colored app button on the left (R = 24, diameter 48)
         int btnCy = cardY + rowH / 2;
         display.fillCircle(btnCx, btnCy, btnR, kApps[i].color);
-        drawCustomIcon(display, btnCx - 16, btnCy - 16, 0xFFFF, kApps[i].icon, 32, 32);
+        if (kApps[i].icon == CustomIcon::stravaIcon) {
+          drawCustomIcon(display, btnCx - 11, btnCy - 16, 0xFFFF, kApps[i].icon, 22, 32);
+        } else {
+          drawCustomIcon(display, btnCx - 16, btnCy - 16, 0xFFFF, kApps[i].icon, 32, 32);
+        }
 
         // App label beside button in row (size 2 = 18pt font, more than double size 1)
         label(btnCx + btnR + 14, cardY + 20, kApps[i].name, 2, uiFg());
       }
     } else {
-      // GRID VIEW: 2-column icon grid
-      const int R = 38;
-      const int rowPitch = 114;
+      // GRID VIEW: Compact 3-column icon grid
+      const int R = 26;
+      const int rowPitch = 96;
 
       for (int i = 0; i < kNumApps; i++) {
-        int col = i % 2;
-        int row = i / 2;
-        int cx = (col == 0) ? 68 : 172;
-        int cy = 68 + row * rowPitch - appsScroll;
+        int col = i % 3;
+        int row = i / 3;
+        int cx = (col == 0) ? 44 : ((col == 1) ? 120 : 196);
+        int cy = 62 + row * rowPitch - appsScroll;
 
         // Cull items completely offscreen
-        if (cy + R + 24 < 26 || cy - R > 290) continue;
+        if (cy + R + 34 < 26 || cy - R > 290) continue;
 
         display.fillCircle(cx, cy, R, kApps[i].color);
-        drawCustomIcon(display, cx - 20, cy - 20, 0xFFFF, kApps[i].icon, 40, 40);
-        centeredLabel(cx - 58, cy + R + 7, 116, kApps[i].name, 0, uiFg());
+        if (kApps[i].icon == CustomIcon::stravaIcon) {
+          drawCustomIcon(display, cx - 10, cy - 15, 0xFFFF, kApps[i].icon);
+        } else {
+          drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
+        }
+
+        String nm = kApps[i].name;
+        if (textWidth(nm, 0) <= 74) {
+          centeredLabel(cx - 38, cy + R + 9, 76, nm, 0, uiFg());
+        } else {
+          int sp = nm.indexOf(' ');
+          if (sp > 0) {
+            centeredLabel(cx - 38, cy + R + 8, 76, nm.substring(0, sp), 0, uiFg());
+            centeredLabel(cx - 38, cy + R + 22, 76, nm.substring(sp + 1), 0, uiFg());
+          } else {
+            centeredLabel(cx - 38, cy + R + 9, 76, truncateHeading(nm, 9), 0, uiFg());
+          }
+        }
       }
     }
 
@@ -3238,6 +4150,10 @@ static void drawHomeSubpage(){
     drawWeatherApp();
   }else if(homePage==HOME_GPS_ASSIST){
     drawGpsAssistApp();
+  }else if(homePage==HOME_STRAVSYNC){
+    drawStravSyncScreens();
+  }else if(homePage==HOME_HEARTRATE){
+    drawHeartRateApp();
   }else{
     if(fileDetailOpen){
       drawFileDetail();
@@ -3382,19 +4298,6 @@ static void enterPowerOff() {
   esp_deep_sleep_start();
 }
 static void pollPowerUi() {
-  // Auto cutoff / power off when battery reaches 100% while charging and no touch for 1 minute
-  static uint32_t s_fullChargeStartMs = 0;
-  if (batteryCharging && batteryPercent >= 100) {
-    if (s_fullChargeStartMs == 0) s_fullChargeStartMs = millis();
-    uint32_t idleRef = (lastTouchActivityMs > s_fullChargeStartMs) ? lastTouchActivityMs : s_fullChargeStartMs;
-    if (millis() - idleRef >= 60000UL) {
-      enterPowerOff();
-      return;
-    }
-  } else {
-    s_fullChargeStartMs = 0;
-  }
-
   static bool armed=false, fired=false, wasPressed=false;
   static uint32_t down=0;
   bool pressed=digitalRead(6)==LOW;
@@ -3404,6 +4307,7 @@ static void pollPowerUi() {
       if(screenBlanked){
         wakeScreenFromSleep("pwr");
       } else if(!screenLocked){
+        quickOpen=false; quickDetail=0;
         screenLocked=true;
         lockScreenMode=LOCK_HERO;
         pinInput=""; pinError=false;
@@ -3684,20 +4588,72 @@ static void drawCenteredBigNumber(int cx, int cy, int value, uint16_t fg = 0xFFF
 }
 
 static void drawColoredArc(int cx, int cy, int r, float startDeg, float spanDeg, int thickness, uint16_t color) {
-  if (spanDeg <= 0) return;
+  if (spanDeg <= 0.0f || r <= 0 || thickness <= 0) return;
   if (spanDeg > 360.0f) spanDeg = 360.0f;
-  float step = 0.5f;
-  int steps = (int)(spanDeg / step);
-  for (int i = 0; i <= steps; i++) {
-    float deg = startDeg + (float)i * step;
-    float rad = radians(deg);
-    float c = cosf(rad);
-    float s = sinf(rad);
-    for (int t = 0; t < thickness; t++) {
-      int px = cx + (int)lroundf((r - t) * c);
-      int py = cy + (int)lroundf((r - t) * s);
-      if (px >= 0 && px < DISP_W && py >= 0 && py < DISP_H) {
-        display.drawPixel(px, py, color);
+  const bool fullCircle = (spanDeg >= 359.8f);
+
+  const float halfW = 0.5f * (float)thickness;
+  const float rMid  = (float)r - 0.5f * (float)(thickness - 1);
+  const float rOuterLim = rMid + halfW + 1.0f;
+  const float rInnerLim = max(0.0f, rMid - halfW - 1.0f);
+  const float rOuter2 = rOuterLim * rOuterLim;
+  const float rInner2 = rInnerLim * rInnerLim;
+
+  const float twoPi = 6.28318530718f;
+  float startRad = fmodf(startDeg * 0.01745329252f, twoPi);
+  if (startRad < 0.0f) startRad += twoPi;
+  const float spanRad = spanDeg * 0.01745329252f;
+  const float endRad  = startRad + spanRad;
+
+  const float capX0 = rMid * cosf(startRad);
+  const float capY0 = rMid * sinf(startRad);
+  const float capX1 = rMid * cosf(endRad);
+  const float capY1 = rMid * sinf(endRad);
+
+  const int x0 = max(0, (int)floorf((float)cx - rOuterLim));
+  const int x1 = min(DISP_W - 1, (int)ceilf((float)cx + rOuterLim));
+  const int y0 = max(0, (int)floorf((float)cy - rOuterLim));
+  const int y1 = min(DISP_H - 1, (int)ceilf((float)cy + rOuterLim));
+
+  uint16_t* fb = display.getBuffer();
+  for (int y = y0; y <= y1; y++) {
+    const float dy = (float)(y - cy);
+    const float dy2 = dy * dy;
+    uint16_t* rowPtr = fb ? (fb + y * DISP_W) : nullptr;
+    for (int x = x0; x <= x1; x++) {
+      const float dx = (float)(x - cx);
+      const float d2 = dx * dx + dy2;
+      if (d2 > rOuter2 || d2 < rInner2) continue;
+
+      float signedDist;
+      if (fullCircle) {
+        signedDist = fabsf(sqrtf(d2) - rMid) - halfW;
+      } else {
+        float ang = atan2f(dy, dx);
+        if (ang < 0.0f) ang += twoPi;
+        float rel = ang - startRad;
+        if (rel < 0.0f) rel += twoPi;
+        if (rel <= spanRad) {
+          signedDist = fabsf(sqrtf(d2) - rMid) - halfW;
+        } else {
+          float d0x = dx - capX0, d0y = dy - capY0;
+          float d1x = dx - capX1, d1y = dy - capY1;
+          float dc2 = min(d0x * d0x + d0y * d0y, d1x * d1x + d1y * d1y);
+          if (dc2 > (halfW + 1.0f) * (halfW + 1.0f)) continue;
+          signedDist = sqrtf(dc2) - halfW;
+        }
+      }
+
+      if (signedDist >= 0.65f) continue;
+      int alpha = 15;
+      if (signedDist > -0.65f) {
+        alpha = (int)lroundf((0.65f - signedDist) * (15.0f / 1.30f));
+      }
+      if (alpha <= 0) continue;
+      if (rowPtr) {
+        rowPtr[x] = (alpha >= 15) ? color : blendText(color, rowPtr[x], alpha);
+      } else if (alpha >= 8) {
+        display.drawPixel(x, y, color);
       }
     }
   }
@@ -3710,16 +4666,12 @@ static void drawCountdownScreen() {
   const uint16_t orangeCol = 0xFA40; // Vibrant Strava Orange (#FC5200)
   const uint16_t trackBg   = darkTheme ? 0x2104 : 0xCE79; // Dark/muted base ring
 
-  // 1. Base Ring (Full circle, thickness 5px)
-  for (int t = 0; t < thicc; t++) {
-    display.drawCircle(cx, cy, r - t, trackBg);
-  }
+  // 1. Base Ring (Full circle, smooth subpixel SDF AA)
+  drawColoredArc(cx, cy, r, 0.0f, 360.0f, thicc, trackBg);
 
   if (countdownGoStart) {
     // "GO" PHASE: Full circle in orange, big GO text!
-    for (int t = 0; t < thicc; t++) {
-      display.drawCircle(cx, cy, r - t, orangeCol);
-    }
+    drawColoredArc(cx, cy, r, 0.0f, 360.0f, thicc, orangeCol);
     centeredLabel(0, cy - 10, DISP_W, "GO", 3, 0xFFFF);
 
     int iconSize = 28, gap = 8;
@@ -3831,8 +4783,23 @@ bool drawLifecycleScreen() {
   else if(gpsWaiting || gpsRadarInspector) state="gpsRadar:"+String(millis()/16)+":"+String(startSatellites())+":"+String(gpsDataReady)+":"+String(gpsScroll)+":"+String(gpsRadarInspector)+":"+String(darkTheme);
   else if(countdownGoStart) state="countGo:"+String((millis()-countdownGoStart)/40);
   else if(countdownStart) state="count:"+String((millis()-countdownStart)/40);
-  else if((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_MAPS)) state="fast:"+String(millis()/16)+":"+String((int)(compass.heading*10))+":"+String(darkTheme);
-  else if((welcomeOpen || quickOpen) && homePage == HOME_SENSORS) state="sensors:"+String(millis()/250)+":"+String(antHR)+":"+String(antCad)+":"+String((int)(antSpeed*10))+":"+String(antPower)+":"+String(bleCount())+":"+String(sensorsGuideSubpage)+":"+String(darkTheme);
+  else if((welcomeOpen || quickOpen) && homePage == HOME_COMPASS) state="fast:"+String(millis()/33)+":"+String((int)(compass.heading*10))+":"+String(darkTheme);
+  else if((welcomeOpen || quickOpen) && homePage == HOME_MAPS) {
+    char mbuf[160];
+    snprintf(mbuf, sizeof(mbuf), "maps:%u:%ld:%ld:%ld:%ld:%d:%d:%d:%d:%d:%u:%u:%d:%d:%d:%u",
+             (unsigned)uiRevision,
+             (long)llround(preciseLat * 1e6), (long)llround(preciseLon * 1e6),
+             (long)llround(mapViewerLat * 1e6), (long)llround(mapViewerLon * 1e6),
+             (int)mapViewerZoom, (int)lroundf(s_fusedHeading), (int)mapAutoFollow,
+             (int)AsyncNavRouting::instance().isNavigating(),
+             (int)AsyncNavRouting::instance().getCurrentTurnIndex(),
+             (unsigned)(AsyncNavRouting::instance().getDistanceToNextTurnM() / 5.0f),
+             (unsigned)(g_mapCache.hasPendingTiles ? (millis() / 32) : 0),
+             (int)darkTheme, (int)mapOptionsOpen, (int)mapSelfLocOpen,
+             (unsigned)(AsyncNavRouting::instance().isTurnAlertActive() ? ((millis() / 200) % 2) : 0));
+    state = mbuf;
+  }
+  else if((welcomeOpen || quickOpen) && homePage == HOME_SENSORS) state="sensors:"+String(millis()/250)+":"+String(antHR)+":"+String(antCad)+":"+String((int)(antSpeed*10))+":"+String(antPower)+":"+String(bleCount())+":"+String((int)antReady)+":"+String((int)bleIsWaiting())+":"+String(bleFoundCount)+":"+String(sensorsGuideSubpage)+":"+String(darkTheme);
   else if((welcomeOpen || quickOpen) && homePage == HOME_WEATHER) {
     char sbuf[128];
     snprintf(sbuf, sizeof(sbuf), "weather:%d:%u:%d:%d:%d:%d:%d:%u:%d:%d",
@@ -3862,6 +4829,26 @@ bool drawLifecycleScreen() {
              (int)darkTheme);
     state = sbuf;
   }
+  else if((welcomeOpen || quickOpen) && (homePage == HOME_STRAVSYNC || (isLibrary() && archiveShareOpen) || (homePage == HOME_SETTINGS && (settingsPage == SET_STRAVA_AUTH || settingsPage == SET_STRAVA_AUTH_KB)))) {
+    char sbuf[112];
+    int activeKey = (kbPressedKey >= 0 && (millis() - kbPressedMs < 160UL)) ? kbPressedKey : -1;
+    StravaSyncService& strava = StravaSyncService::instance();
+    snprintf(sbuf, sizeof(sbuf), "stravsync:%d:%d:%u:%d:%d:%d:%d:%d:%d:%d:%d:%lu",
+             (int)archiveShareMode, (int)settingsPage, (unsigned)uiRevision, (int)homePage,
+             (int)stravaAuthEdit.length(), (int)strava.hasAuthConfig(),
+             (int)strava.getAutoSync(), (int)strava.getUploadState(),
+             (int)strava.getProgress(), stravaFilesScroll,
+             activeKey, strava.isUploading() ? (unsigned long)(millis() / 40UL) : (unsigned long)(WiFi.status() == WL_CONNECTED ? 1 : 0));
+    state = sbuf;
+  }
+  else if((welcomeOpen || quickOpen) && homePage == HOME_HEARTRATE) {
+    char sbuf[96];
+    snprintf(sbuf, sizeof(sbuf), "hr:%lu:%d:%d:%lu:%d:%d:%u:%d",
+             (unsigned long)(millis() / 28UL), antHR, bleHR,
+             (unsigned long)antHrmPagesRx, (int)bleBusy, bleFoundCount,
+             (unsigned)uiRevision, (int)darkTheme);
+    state = sbuf;
+  }
   else if(welcomeOpen && !quickOpen) {
     char sbuf[64];
     snprintf(sbuf, sizeof(sbuf), "w:%d:%d:%d:%d:%u:%d:%d:%u:%d:%d",
@@ -3870,7 +4857,7 @@ bool drawLifecycleScreen() {
              bleCount(), (int)WiFi.status());
     state = sbuf;
   }
-  if(quickOpen && !shutdownDialog && !gpsWaiting && !gpsRadarInspector && !countdownStart && !countdownGoStart){previous="";return false;}
+  if(quickOpen && !screenLocked && !shutdownDialog && !gpsWaiting && !gpsRadarInspector && !countdownStart && !countdownGoStart){previous="";return false;}
   if(state.isEmpty()){previous="";return false;}
   if(state==previous)return true;
   previous=state;
@@ -4411,6 +5398,56 @@ static void quickTap(int x, int y) {
       return;
     }
     if(homePage==HOME_COMPASS){
+      if (compassCalModalOpen) {
+        if (compass.calibrating) {
+          if (x >= 8 && x <= 232 && y >= 166 && y <= 218) {
+            if (compass.finish()) {
+              compassCalModalOpen = false;
+              compassCalFailHint = false;
+            } else {
+              compassCalFailHint = true;
+            }
+            uiRevision++;
+            return;
+          }
+          if (x >= 8 && x <= 232 && y >= 228 && y <= 280) {
+            compass.calibrating = false;
+            compassCalModalOpen = false;
+            compassCalFailHint = false;
+            uiRevision++;
+            return;
+          }
+          return;
+        } else {
+          if (x >= 8 && x <= 232 && y >= 42 && y <= 94) {
+            compass.alignNorth();
+            compassCalModalOpen = false;
+            compassCalFailHint = false;
+            uiRevision++;
+            return;
+          }
+          if (x >= 8 && x <= 232 && y >= 104 && y <= 156) {
+            compass.start();
+            compassCalFailHint = false;
+            uiRevision++;
+            return;
+          }
+          if (x >= 8 && x <= 232 && y >= 166 && y <= 218) {
+            compass.clearAlignment();
+            compassCalModalOpen = false;
+            compassCalFailHint = false;
+            uiRevision++;
+            return;
+          }
+          if (x >= 8 && x <= 232 && y >= 228 && y <= 280) {
+            compassCalModalOpen = false;
+            compassCalFailHint = false;
+            uiRevision++;
+            return;
+          }
+          return;
+        }
+      }
       if (compassSubpage == 1) {
         // Tap within level dial (cx=120, cy=133, r=89) to zero calibration on-device
         int dx = x - 120;
@@ -4421,6 +5458,15 @@ static void quickTap(int x, int y) {
           return;
         }
       } else if (compassSubpage == 0) {
+        // Tap heading readout (X=4..118, Y=220..280) or center hub reticle (r<=40) to open Compass Cal / Align North
+        int dx = x - 120;
+        int dy = y - 120;
+        if ((x >= 4 && x <= 118 && y >= 220 && y <= 280) || (dx * dx + dy * dy <= 40 * 40)) {
+          compassCalModalOpen = true;
+          compassCalFailHint = false;
+          uiRevision++;
+          return;
+        }
         // Tap altitude box (X=120..236, Y=220..280) to recalibrate to 12m
         if (x >= 120 && x <= 236 && y >= 220 && y <= 280) {
           extern void calibrateAltitudeTo(float targetAltM);
@@ -4501,12 +5547,13 @@ static void quickTap(int x, int y) {
       }
       // Snap to my location (center 215, 265, radius 19)
       if ((x - 215)*(x - 215) + (y - 265)*(y - 265) <= 361) {
+        mapAutoFollow = true;
         if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0)) {
-          mapViewerLat = ride.lat;
-          mapViewerLon = ride.lon;
-          g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
-          uiRevision++;
+          mapViewerLat = (fabs(preciseLat) > 0.0001) ? preciseLat : (double)ride.lat;
+          mapViewerLon = (fabs(preciseLon) > 0.0001) ? preciseLon : (double)ride.lon;
+          g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 4);
         }
+        uiRevision++;
         return;
       }
       // Search button (center 25, 265, radius 19)
@@ -4536,11 +5583,13 @@ static void quickTap(int x, int y) {
           uiRevision++;
           return;
         } else if (routeLen > 1) {
+          mapAutoFollow = true;
           AsyncNavRouting::instance().startNavigation();
           mapViewerZoom = 3;
           uiRevision++;
           return;
         } else if (mapHasDest) {
+          mapAutoFollow = true;
           AsyncNavRouting::instance().requestRoute((float)mapDestLat, (float)mapDestLon);
           uiRevision++;
           return;
@@ -4657,11 +5706,27 @@ static void quickTap(int x, int y) {
           uiRevision++;
           return;
         }
+        bool activeSub = (sensorsGuideSubpage == 1 && (bleHRReady || (antHRMs && millis() - antHRMs < 4000 && antHR > 0))) ||
+                         (sensorsGuideSubpage == 2 && (bleSpeedReady || (antSpeedMs && millis() - antSpeedMs < 4000))) ||
+                         (sensorsGuideSubpage == 3 && (bleCadReady || (antCadMs && millis() - antCadMs < 4000))) ||
+                         (sensorsGuideSubpage == 4 && (blePowerReady || (antPowerMs && millis() - antPowerMs < 4000)));
+        if (!activeSub && !bleIsWaiting()) {
+          DiscoveredBleRow bleMatches[2];
+          int matchCount = collectMatchingBlePeers(sensorsProfileMaskForSubpage(sensorsGuideSubpage), bleMatches, 2);
+          for (int i = 0; i < matchCount; i++) {
+            int ry = 104 + i * 52;
+            if (x >= 8 && x <= 232 && y >= ry && y <= ry + 46) {
+              bleRequest(2, bleMatches[i].idx);
+              sensorsScanStartMs = millis();
+              uiRevision++;
+              return;
+            }
+          }
+        }
         if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
-          antSearchAll();
-          bleRequest(1);
+          if (bleReady) bleRequest(1);
+          else antSearchAll();
           sensorsScanStartMs = millis();
-          sensorsGuideSubpage = 0;
           uiRevision++;
           return;
         }
@@ -4676,8 +5741,8 @@ static void quickTap(int x, int y) {
         if (x >= 122 && x <= 232) { sensorsGuideSubpage = 4; uiRevision++; return; }
       }
       if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
-        antSearchAll();
-        bleRequest(1);
+        if (bleReady) bleRequest(1);
+        else antSearchAll();
         sensorsScanStartMs = millis();
         uiRevision++;
         return;
@@ -4719,7 +5784,7 @@ static void quickTap(int x, int y) {
       }
       // Scrollable form rows (y >= 122..289)
       if (y >= 122 && x >= 8 && x <= 232) {
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
           int ry = 126 + i * 62 - assistScroll;
           if (y >= ry && y <= ry + 54) {
             AssistNowService& svc = AssistNowService::instance();
@@ -4736,6 +5801,8 @@ static void quickTap(int x, int y) {
             } else if (i == 3) {
               svc.setAutoSync(!svc.getAutoSync());
             } else if (i == 4) {
+              return; // Monthly quota info row (display only)
+            } else if (i == 5) {
               if (!svc.isConfigured()) {
                 assistFieldIndex = 0;
                 assistEditBuf = svc.getZtpToken();
@@ -4746,7 +5813,7 @@ static void quickTap(int x, int y) {
                 quickOpen = true;
                 quickDetail = 1; // Open Wi-Fi settings so user can connect hotspot
               }
-            } else if (i == 5) {
+            } else if (i == 6) {
               svc.clearCredentials();
             }
             uiRevision++;
@@ -4756,23 +5823,21 @@ static void quickTap(int x, int y) {
       }
       return;
     }
+    if (homePage == HOME_STRAVSYNC) {
+      if (y < 28 || y >= 290) return;
+      handleStravSyncTap(x, y);
+      return;
+    }
+    if (homePage == HOME_HEARTRATE) {
+      if (y < 28 || y >= 290) return;
+      tapHeartRateApp(x, y);
+      return;
+    }
     if(homePage==HOME_APPS){
       if(y < 26 || y >= 290) return;
       int hitApp = -1;
       if (appsLayoutMode == 2) {
-        static const int16_t kHoneyPos[10][2] = {
-          {  84,  94 },
-          { 156,  94 },
-          {  48, 156 },
-          { 120, 156 },
-          { 192, 156 },
-          {  84, 218 },
-          { 156, 218 },
-          {  84, 280 },
-          { 156, 280 },
-          { 120, 342 }
-        };
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 12; i++) {
           int cx = kHoneyPos[i][0];
           int cy = kHoneyPos[i][1] - appsScroll;
           int dx = x - cx;
@@ -4785,7 +5850,7 @@ static void quickTap(int x, int y) {
       } else if (appsListView) {
         const int rowH = 56;
         const int rowPitch = 64;
-        for (int i = 0; i < 10; i++) {
+        for (int i = 0; i < 12; i++) {
           int cardY = 34 + i * rowPitch - appsScroll;
           if (x >= 10 && x <= 235 && y >= cardY && y <= cardY + rowH) {
             hitApp = i;
@@ -4793,15 +5858,15 @@ static void quickTap(int x, int y) {
           }
         }
       } else {
-        for(int i = 0; i < 10; i++){
-          int col = i % 2;
-          int row = i / 2;
-          int cx = (col == 0) ? 68 : 172;
-          int cy = 68 + row * 114 - appsScroll;
+        for(int i = 0; i < 12; i++){
+          int col = i % 3;
+          int row = i / 3;
+          int cx = (col == 0) ? 44 : ((col == 1) ? 120 : 196);
+          int cy = 62 + row * 96 - appsScroll;
           int dx = x - cx;
           int dy = y - cy;
-          bool inCircle = (dx * dx + dy * dy <= 44 * 44);
-          bool inLabel = (abs(dx) <= 58 && (y >= cy + 34 && y <= cy + 64));
+          bool inCircle = (dx * dx + dy * dy <= 32 * 32);
+          bool inLabel = (abs(dx) <= 38 && (y >= cy + 20 && y <= cy + 62));
           if (inCircle || inLabel) {
             hitApp = i;
             break;
@@ -4810,18 +5875,21 @@ static void quickTap(int x, int y) {
       }
       if (hitApp >= 0) {
         if(hitApp == 0){ // Maps
+          mapAutoFollow = true;
           if(ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && ride.lat != 0.0){
-            mapViewerLat = ride.lat;
-            mapViewerLon = ride.lon;
+            mapViewerLat = (fabs(preciseLat) > 0.0001) ? preciseLat : (double)ride.lat;
+            mapViewerLon = (fabs(preciseLon) > 0.0001) ? preciseLon : (double)ride.lon;
           }
           homePage = HOME_MAPS;
           drawLoadingScreen("Loading Maps...", "Please wait!", HOME_MAPS);
-          g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+          g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 9);
           uiRevision++;
         }
         else if(hitApp == 1){ // Compass
           homePage = HOME_COMPASS;
           compassSubpage = 0;
+          compassCalModalOpen = false;
+          compassCalFailHint = false;
           drawLoadingScreen("Loading Compass...", "Please wait!", HOME_COMPASS);
           uiRevision++;
         }
@@ -4832,8 +5900,10 @@ static void quickTap(int x, int y) {
           if (!WeatherService::instance().getData().valid) {
             WeatherService::instance().loadFromSdCache();
           }
-          if (WiFi.status() == WL_CONNECTED && (!WeatherService::instance().getData().valid || WeatherService::instance().isDataStale())) {
-            if (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0f || ride.lon != 0.0f)) {
+          bool hasGpsLoc = ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0);
+          if (WiFi.status() == WL_CONNECTED && (!WeatherService::instance().getData().valid ||
+              WeatherService::instance().isDataStale(hasGpsLoc ? (float)ride.lat : 0.0f, hasGpsLoc ? (float)ride.lon : 0.0f))) {
+            if (hasGpsLoc) {
               WeatherService::instance().fetchWeather((float)ride.lat, (float)ride.lon);
             } else if (WeatherService::instance().hasSavedCoords()) {
               WeatherService::instance().fetchWeather(WeatherService::instance().savedLat(), WeatherService::instance().savedLon());
@@ -4877,6 +5947,17 @@ static void quickTap(int x, int y) {
           drawLoadingScreen("GPS Assist...", "Please wait!", HOME_GPS_ASSIST);
           uiRevision++;
         }
+        else if(hitApp == 10){ // StravaSync
+          homePage = HOME_STRAVSYNC;
+          archiveShareMode = 0;
+          drawLoadingScreen("StravaSync...", "Please wait!", HOME_STRAVSYNC);
+          uiRevision++;
+        }
+        else if(hitApp == 11){ // HeartRate
+          homePage = HOME_HEARTRATE;
+          drawLoadingScreen("HeartRate...", "Please wait!", HOME_HEARTRATE);
+          uiRevision++;
+        }
         return;
       }
     }
@@ -4913,6 +5994,8 @@ static void quickTap(int x, int y) {
       if (x < 120) {
         homePage = HOME_COMPASS;
         compassSubpage = 0;
+        compassCalModalOpen = false;
+        compassCalFailHint = false;
         drawLoadingScreen("Loading Compass...", "Please wait!", HOME_COMPASS);
         uiRevision++;
       } else {
@@ -4957,6 +6040,9 @@ static void quickTap(int x, int y) {
           activityShortDiscardConfirm = false;
           activityEndConfirm = false;
           saveActivity();
+          if (StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
+            StravaSyncService::instance().startUpload(activityPath);
+          }
           ridePaused = false;
           welcomeOpen = true;
           homePage = HOME_MAIN;
@@ -4992,6 +6078,9 @@ static void quickTap(int x, int y) {
           }
           activityEndConfirm = false;
           saveActivity();
+          if (StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
+            StravaSyncService::instance().startUpload(activityPath);
+          }
           ridePaused = false;
           welcomeOpen = true;
           homePage = HOME_MAIN;
@@ -5090,12 +6179,12 @@ static void quickTap(int x, int y) {
     return;
   }
   if (quickDetail == 2 && x >= 8 && x <= 232 && y >= 220 && y <= 284) {
-    bleRequest(1);
-    bleQuickScanMs = millis();
+    if (!bleIsWaiting() && bleRequest(1)) bleQuickScanMs = millis();
     uiRevision++;
     return;
   }
   if (quickDetail == 4 && x >= 8 && x <= 232 && y >= 220 && y <= 284) {
+    if (bleIsWaiting()) return;
     antSearchAll();
     antQuickScanMs = millis();
     uiRevision++;
@@ -5149,6 +6238,8 @@ static void quickTap(int x, int y) {
     quickDetail = 0;
     screenLocked = true;
     lockScreenMode = LOCK_HERO;
+    pinInput = "";
+    pinError = false;
     uiRevision++;
     return;
   } else if (tile == 7) {
@@ -5204,6 +6295,10 @@ static void serviceKineticScroll() {
       appsScroll = next;
     } else if (welcomeOpen && !quickOpen && homePage == HOME_WEATHER) {
       scrollVelocity = 0.0f;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_STRAVSYNC && archiveShareMode == 5) {
+      int next = constrain((int)roundf(stravaFilesScroll + scrollVelocity), 0, stravaFilesMaxScroll);
+      if (next == stravaFilesScroll || next == 0 || next == stravaFilesMaxScroll) scrollVelocity = 0.0f;
+      stravaFilesScroll = next;
     } else if (welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD) {
       int maxS = (assistView == ASSIST_VIEW_GUIDE) ? ASSIST_GUIDE_MAX_SCROLL : ASSIST_FORM_MAX_SCROLL;
       int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
@@ -5211,7 +6306,7 @@ static void serviceKineticScroll() {
       if (next == sc || next == 0 || next == maxS) scrollVelocity = 0.0f;
       sc = next;
     } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC)) {
-      int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 200);
+      int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 260);
       int next = constrain((int)roundf(settingsScroll + scrollVelocity), 0, maxS);
       if (next == settingsScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       settingsScroll = next;
@@ -5349,6 +6444,8 @@ static void pollQuickTouch() {
       resetSleepTapState();
       analogWrite(5, 0); // Turn off LCD backlight completely
       if (screenLockEnabled && !screenLocked) {
+        quickOpen = false;
+        quickDetail = 0;
         screenLocked = true;
         lockScreenMode = LOCK_HERO;
         pinInput = "";
@@ -5567,7 +6664,8 @@ static void pollQuickTouch() {
           }
         }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_MAPS){
-        if (mapPanGesture) {
+        if (mapPanGesture && !AsyncNavRouting::instance().isNavigating()) {
+          mapAutoFollow = false;
           float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
           float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
           float rad = radians(rotHeading);
@@ -5582,7 +6680,7 @@ static void pollQuickTouch() {
           double dYm = dY_unrot / max(0.0001f, scale);
           mapViewerLon = startPanLon - (dXm / max(0.0001, co * 111320.0));
           mapViewerLat = startPanLat + (dYm / 111320.0);
-          g_mapCache.updatePosition(mapViewerLat, mapViewerLon);
+          g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 2);
           uiRevision++;
         }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_APPS){
@@ -5601,6 +6699,19 @@ static void pollQuickTouch() {
         if(offset!=appsScroll){appsScroll=offset;uiRevision++;}
       } else if(welcomeOpen && !quickOpen && homePage == HOME_WEATHER){
         // Fixed 2-page weather app: no vertical scrolling
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_STRAVSYNC && archiveShareMode == 5){
+        uint32_t now = millis();
+        if (lastTouchYMs > 0 && now > lastTouchYMs) {
+          uint32_t dt = now - lastTouchYMs;
+          if (dt <= 60) {
+            float v = (float)(lastTouchY - y) / (float)dt * 16.0f;
+            scrollVelocity = 0.45f * scrollVelocity + 0.55f * v;
+          }
+        }
+        lastTouchY = y;
+        lastTouchYMs = now;
+        int offset = constrain(startScroll + startY - y, 0, stravaFilesMaxScroll);
+        if (offset != stravaFilesScroll) { stravaFilesScroll = offset; uiRevision++; }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD){
         uint32_t now = millis();
         if (lastTouchYMs > 0 && now > lastTouchYMs) {
@@ -5627,7 +6738,7 @@ static void pollQuickTouch() {
         }
         lastTouchY = y;
         lastTouchYMs = now;
-        int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 200);
+        int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 260);
         int offset=constrain(startScroll+startY-y,0,maxS);
         if(offset!=settingsScroll){settingsScroll=offset;uiRevision++;}
       } else if (quickOpen) {
@@ -5699,7 +6810,7 @@ static void pollQuickTouch() {
       bool mapPannedAway = hasCenter && (!hasGps || fabs(mapViewerLat - ride.lat) > 0.0001 || fabs(mapViewerLon - ride.lon) > 0.0001);
       bool inBottomButton = (x >= 46 && x <= 194 && y >= 246 && y <= 288 && (mapHasDest || routeLen > 1 || AsyncNavRouting::instance().isFetchingRoute()));
       bool inButtons = mapSelfLocOpen || (x >= 195 && y <= 145) || (x <= 45 && y >= 245) || (x >= 195 && y >= 245) || inBottomButton || (x <= 110 && y >= 32 && y <= 72 && (mapHasDest || mapPannedAway));
-      mapPanGesture = !inButtons && hasCenter;
+      mapPanGesture = !inButtons && hasCenter && !AsyncNavRouting::instance().isNavigating();
       if (mapPanGesture) {
         startPanLat = mapViewerLat;
         startPanLon = mapViewerLon;
@@ -5709,6 +6820,9 @@ static void pollQuickTouch() {
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_WEATHER && y >= 28 && y < 280){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=weatherScroll;
+      sliderGesture=false;
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_STRAVSYNC && archiveShareMode == 5 && y >= 28 && y < 290){
+      rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=stravaFilesScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
@@ -5793,22 +6907,22 @@ static void drawQuickSettings() {
                          "PHONE", phoneOk, 0x09A5, 0xCFF7, 0x475F, 0x0395);
 
       drawSensorPillTile(124, 38, 108, 78, CustomIcon::heartRateIcon,
-                         bleHRReady ? String(bleHR) : "--",
-                         bleHRReady ? "BPM" : "HRM",
-                         bleHRReady, 0x3800, 0xFDD0, 0xF800, 0xC800);
+                         bleSlotHrReady ? String(bleSlotHR) : "--",
+                         bleSlotHrReady ? "BPM" : "HRM",
+                         bleSlotHrReady, 0x3800, 0xFDD0, 0xF800, 0xC800);
 
-      bool scOk = bleSpeedReady || bleCadReady;
+      bool scOk = bleSlotSpeedReady || bleSlotCadReady;
       drawSensorPillTile(8, 126, 108, 78, CustomIcon::speedometerIcon,
-                         bleSpeedReady ? String(bleSpeed, 1) : (bleCadReady ? String(bleCad) : "--"),
-                         bleSpeedReady ? "KM/H" : (bleCadReady ? "RPM" : "SPD/CAD"),
+                         bleSlotSpeedReady ? String(bleSlotSpeed, 1) : (bleSlotCadReady ? String(bleSlotCad) : "--"),
+                         bleSlotSpeedReady ? "KM/H" : (bleSlotCadReady ? "RPM" : "SPD/CAD"),
                          scOk, 0x0A2C, 0xD7FB, 0x3DF7, 0x034E);
 
       drawSensorPillTile(124, 126, 108, 78, CustomIcon::powerIcon,
-                         blePowerReady ? String(blePower) : "--",
-                         blePowerReady ? "W" : "POWER",
-                         blePowerReady, 0x2900, 0xEEF7, 0xFE64, 0xAC63);
+                         bleSlotPowerReady ? String(bleSlotPower) : "--",
+                         bleSlotPowerReady ? "W" : "POWER",
+                         bleSlotPowerReady, 0x2900, 0xEEF7, 0xFE64, 0xAC63);
 
-      bool bleScanActive = (bleQuickScanMs > 0 && (millis() - bleQuickScanMs < 5000));
+      bool bleScanActive = bleIsWaiting();
       uint16_t btnBg = bleScanActive ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x09A5 : 0xCFF7);
       uint16_t btnFg = bleScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0x475F : 0x0395);
       display.fillRoundRect(8, 224, 224, 54, 27, btnBg);
@@ -5849,12 +6963,13 @@ static void drawQuickSettings() {
                          antCadOk ? "RPM" : "CAD",
                          antCadOk, 0x2100, 0xFDE7, 0xFA60, 0xD400);
 
-      bool antScanActive = (antQuickScanMs > 0 && (now - antQuickScanMs < 5000));
-      uint16_t btnBg = antScanActive ? (darkTheme ? 0x0940 : 0xD753) : (darkTheme ? 0x2100 : 0xFDE7);
-      uint16_t btnFg = antScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (darkTheme ? 0xFA60 : 0xD400);
+      bool bleWaitNow = bleIsWaiting();
+      bool antScanActive = !bleWaitNow && (antQuickScanMs > 0 && (now - antQuickScanMs < 5000));
+      uint16_t btnBg = antScanActive ? (darkTheme ? 0x0940 : 0xD753) : (bleWaitNow ? qCardBg : (darkTheme ? 0x2100 : 0xFDE7));
+      uint16_t btnFg = antScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (bleWaitNow ? uiMuted() : (darkTheme ? 0xFA60 : 0xD400));
       display.fillRoundRect(8, 224, 224, 54, 27, btnBg);
       if (!darkTheme) display.drawRoundRect(8, 224, 224, 54, 27, btnFg);
-      const char* lbl = antReady ? (antScanActive ? "SEARCHING" : "PAIR ANT+") : "STANDBY";
+      const char* lbl = bleWaitNow ? "PAUSED" : (antReady ? (antScanActive ? "SEARCHING" : "PAIR ANT+") : "STANDBY");
       int bw = 20 + 8 + textWidth(lbl, 2);
       int bx = 8 + (224 - bw) / 2;
       drawCustomIcon(display, bx, 241, btnFg, CustomIcon::antIconLarge, 20, 20);

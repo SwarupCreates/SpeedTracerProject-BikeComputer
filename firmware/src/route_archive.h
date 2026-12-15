@@ -1,6 +1,17 @@
 #pragma once
 struct ArchivePoint {double lat,lon;float ele;};
-ArchivePoint preview[MAX_ROUTE];int previewLen=0;
+ArchivePoint* preview = nullptr;int previewLen=0;
+
+struct PsramScratch {
+  char* p = nullptr;
+  explicit PsramScratch(size_t n) {
+    p = (char*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = (char*)malloc(n);
+  }
+  ~PsramScratch() {
+    if (p) heap_caps_free(p);
+  }
+};
 float previewKm=0,previewGain=0;bool previewElevation=false;
 String previewPath,completedText;JsonDocument archiveSummary;
 
@@ -52,7 +63,9 @@ static bool readGPX(String path){
   uint32_t totalDuration=0, movingDuration=0;
   float lastSpd=0;
   const int CHUNK_SIZE=4096;
-  static char buf[CHUNK_SIZE+256];
+  PsramScratch bufGuard(CHUNK_SIZE+256);
+  char* buf=bufGuard.p;
+  if(!buf)return false;
 
   for(int pass=0;pass<2;pass++){
     File f=SD_MMC.open(path,FILE_READ);if(!f)return false;
@@ -330,7 +343,9 @@ static void loadArchiveCsv(String csvPath){
   }
 
   const int CHUNK_SIZE=2048;
-  static char buf[CHUNK_SIZE+128];
+  PsramScratch bufGuard(CHUNK_SIZE+128);
+  char* buf=bufGuard.p;
+  if(!buf)return;
   int carry=0;
   bool headerSkipped=false;
 

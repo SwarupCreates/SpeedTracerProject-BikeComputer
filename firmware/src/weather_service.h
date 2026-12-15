@@ -286,6 +286,39 @@ public:
     return true;
   }
 
+  static bool containsWordICase(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    size_t nLen = strlen(needle);
+    for (size_t i = 0; haystack[i] != '\0'; i++) {
+      size_t j = 0;
+      while (j < nLen && haystack[i + j] != '\0' &&
+             tolower((unsigned char)haystack[i + j]) == tolower((unsigned char)needle[j])) {
+        j++;
+      }
+      if (j == nLen) return true;
+    }
+    return false;
+  }
+
+  static bool isMicroSubdivision(const char* val) {
+    if (!val || !val[0]) return true;
+    return containsWordICase(val, "block") ||
+           containsWordICase(val, "sector") ||
+           containsWordICase(val, "ward") ||
+           containsWordICase(val, "pocket") ||
+           containsWordICase(val, "phase");
+  }
+
+  static float calcDistanceKm(float lat1, float lon1, float lat2, float lon2) {
+    float rLat1 = lat1 * (PI / 180.0f);
+    float rLat2 = lat2 * (PI / 180.0f);
+    float dLat = (lat2 - lat1) * (PI / 180.0f);
+    float dLon = (lon2 - lon1) * (PI / 180.0f);
+    float a = sinf(dLat * 0.5f) * sinf(dLat * 0.5f) +
+              cosf(rLat1) * cosf(rLat2) * sinf(dLon * 0.5f) * sinf(dLon * 0.5f);
+    return 6371.0f * 2.0f * asinf(constrain(sqrtf(a), 0.0f, 1.0f));
+  }
+
   static void copyCleanLoc(char* dst, size_t dstSize, const char* src) {
     if (!dst || dstSize == 0) return;
     if (!src || !src[0]) { dst[0] = '\0'; return; }
@@ -307,6 +340,7 @@ public:
     }
 
     char resolved[32] = {0};
+    char fallbackResolved[32] = {0};
 
     // Primary: Photon OSM reverse geocoder (compact JSON returning neighbourhood/locality/city)
     {
@@ -330,8 +364,11 @@ public:
               for (const char* k : keys) {
                 const char* val = props[k] | "";
                 if (val[0] != '\0') {
-                  copyCleanLoc(resolved, sizeof(resolved), val);
-                  if (resolved[0] != '\0') break;
+                  if (fallbackResolved[0] == '\0') copyCleanLoc(fallbackResolved, sizeof(fallbackResolved), val);
+                  if (!isMicroSubdivision(val)) {
+                    copyCleanLoc(resolved, sizeof(resolved), val);
+                    if (resolved[0] != '\0') break;
+                  }
                 }
               }
             }
@@ -360,14 +397,22 @@ public:
             for (const char* k : keys) {
               const char* val = bdoc[k] | "";
               if (val[0] != '\0') {
-                copyCleanLoc(resolved, sizeof(resolved), val);
-                if (resolved[0] != '\0') break;
+                if (fallbackResolved[0] == '\0') copyCleanLoc(fallbackResolved, sizeof(fallbackResolved), val);
+                if (!isMicroSubdivision(val)) {
+                  copyCleanLoc(resolved, sizeof(resolved), val);
+                  if (resolved[0] != '\0') break;
+                }
               }
             }
           }
         }
         http.end();
       }
+    }
+
+    if (resolved[0] == '\0' && fallbackResolved[0] != '\0') {
+      strncpy(resolved, fallbackResolved, sizeof(resolved) - 1);
+      resolved[sizeof(resolved) - 1] = '\0';
     }
 
     if (resolved[0] != '\0') {
@@ -460,8 +505,17 @@ public:
     return true;
   }
 
-  bool isDataStale() const {
+  bool isSavedLocationDistant(float curLat, float curLon, float maxKm = 2.0f) const {
+    if (!m_hasSavedCoords) return false;
+    if (!isfinite(curLat) || !isfinite(curLon) || (curLat == 0.0f && curLon == 0.0f)) return false;
+    return calcDistanceKm(curLat, curLon, m_savedLat, m_savedLon) > maxKm;
+  }
+
+  bool isDataStale(float curLat = 0.0f, float curLon = 0.0f) const {
     if (!m_data.valid || m_data.isOfflineCache || m_data.locationName[0] == '\0') return true;
+    if (m_hasSavedCoords && isfinite(curLat) && isfinite(curLon) && (curLat != 0.0f || curLon != 0.0f)) {
+      if (calcDistanceKm(curLat, curLon, m_savedLat, m_savedLon) >= 0.8f) return true;
+    }
     return (millis() - m_data.lastFetchMs > 1800000UL); // 30 minutes
   }
 
@@ -523,12 +577,13 @@ public:
   void executeFetch() {
     float lat = m_pendingLat;
     float lon = m_pendingLon;
+    // Default coordinate label only if both live geocoder services fail
+    bool movedFromSaved = m_hasSavedCoords && (calcDistanceKm(lat, lon, m_savedLat, m_savedLon) >= 0.5f);
     m_savedLat = lat;
     m_savedLon = lon;
     m_hasSavedCoords = true;
 
-    // Default coordinate label only if both live geocoder services fail
-    if (m_data.locationName[0] == '\0' || (m_geoValid && (fabsf(lat - m_geoLat) >= 0.004f || fabsf(lon - m_geoLon) >= 0.004f))) {
+    if (m_data.locationName[0] == '\0' || movedFromSaved || (m_geoValid && calcDistanceKm(lat, lon, m_geoLat, m_geoLon) >= 0.5f)) {
       snprintf(m_data.locationName, sizeof(m_data.locationName), "%.2f%c, %.2f%c",
                fabsf(lat), (lat >= 0.0f) ? 'N' : 'S',
                fabsf(lon), (lon >= 0.0f) ? 'E' : 'W');

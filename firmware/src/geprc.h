@@ -54,6 +54,7 @@ class GeprcGps {
     if(len!=92 || cls!=1 || id!=7)return;
     fixType = p[20];
     hAccM = u32(40) * 0.001f;
+    vAccM = u32(44) * 0.001f;
     sAccKmh = u32(68) * 0.0036f;
     pdop = (p[76] + 256 * p[77]) * 0.01f;
     lastPvt = millis();
@@ -61,6 +62,9 @@ class GeprcGps {
     if(!(p[21]&1) || p[20]<2 || p[20]>4 || p[23]<4 || hAccM > 60.0f)return;
     double lat=i32(28)*1e-7,lon=i32(24)*1e-7;
     if(lat==0.0 && lon==0.0)return;
+    latDeg = lat;
+    lonDeg = lon;
+    lastValidPvtMs = lastPvt;
     double al=fabs(lat),ao=fabs(lon);
     double la=int(al)*100+(al-int(al))*60,lo=int(ao)*100+(ao-int(ao))*60;
     char s[180],tm[16]="",dt[16]="";
@@ -70,7 +74,8 @@ class GeprcGps {
     snprintf(s,sizeof(s),"GPGGA,%s,%010.5f,%c,%011.5f,%c,1,%02u,,%.3f,M,0,M,,",tm,la,lat<0?'S':'N',lo,lon<0?'W':'E',p[23],i32(36)*0.001);sentence(gps,s);
   }
 public:
-  float pdop=99,hAccM=999.0f,sAccKmh=999.0f;uint8_t fixType=0;uint32_t lastPvt=0,lastMessage=0,lastStatus=0,lastGsvMs=0,lastNavPvtMs=0;uint8_t satellitesUsed=0,satellitesInView=0;
+  double latDeg=0.0, lonDeg=0.0;
+  float pdop=99,hAccM=999.0f,vAccM=999.0f,sAccKmh=999.0f;uint8_t fixType=0;uint32_t lastPvt=0,lastValidPvtMs=0,lastMessage=0,lastStatus=0,lastGsvMs=0,lastNavPvtMs=0;uint8_t satellitesUsed=0,satellitesInView=0;
   uint32_t mgaAckOkCount=0, mgaAckFailCount=0, lastMgaAckMs=0;
   uint8_t lastMgaAckInfoCode=0;
   bool assistInjectActive=false;
@@ -140,13 +145,16 @@ public:
     static uint32_t ms=0,cfgMs=0;
     uint32_t now=millis();
     if (assistInjectActive) return;
-    // Re-apply UBX stream/nav config if module booted after setup() or sport/rate changed
+    // Re-apply UBX stream/nav config quickly when rate/model changes, or on stream timeout scaled to measRateMs
     bool configChanged = (cfgDynModel != dynModel || cfgMeasRateMs != measRateMs);
-    if((lastNavPvtMs==0 || now-lastNavPvtMs>3000 || configChanged) && now-cfgMs>=3000){
+    uint32_t staleStreamMs = max<uint32_t>(3500UL, (uint32_t)measRateMs * 2UL + 1500UL);
+    bool timedOut = (lastNavPvtMs == 0 || (now - lastNavPvtMs > staleStreamMs));
+    if ((configChanged && (cfgMs == 0 || now - cfgMs >= 250)) || (timedOut && (now - cfgMs >= staleStreamMs))) {
       cfgMs=now;
       configure(port, dynModel, measRateMs);
     }
-    if(now-ms<1000 || now-lastPvt<1000)return;
+    uint32_t pollGateMs = max<uint32_t>(1500UL, (uint32_t)measRateMs + 500UL);
+    if(now-ms<pollGateMs || now-lastPvt<pollGateMs)return;
     ms=now;
     const uint8_t request[]={0xB5,0x62,1,7,0,0,8,0x19};
     port.write(request,sizeof(request));
@@ -287,17 +295,83 @@ public:
 class GeprcCompass {
   bool write(uint8_t r,uint8_t v){Wire.beginTransmission(0x0D);Wire.write(r);Wire.write(v);return Wire.endTransmission()==0;}
   bool read(uint8_t r,uint8_t *p,uint8_t n){Wire.beginTransmission(0x0D);Wire.write(r);if(Wire.endTransmission()!=0)return false;if(Wire.requestFrom(uint8_t(0x0D),n)!=n)return false;for(int i=0;i<n;i++)p[i]=Wire.read();return true;}
-  float offset[2]={0,0},scale[2]={1,1};int16_t mn[2],mx[2];uint32_t sampleMs=0;
+  float offset[3]={0,0,0},scale[3]={1,1,1};int16_t mn[3]{},mx[3]{};uint32_t sampleMs=0;
 public:
-  bool ready=false,calibrated=false,calibrating=false,inStandby=false;uint32_t lastSample=0;float heading=0,yawOffset=0,declination=0;int16_t raw[3]{};uint8_t failCount=0;
+  bool ready=false,calibrated=false,calibrating=false,inStandby=false,zCalibrated=false;
+  uint32_t lastSample=0;
+  float heading=0,lastRawMagHeading=0,yawOffset=0,declination=0;
+  int16_t raw[3]{};uint8_t failCount=0;
   void setStandby(bool standby){
     if(!ready) return;
     inStandby = standby;
   }
-  void begin(){Preferences p;p.begin("qmc",false);calibrated=p.getBool("valid",false);for(int i=0;i<2;i++){String k="o"+String(i);offset[i]=p.getFloat(k.c_str(),0);k="s"+String(i);scale[i]=p.getFloat(k.c_str(),1);}yawOffset=p.getFloat("yaw",0);declination=p.getFloat("decl",0);p.end();write(0x0B,0x01);ready=write(0x09,0x1D)||write(0x09,0x11);failCount=0;}
-  void start(){calibrating=true;calibrated=false;for(int i=0;i<2;i++){mn[i]=32767;mx[i]=-32768;}}
-  bool finish(){for(int i=0;i<2;i++)if(int(mx[i])-mn[i]<200)return false;float radius[2];for(int i=0;i<2;i++){offset[i]=(float(mx[i])+mn[i])/2;radius[i]=(float(mx[i])-mn[i])/2;}for(int i=0;i<2;i++)scale[i]=(radius[0]+radius[1])/(2*radius[i]);calibrating=false;calibrated=true;save();return true;}
-  void save(){Preferences p;p.begin("qmc",false);p.putBool("valid",calibrated);for(int i=0;i<2;i++){String k="o"+String(i);p.putFloat(k.c_str(),offset[i]);k="s"+String(i);p.putFloat(k.c_str(),scale[i]);}p.putFloat("yaw",yawOffset);p.putFloat("decl",declination);p.end();}
+  int span(int axis) const {
+    if (axis < 0 || axis >= 3) return 0;
+    return (mx[axis] >= mn[axis]) ? (int(mx[axis]) - int(mn[axis])) : 0;
+  }
+  void begin(){
+    Preferences p; p.begin("qmc",false);
+    calibrated = p.getBool("valid",false);
+    zCalibrated = p.getBool("zcal",false);
+    for(int i=0;i<3;i++){
+      String ko="o"+String(i), ks="s"+String(i);
+      offset[i]=p.getFloat(ko.c_str(),0.0f);
+      scale[i]=p.getFloat(ks.c_str(),1.0f);
+      if(!isfinite(scale[i]) || scale[i] <= 0.1f || scale[i] > 10.0f) scale[i]=1.0f;
+    }
+    yawOffset=p.getFloat("yaw",0.0f);
+    declination=p.getFloat("decl",0.0f);
+    p.end();
+    write(0x0B,0x01);
+    ready=write(0x09,0x1D)||write(0x09,0x11);
+    failCount=0;
+  }
+  void start(){
+    calibrating=true;calibrated=false;zCalibrated=false;
+    for(int i=0;i<3;i++){mn[i]=32767;mx[i]=-32768;}
+  }
+  bool finish(){
+    for(int i=0;i<2;i++) if(int(mx[i])-mn[i]<200) return false;
+    float radius[3]={1.0f,1.0f,1.0f};
+    for(int i=0;i<3;i++){
+      offset[i]=(float(mx[i])+mn[i])*0.5f;
+      radius[i]=fmaxf(1.0f, (float(mx[i])-mn[i])*0.5f);
+    }
+    if(int(mx[2])-mn[2] >= 350){
+      zCalibrated = true;
+      float avgR = (radius[0] + radius[1] + radius[2]) / 3.0f;
+      for(int i=0;i<3;i++) scale[i] = avgR / radius[i];
+    } else {
+      zCalibrated = false;
+      offset[2] = 0.0f; scale[2] = 1.0f;
+      float avgR = (radius[0] + radius[1]) * 0.5f;
+      scale[0] = avgR / radius[0];
+      scale[1] = avgR / radius[1];
+    }
+    calibrating=false;calibrated=true;save();return true;
+  }
+  void save(){
+    Preferences p; p.begin("qmc",false);
+    p.putBool("valid",calibrated);
+    p.putBool("zcal",zCalibrated);
+    for(int i=0;i<3;i++){
+      String ko="o"+String(i), ks="s"+String(i);
+      p.putFloat(ko.c_str(),offset[i]);
+      p.putFloat(ks.c_str(),scale[i]);
+    }
+    p.putFloat("yaw",yawOffset);
+    p.putFloat("decl",declination);
+    p.end();
+  }
+  bool alignNorth(){
+    yawOffset = fmodf(-lastRawMagHeading - declination + 720.0f, 360.0f);
+    save();
+    return true;
+  }
+  void clearAlignment(){
+    yawOffset = 0.0f;
+    save();
+  }
   void tryRecover(){
     static uint32_t lastRecoverMs = 0;
     if(millis() - lastRecoverMs < 1000) return;
@@ -308,7 +382,7 @@ public:
       failCount = 0;
     }
   }
-  void update(bool fullCapacity = true){
+  void update(bool fullCapacity = true, bool imuValid = false, float pitchRad = 0.0f, float rollRad = 0.0f){
     if(!ready) {
       tryRecover();
       return;
@@ -325,13 +399,24 @@ public:
     failCount = 0;
     lastSample = millis();
     for(int i = 0; i < 3; i++) raw[i] = int16_t(v[i*2] | uint16_t(v[i*2+1]) << 8);
-    if(calibrating) for(int i = 0; i < 2; i++){ mn[i] = min(mn[i], raw[i]); mx[i] = max(mx[i], raw[i]); }
-    // GEPRC M1025Q specifies CW0_DEG_FLIP (sensor inverted under ceramic antenna):
-    // Standard body frame: X is forward (-raw[0]), Y is right (+raw[1]), Z is down (-raw[2]).
-    // Assumes module arrow points toward the bicycle front, with ceramic antenna upward.
+    if(calibrating) for(int i = 0; i < 3; i++){ mn[i] = min(mn[i], raw[i]); mx[i] = max(mx[i], raw[i]); }
+    // GEPRC M1025Q (CW0_DEG_FLIP inverted under ceramic antenna) in FLU frame (Fwd, Left, Up):
+    // Fwd = -raw[0], Left = +raw[1], Up = -(Fwd x Left)'s Z_chip = -raw[2]
     float x = -(raw[0] - offset[0]) * scale[0];
     float y =  (raw[1] - offset[1]) * scale[1];
-    heading = fmodf(atan2f(y, x) * 180.0f / PI + yawOffset + declination + 720.0f, 360.0f);
+    float z = zCalibrated ? -(raw[2] - offset[2]) * scale[2] : 0.0f;
+    float hx = x, hy = y;
+    if (imuValid && zCalibrated && isfinite(pitchRad) && isfinite(rollRad) &&
+        fabsf(pitchRad) < 1.25f && fabsf(rollRad) < 1.25f) {
+      float cP = cosf(pitchRad), sP = sinf(pitchRad);
+      float cR = cosf(rollRad),  sR = sinf(rollRad);
+      float y1 = y * cR - z * sR;
+      float z1 = y * sR + z * cR;
+      hx = x * cP - z1 * sP;
+      hy = y1;
+    }
+    lastRawMagHeading = fmodf(atan2f(hy, hx) * 180.0f / PI + 720.0f, 360.0f);
+    heading = fmodf(lastRawMagHeading + yawOffset + declination + 720.0f, 360.0f);
   }
   bool usable(){return ready&&calibrated&&!calibrating&&millis()-lastSample<2000;}
 };

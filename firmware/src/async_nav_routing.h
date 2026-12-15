@@ -22,7 +22,7 @@ struct NavState;
 struct RideData;
 class CycleDisplay;
 
-extern RoutePoint route[];
+extern RoutePoint* route;
 extern int routeLen;
 extern NavState nav;
 extern RideData ride;
@@ -417,6 +417,15 @@ public:
     }
   }
 
+  void ensurePublicDns() {
+    if (WiFi.localIP() == IPAddress(0, 0, 0, 0)) return;
+    IPAddress origDns = WiFi.dnsIP(0);
+    IPAddress secDns = (origDns != IPAddress(0, 0, 0, 0) && origDns != IPAddress(8, 8, 8, 8))
+                       ? origDns : IPAddress(1, 1, 1, 1);
+    WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), IPAddress(8, 8, 8, 8), secDns);
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+
   // ── Route Discovery (Asynchronous over Wi-Fi Hotspot) ─────────────────────
 
   void requestRoute(float destLat, float destLon) {
@@ -798,11 +807,11 @@ public:
     }
   }
 
-  // ── Active Turn-by-Turn Navigation Logic (Core 1 500ms ticker) ────────────
+  // ── Active Turn-by-Turn Navigation Logic (Core 1 200ms ticker) ────────────
 
   void updateTBT(float curLat, float curLon, bool gpsFixed) {
     uint32_t now = millis();
-    if (now - m_tbtState.lastCheckMs < 500) return;
+    if (now - m_tbtState.lastCheckMs < 200) return;
     m_tbtState.lastCheckMs = now;
 
     // Timeout active turn alert after 2.5 seconds
@@ -825,30 +834,35 @@ public:
     float distM = distKm * 1000.0f;
     m_tbtState.distToNextTurnM = distM;
 
-    // Advance nav.routeIndex strictly sequentially along the route (smooth trail progression)
+    // Advance nav.routeIndex smoothly along the route (supports multiple closely-spaced nodes at high speed)
     if (routeLen > 1 && nav.routeIndex < routeLen - 1) {
-      float p0Lat = route[nav.routeIndex].lat;
-      float p0Lon = route[nav.routeIndex].lon;
-      float p1Lat = route[nav.routeIndex + 1].lat;
-      float p1Lon = route[nav.routeIndex + 1].lon;
+      int advanced = 0;
+      while (advanced < 8 && nav.routeIndex < routeLen - 1) {
+        float p0Lat = route[nav.routeIndex].lat;
+        float p0Lon = route[nav.routeIndex].lon;
+        float p1Lat = route[nav.routeIndex + 1].lat;
+        float p1Lon = route[nav.routeIndex + 1].lon;
 
-      float cosLat = cosf(radians(p0Lat));
-      float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
-      float dy = (p1Lat - p0Lat) * 111320.0f;
-      float segLenSq = dx * dx + dy * dy;
+        float cosLat = cosf(radians(p0Lat));
+        float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
+        float dy = (p1Lat - p0Lat) * 111320.0f;
+        float segLenSq = dx * dx + dy * dy;
 
-      if (segLenSq > 1.0f) {
-        float ux = (lon - p0Lon) * (111320.0f * cosLat);
-        float uy = (lat - p0Lat) * 111320.0f;
-        float t = (ux * dx + uy * dy) / segLenSq;
-        float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
-
-        // Advance to next waypoint only if user has traversed >= 85% of segment and is within 35m corridor
-        if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
+        if (segLenSq > 1.0f) {
+          float ux = (lon - p0Lon) * (111320.0f * cosLat);
+          float uy = (lat - p0Lat) * 111320.0f;
+          float t = (ux * dx + uy * dy) / segLenSq;
+          float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
+          if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
+            nav.routeIndex++;
+            advanced++;
+            continue;
+          }
+          break;
+        } else {
           nav.routeIndex++;
+          advanced++;
         }
-      } else {
-        nav.routeIndex++;
       }
 
       // Calculate true remaining road distance from current snapped route node to destination
@@ -1062,13 +1076,16 @@ private:
     // Monitor connection progress
     if (m_netState == NET_CONNECTING) {
       if (WiFi.status() == WL_CONNECTED) {
+        ensurePublicDns();
         m_netState = NET_CONNECTED;
         snprintf(m_statusMsg, sizeof(m_statusMsg), "Hotspot OK: %s", WiFi.localIP().toString().c_str());
-        Serial.printf("AsyncNavRouting: Wi-Fi connected to '%s'! IP: %s\n", m_hotspotSsid, WiFi.localIP().toString().c_str());
+        Serial.printf("AsyncNavRouting: Wi-Fi connected to '%s'! IP: %s DNS0: %s DNS1: %s\n",
+                      m_hotspotSsid, WiFi.localIP().toString().c_str(),
+                      WiFi.dnsIP(0).toString().c_str(), WiFi.dnsIP(1).toString().c_str());
 
         if (m_pendingRouteFetch) {
           m_pendingRouteFetch = false;
-          vTaskDelay(pdMS_TO_TICKS(300)); // Allow DHCP DNS stack to stabilize
+          vTaskDelay(pdMS_TO_TICKS(150)); // Allow DNS update to take effect
           doFetchRoute();
         }
       } else if (millis() - m_connectStartMs > 15000) {
@@ -1313,8 +1330,7 @@ private:
     IPAddress resolvedIP;
     if (!WiFi.hostByName("router.project-osrm.org", resolvedIP)) {
       Serial.println("AsyncNavRouting: DNS pre-check failed, configuring fallback DNS 8.8.8.8");
-      WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), IPAddress(8, 8, 8, 8), IPAddress(1, 1, 1, 1));
-      vTaskDelay(pdMS_TO_TICKS(150));
+      ensurePublicDns();
       WiFi.hostByName("router.project-osrm.org", resolvedIP);
     }
 

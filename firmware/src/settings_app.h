@@ -3,11 +3,16 @@ static void drawGlobalNav();
 RTC_DATA_ATTR static uint32_t rtc_last_epoch = 0;
 RTC_DATA_ATTR static uint32_t rtc_last_millis = 0;
 
-static void persistSystemTime() {
+static void persistSystemTime(bool force = false) {
   time_t now = time(nullptr);
   if (now >= 1704067200) {
     rtc_last_epoch = (uint32_t)now;
     rtc_last_millis = millis();
+    static uint32_t lastBackupMs = 0;
+    auto& clock = RtcClock::instance();
+    if (!force && ((clock.chipPresent && !clock.oscStopped) ||
+        (lastBackupMs && millis() - lastBackupMs < 1800000UL))) return;
+    lastBackupMs = millis();
     Preferences p;
     if (p.begin("clock", false)) {
       p.putULong("epoch", (uint32_t)now);
@@ -57,12 +62,12 @@ enum SettingsSubpage {
   SET_RESET,
   SET_POWER,
   SET_BATTERY,
-  SET_LOGS
+  SET_LOGS, SET_PORTAL
 };
 
 static SettingsSubpage settingsPage = SET_MAIN;
 static uint8_t logsTab = 0; // 0 = Events, 1 = Battery Graph, 2 = CPU/RAM Live
-static int logsScroll = 0;
+
 
 static int logsMaxScroll() {
   int cnt = SystemLogs::instance().getLogCount();
@@ -207,6 +212,7 @@ static void executeSoftReset() {
   if (rideStarted || activityFile) saveActivity();
   SystemLogs::instance().logShutdown(true);
   delay(600);
+  persistSystemTime(true);
   ESP.restart();
 }
 
@@ -819,12 +825,12 @@ static void drawLogsSettingsPage() {
     }
 
     int maxS = logsMaxScroll();
-    if (logsScroll > maxS) logsScroll = maxS;
-    if (logsScroll < 0) logsScroll = 0;
+    if (settingsScroll > maxS) settingsScroll = maxS;
+    if (settingsScroll < 0) settingsScroll = 0;
 
     for (int i = 0; i < cnt; i++) {
-      int y = 90 - logsScroll + i * 50;
-      if (y + 44 <= 88 || y >= 286) continue;
+      int y = 90 - settingsScroll + i * 50;
+      if (y < 62 || y >= 286) continue;
       const SysLogEntry& e = sys.getLogNewest(i);
 
       uint16_t dotCol = darkTheme ? 0x475F : 0x0395;
@@ -854,7 +860,7 @@ static void drawLogsSettingsPage() {
       label(30, y + 8, tBuf, 0, uiMuted());
 
       String msgStr = String(e.msg);
-      if (msgStr.length() > 30) msgStr = msgStr.substring(0, 28) + "..";
+      while (msgStr.length() && textWidth(msgStr, 0) > 208) msgStr.remove(msgStr.length() - 1);
       label(16, y + 24, msgStr, 0, uiFg());
     }
     // Mask header overlap while keeping nav/status clean
@@ -875,14 +881,14 @@ static void drawLogsSettingsPage() {
     int bCnt = sys.getBatCount();
     uint32_t cycStart = sys.getBatCycleStartEpoch();
     time_t nowEp = time(nullptr);
-    String spanStr = batteryCharging ? "Charging" : "Since full";
+    String spanStr = batteryCharging ? "Charging" : "Tracking";
     if (!batteryCharging && cycStart >= 1704067200UL && nowEp >= (time_t)cycStart) {
       uint32_t mins = (uint32_t)((nowEp - (time_t)cycStart) / 60L);
       char sb[28];
       if (mins >= 60) snprintf(sb, sizeof(sb), "Since full %luh%02lum", (unsigned long)(mins / 60), (unsigned long)(mins % 60));
       else snprintf(sb, sizeof(sb), "Since full %lum", (unsigned long)mins);
       spanStr = String(sb);
-    } else if (bCnt >= 2) {
+    } else if (!batteryCharging && bCnt >= 2) {
       const BatHistPoint& first = sys.getBatPoint(0);
       const BatHistPoint& last = sys.getBatPoint(bCnt - 1);
       int drop = (int)first.pct - (int)last.pct;
@@ -907,16 +913,18 @@ static void drawLogsSettingsPage() {
 
     uint16_t* fb = display.getBuffer();
     if (bCnt >= 2) {
-      uint32_t tMin = sys.getBatPoint(0).epoch ? sys.getBatPoint(0).epoch : sys.getBatPoint(0).uptimeSec;
-      uint32_t tMax = sys.getBatPoint(bCnt - 1).epoch ? sys.getBatPoint(bCnt - 1).epoch : sys.getBatPoint(bCnt - 1).uptimeSec;
-      bool useEpoch = (sys.getBatPoint(0).epoch >= 1704067200UL && sys.getBatPoint(bCnt - 1).epoch >= 1704067200UL);
+      bool useEpoch = sys.getBatPoint(0).epoch >= 1704067200UL;
+      for (int i = 1; i < bCnt; ++i)
+        if (sys.getBatPoint(i).epoch < sys.getBatPoint(i - 1).epoch) useEpoch = false;
+      uint32_t tMin = useEpoch ? sys.getBatPoint(0).epoch : 0;
+      uint32_t tMax = useEpoch ? sys.getBatPoint(bCnt - 1).epoch : bCnt - 1;
       if (tMax <= tMin) tMax = tMin + 1;
 
       int prevPx = gx;
       int prevPy = gy + gh - (gh * sys.getBatPoint(0).pct) / 100;
       for (int i = 1; i < bCnt; i++) {
         const BatHistPoint& bp = sys.getBatPoint(i);
-        uint32_t tv = useEpoch ? bp.epoch : bp.uptimeSec;
+        uint32_t tv = useEpoch ? bp.epoch : i;
         if (tv < tMin) tv = tMin;
         int px = gx + (int)(((uint64_t)(tv - tMin) * (uint64_t)gw) / (uint64_t)(tMax - tMin));
         px = constrain(px, gx, gx + gw);
@@ -970,7 +978,7 @@ static void drawLogsSettingsPage() {
 
     drawLogsResourceRow(8, 68,  "CPU Core 0", b0, c0, c0 >= SystemLogs::CPU_HIGH_PCT);
     drawLogsResourceRow(8, 120, "CPU Core 1", b1, c1, c1 >= SystemLogs::CPU_HIGH_PCT);
-    drawLogsResourceRow(8, 172, "Internal RAM", b2, hp, hp >= SystemLogs::RAM_HIGH_PCT);
+    drawLogsResourceRow(8, 172, "Internal RAM", b2, hp, hp >= SystemLogs::RAM_HIGH_PCT || sys.getFreeHeapKb() < 56);
     drawLogsResourceRow(8, 224, "PSRAM (8MB)", b3, pp, pp >= SystemLogs::PSRAM_HIGH_PCT);
   }
 }
@@ -981,7 +989,7 @@ static void tapLogsSettingsPage(int x, int y) {
       int tx = 8 + t * 76;
       if (x >= tx && x <= tx + 72) {
         logsTab = (uint8_t)t;
-        logsScroll = 0;
+        settingsScroll = 0;
         uiRevision++;
         return;
       }
@@ -989,7 +997,7 @@ static void tapLogsSettingsPage(int x, int y) {
   }
   if (logsTab == 0 && x >= 170 && x <= 236 && y >= 64 && y <= 90) {
     SystemLogs::instance().clearLogs();
-    logsScroll = 0;
+    settingsScroll = 0;
     uiRevision++;
     return;
   }
@@ -999,7 +1007,7 @@ static void drawSettingsApp() {
   initSecuritySettings();
 
   if (settingsPage == SET_MAIN) {
-    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Strava Auth", "Battery", "Logs", "Power", "Reset"};
+    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Strava Auth", "Battery", "Logs", "Power", "Reset", "Portal"};
     CustomIcon icons[] = {
       CustomIcon::themeSwitcherIcon,
       CustomIcon::languageIcon,
@@ -1009,11 +1017,11 @@ static void drawSettingsApp() {
       CustomIcon::batteryFullIcon,
       CustomIcon::systemIconLarge,
       CustomIcon::powerIcon,
-      CustomIcon::refreshIcon
+      CustomIcon::refreshIcon, CustomIcon::systemIconLarge
     };
 
     display.fillRect(0, 26, 240, 264, uiBg());
-    for (int i = 0; i < 9; i++) {
+    for (int i = 0; i < 10; i++) {
       int y = 38 - settingsScroll + i * 64;
       if (y + 54 <= 26 || y >= 286) continue;
       display.fillRoundRect(8, y, 224, 54, 27, uiCard());
@@ -1289,6 +1297,16 @@ static void drawSettingsApp() {
   else if (settingsPage == SET_POWER) {
     drawPowerMenuScreen(true);
   }
+  else if (settingsPage == SET_PORTAL) {
+    display.fillRect(0, 26, 240, 260, uiBg());
+    centeredLabel(0, 48, 240, "Ride portal", 2, uiFg());
+    centeredLabel(0, 90, 240, "Wi-Fi: CycloComp", 1, uiFg());
+    centeredLabel(0, 122, 240, "http://192.168.4.1", 1, uiFg());
+    centeredLabel(0, 154, 240, "Login: bike", 1, uiFg());
+    centeredLabel(0, 181, 240, "Wi-Fi and login password", 0, uiMuted());
+    centeredLabel(0, 205, 240, portalKey, 2, uiFg());
+    centeredLabel(0, 249, 240, "Closes after 3 min idle", 0, uiMuted());
+  }
   else if (settingsPage == SET_LOGS) {
     drawLogsSettingsPage();
   }
@@ -1304,15 +1322,16 @@ static void tapSettings(int x, int y) {
     if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
       int yScrolled = y - 38 + settingsScroll;
       int item = yScrolled / 64;
-      if (item >= 0 && item < 9 && (yScrolled % 64) < 54) {
+      if (item >= 0 && item < 10 && (yScrolled % 64) < 54) {
         if (item == 0) { settingsPage = SET_THEME; uiRevision++; }
         else if (item == 1) { settingsPage = SET_LANGUAGE; uiRevision++; }
         else if (item == 2) { settingsPage = SET_TIME_REGION; uiRevision++; }
         else if (item == 3) { settingsPage = SET_SECURITY; secMessage = ""; uiRevision++; }
         else if (item == 4) { settingsPage = SET_STRAVA_AUTH; stravaAuthReturnToSync = false; uiRevision++; }
         else if (item == 5) { settingsPage = SET_BATTERY; uiRevision++; }
-        else if (item == 6) { settingsPage = SET_LOGS; logsScroll = 0; uiRevision++; }
+        else if (item == 6) { settingsPage = SET_LOGS; logsTab = 0; settingsScroll = 0; uiRevision++; }
         else if (item == 7) { settingsPage = SET_POWER; uiRevision++; }
+        else if (item == 9) { settingsPage = SET_PORTAL; openPortal(); uiRevision++; }
         else if (item == 8) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
       }
     }

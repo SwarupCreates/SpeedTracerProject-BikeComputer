@@ -24,7 +24,8 @@
 
 static const char *TAG = "ant_espphy";
 
-uint32_t ant_espphy_ticks(void)
+// Called by decode_rx_desc inside the BLE ISR, including during flash writes.
+uint32_t IRAM_ATTR ant_espphy_ticks(void)
 {
     /* us * 32768 / 1e6 == us * 512 / 15625, exact in 64-bit */
     return (uint32_t)(((uint64_t)esp_timer_get_time() * 512u) / 15625u);

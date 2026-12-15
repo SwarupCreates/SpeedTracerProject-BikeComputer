@@ -724,12 +724,13 @@ public:
     if (WiFi.status() == WL_CONNECTED) {
       char url[256];
       snprintf(url, sizeof(url),
-               "http://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=false",
+               "https://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=false",
                userLon, userLat, destLon, destLat);
       Serial.printf("AsyncNavRouting: Fetching online lead-in: %s\n", url);
+      VerifiedClient verified;
       HTTPClient http;
       http.setTimeout(4000);
-      http.begin(url);
+      http.begin(verified, url);
       http.setUserAgent("ESP32-CycleComputer/1.0");
       http.addHeader("Accept", "application/json");
       int code = http.GET();
@@ -1027,6 +1028,8 @@ private:
   }
 
   void runWorkerStep() {
+    if (portalActive() && !(WiFi.getMode() & WIFI_MODE_AP)) restoreSoftApMode();
+    if (!portalActive() && (WiFi.getMode() & WIFI_MODE_AP)) WiFi.mode(WIFI_STA);
     // Process queued worker command
     WorkerCommand cmd = m_workerCmd;
     if (cmd != CMD_WORKER_NONE) {
@@ -1056,21 +1059,19 @@ private:
     }
 
     // Core 0 serialized Wi-Fi power transitions (eliminates SoftAP beacon & 15s scan draw during offline rides/GPS cold-start)
-    bool apClientConnected = (WiFi.getMode() & WIFI_MODE_AP) && (WiFi.softAPgetStationNum() > 0);
-    bool staConnected = (WiFi.getMode() & WIFI_MODE_STA) && (WiFi.status() == WL_CONNECTED);
-    bool allowQuiet = m_wantQuietRadio &&
-                      !staConnected &&
-                      !apClientConnected &&
+    bool allowQuiet = m_wantQuietRadio && !portalActive() &&
                       (m_netState != NET_CONNECTING) &&
                       (m_netState != NET_SCANNING) &&
                       (!m_isFetchingRoute);
     if (allowQuiet && !m_radioQuietActive) {
       WiFi.mode(WIFI_OFF);
+      m_netState = NET_DISCONNECTED;
+      wifiAntPause = false;
       m_radioQuietActive = true;
       Serial.println("AsyncNavRouting: Quiet radio mode ON (WiFi OFF for GPS/ride power saving)");
     } else if (!m_wantQuietRadio && m_radioQuietActive) {
       restoreSoftApMode();
-      Serial.println("AsyncNavRouting: Quiet radio mode OFF (SoftAP restored)");
+      Serial.println("AsyncNavRouting: Quiet radio mode OFF");
     }
 
     // Monitor connection progress
@@ -1115,7 +1116,7 @@ private:
       uiRevision++;
     }
 
-    // Auto-Connect to Saved or Open Networks if Available (suppressed in quiet workout/GPS cold-start mode)
+    // Auto-connect only to saved secured networks (suppressed in quiet workout/GPS cold-start mode)
     uint32_t now = millis();
     bool canAutoConnect = (!m_wantQuietRadio) &&
                           (!m_radioQuietActive) &&
@@ -1131,7 +1132,7 @@ private:
                         (m_lastAutoScanMs > 0 && (now - m_lastAutoScanMs >= 45000));
       if (timeToScan) {
         m_lastAutoScanMs = now;
-        Serial.println("AsyncNavRouting: Auto-connect: scanning for saved/open networks...");
+        Serial.println("AsyncNavRouting: Auto-connect: scanning for saved networks...");
         doScanWifi();
 
         char candSsid[33] = {0};
@@ -1142,7 +1143,7 @@ private:
           doConnectHotspot();
           uiRevision++;
         } else {
-          Serial.println("AsyncNavRouting: Auto-connect: no saved/open networks in range");
+          Serial.println("AsyncNavRouting: Auto-connect: no saved networks in range");
         }
       }
     }
@@ -1155,12 +1156,11 @@ private:
     int bestSavedRssi = -999;
     const char* bestSavedPass = "";
 
-    int bestOpenIdx = -1;
-    int bestOpenRssi = -999;
+
 
     for (int i = 0; i < m_scannedCount; i++) {
       const char* scSsid = m_scannedNetworks[i].ssid;
-      if (!scSsid || strlen(scSsid) == 0) continue;
+      if (!scSsid || !*scSsid || !m_scannedNetworks[i].isSecure) continue;
 
       // 1. Check if it's in our saved credentials list
       for (int k = 0; k < m_savedCredsCount; k++) {
@@ -1174,13 +1174,6 @@ private:
         }
       }
 
-      // 2. Check if it's an open network
-      if (!m_scannedNetworks[i].isSecure) {
-        if (m_scannedNetworks[i].rssi > bestOpenRssi) {
-          bestOpenRssi = m_scannedNetworks[i].rssi;
-          bestOpenIdx = i;
-        }
-      }
     }
 
     // Priority 1: Saved network in range
@@ -1192,39 +1185,48 @@ private:
       return true;
     }
 
-    // Priority 2: Open network in range
-    if (bestOpenIdx >= 0) {
-      strncpy(outSsid, m_scannedNetworks[bestOpenIdx].ssid, maxSsidLen - 1);
-      outSsid[maxSsidLen - 1] = '\0';
-      outPass[0] = '\0';
-      return true;
-    }
-
     return false;
   }
 
-  void doConnectHotspot() {
+  bool pauseAntForWifi() {
     wifiAntPause = true;
+    uint32_t start = millis();
+    while (antRadioActive) {
+      if (millis() - start >= 1500) {
+        wifiAntPause = false;
+        m_netState = NET_FAILED;
+        snprintf(m_statusMsg, sizeof(m_statusMsg), "ANT+ busy, retry Wi-Fi");
+        uiRevision++;
+        return false;
+      }
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+  }
+
+  void doConnectHotspot() {
+    if (!pauseAntForWifi()) return;
     m_netState = NET_CONNECTING;
     m_connectStartMs = millis();
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Connecting to %s...", m_hotspotSsid);
     Serial.printf("AsyncNavRouting: Connecting to '%s' on Core 0...\n", m_hotspotSsid);
 
-    // Switch to dual AP+STA so SoftAP remains active for phone while STA connects to hotspot
-    WiFi.mode(WIFI_AP_STA);
+    // Keep the AP available only for an explicitly opened portal.
+    WiFi.mode(portalActive() ? WIFI_AP_STA : WIFI_STA);
     WiFi.begin(m_hotspotSsid, (strlen(m_hotspotPass) > 0) ? m_hotspotPass : nullptr);
   }
 
   void doDisconnectHotspot() {
     WiFi.disconnect(false, true);
-    WiFi.mode(WIFI_AP);
+    WiFi.mode(portalActive() ? WIFI_AP_STA : WIFI_STA);
     m_netState = NET_DISCONNECTED;
+    wifiAntPause = false;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Hotspot disconnected");
     Serial.println("AsyncNavRouting: Wi-Fi disconnected, restored AP mode");
   }
 
   void doScanWifi() {
-    wifiAntPause = true;
+    if (!pauseAntForWifi()) return;
     m_netState = NET_SCANNING;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Scanning...");
     uiRevision++;
@@ -1259,16 +1261,7 @@ private:
     Serial.printf("AsyncNavRouting: Found %d networks\n", m_scannedCount);
     uiRevision++;
 
-    // Immediately connect if a known network is found
-    if (WiFi.status() != WL_CONNECTED && m_scannedCount > 0) {
-      char candSsid[33] = {0};
-      char candPass[65] = {0};
-      if (findAutoConnectCandidate(candSsid, sizeof(candSsid), candPass, sizeof(candPass))) {
-        Serial.printf("AsyncNavRouting: Auto-connecting to scanned network '%s'...\n", candSsid);
-        setHotspotCredentials(candSsid, candPass);
-        doConnectHotspot();
-      }
-    }
+    // Only the auto-connect caller selects and connects. Manual scans never save credentials.
     if (m_netState != NET_CONNECTING) wifiAntPause = false;
   }
 
@@ -1343,13 +1336,14 @@ private:
     // Dynamic HTTP GET request for encoded polyline geometry and turn steps
     char url[256];
     snprintf(url, sizeof(url),
-             "http://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=true",
+             "https://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=true",
              m_originLon, m_originLat, m_destLon, m_destLat);
     Serial.printf("AsyncNavRouting: Requesting URL: %s\n", url);
 
+    VerifiedClient verified;
     HTTPClient http;
     http.setTimeout(15000); // 15 seconds
-    http.begin(url);
+    http.begin(verified, url);
     http.setUserAgent("ESP32-CycleComputer/1.0");
     http.addHeader("Accept", "application/json");
     int httpCode = http.GET();
@@ -1608,8 +1602,9 @@ private:
   bool m_radioQuietActive;
 
   void restoreSoftApMode() {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP("CycloComp", "cycling1234");
+    WiFi.mode(portalActive() ? WIFI_AP_STA : WIFI_STA);
+    if (portalActive()) WiFi.softAP("CycloComp", portalKey);
+    m_lastAutoScanMs = 0;
     WiFi.setSleep(true);
     m_radioQuietActive = false;
   }

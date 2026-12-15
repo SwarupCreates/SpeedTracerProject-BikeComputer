@@ -10,7 +10,7 @@ volatile uint32_t antCadMs = 0;
 volatile int antPower = 0;
 volatile uint32_t antPowerMs = 0;
 volatile bool antReady = false;
-volatile bool antEnabled = true;
+volatile bool antEnabled = false;
 volatile uint32_t antWheelCircumMm = 2096;
 
 volatile uint16_t antHrmDevId = 0;
@@ -59,6 +59,7 @@ static void updateAntCadence(uint16_t cadTime, uint16_t cadRev, uint32_t now) {
     s_cadInit = true;
 }
 
+volatile uint32_t antWheelTurns = 0;
 static void updateAntSpeed(uint16_t spdTime, uint16_t spdRev, uint32_t now) {
     uint32_t circMm = antWheelCircumMm;
     if (circMm < 500 || circMm > 3000) circMm = 2096;
@@ -69,6 +70,7 @@ static void updateAntSpeed(uint16_t spdTime, uint16_t spdRev, uint32_t now) {
             uint32_t speed_mm_s = antplus_spdcad_speed_mm_s(s_prevSpdTime, spdTime, s_prevSpdRev, spdRev, circMm);
             float kmh = (float)speed_mm_s * 0.0036f;
             if (kmh <= 150.0f) {
+                if (drev <= 500) antWheelTurns += drev;
                 antSpeed = kmh;
                 s_lastSpdNewRevMs = now;
             }
@@ -213,23 +215,34 @@ void antSearchAll() {
     Serial.println("ANT+: Wildcard search re-triggered on all 5 channels");
 }
 
-String antGetResetTraceSummary() {
+#include <SD_MMC.h>
+extern bool sdOk;
+String antGetResetTraceSummary(bool watchdog) {
     size_t n = ant_espphy_trace_count();
-    if (n == 0) return "";
+    if (!watchdog || n == 0) {
+        ant_espphy_trace_reset(); // Never attribute an older boot's radio events to this run.
+        return "";
+    }
     String out = "ANT trace(";
     out += String((unsigned)n);
     out += "):";
     size_t start = (n > 4) ? (n - 4) : 0;
-    for (size_t i = start; i < n; i++) {
+    File trace;
+    if (sdOk) trace = SD_MMC.open("/crash_trace.txt", FILE_APPEND);
+    if (trace) trace.printf("INT_WDT epoch=%lu events=%u\n", (unsigned long)time(nullptr), (unsigned)n);
+    for (size_t i = 0; i < n; i++) {
         uint32_t t_us = 0;
         const char *tp = nullptr;
         uint8_t a = 0;
         uint16_t b = 0;
         if (ant_espphy_trace_get(i, &t_us, &tp, &a, &b) && tp) {
+            if (trace) trace.printf("%lu %s %u %u\n", (unsigned long)t_us, tp, (unsigned)a, (unsigned)b);
+            if (i < start) continue;
             out += " ";
             out += tp;
         }
     }
+    if (trace) trace.close();
     ant_espphy_trace_reset();
     return out;
 }

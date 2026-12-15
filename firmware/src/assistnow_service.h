@@ -509,8 +509,7 @@ private:
   }
 
   void runDownload() {
-    WiFiClientSecure client;
-    client.setInsecure();
+    VerifiedClient client;
     client.setTimeout(15);
 
     char activeChipcode[72] = {0};

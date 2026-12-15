@@ -16,6 +16,7 @@ struct BleSlot {
  uint32_t hrMs=0,cadMs=0,speedMs=0,powerMs=0;
  int hr=0,cad=0,power=0; float speed=0;
  uint32_t hrPkts=0,lastBeatMs=0; uint16_t rrMs=0;
+ uint32_t validTurns=0;
  uint32_t wheel=0; uint16_t wheelTime=0,crank=0,crankTime=0;
  bool wheelBase=false,crankBase=false;
  uint32_t wheelPktMs=0,wheelNewRevMs=0,crankPktMs=0,crankNewRevMs=0;
@@ -26,7 +27,9 @@ static BleSlot bleSlots[3];
 static BlePeer bleFound[16]; static int bleFoundCount=0;
 static bool bleReady=false,bleBusy=false;
 static volatile bool bleUserWait=false;
-static volatile bool wifiAntPause=false;
+#include <atomic>
+static std::atomic<bool> wifiAntPause{false};
+static std::atomic<bool> antRadioActive{false};
 static bool antDesiredOn=true;
 static int bleCommand=0,bleArg=0; // 1 scan, 2 connect discovered index, 3 forget slot
 static float bleCircum=2.096f;
@@ -150,7 +153,7 @@ static void bleRotation(BleSlot&s,const uint8_t*p,bool wheel,int ticks){
  uint16_t dt=t-(wheel?s.wheelTime:s.crankTime);
  if(base && (now-pktMs<=5000UL)){
   if(dt>0 && delta>0){
-   if(wheel){float v=delta*bleCircum*ticks*3.6f/dt;if(v<=150){s.speed=v;newRevMs=now;}}
+   if(wheel){float v=delta*bleCircum*ticks*3.6f/dt;if(v<=150 && delta<=500){s.validTurns+=delta;s.speed=v;newRevMs=now;}}
    else {float rpm=delta*60.0f*ticks/dt;if(rpm<=250){s.cad=lroundf(rpm);newRevMs=now;}}
   } else if(newRevMs==0 || (now-newRevMs>2500UL)){
    if(wheel)s.speed=0.0f; else s.cad=0;
@@ -209,7 +212,7 @@ static void bleConnect(int i){
 }
 
 static void startAntCoexistScan(){
- if(!antReady)return;
+ if(!antReady || wifiAntPause || !antEnabled)return;
  auto scan=NimBLEDevice::getScan();
  if(!scan || scan->isScanning())return;
  scan->setActiveScan(false);
@@ -244,7 +247,8 @@ static void bleWorker(void*){
   }else if(cmd==3&&arg>=0&&arg<3){auto c=bleSlots[arg].client;if(c)c->disconnect();xSemaphoreTake(bleMutex,portMAX_DELAY);bleSlots[arg]=BleSlot();bleSlots[arg].client=c;xSemaphoreGive(bleMutex);bleSave();}
   
   if(!antEnabled || wifiAntPause) {
-    if(antReady) antSensorsStop();
+    if(antReady) { stopAnyBleScan(); antSensorsStop(); }
+    antRadioActive = false;
   }
   // CTS Time Sync Handshake with connected phone (keep ANT+ stopped while BLE scan is paused)
   if(ctsSyncPending && phoneConnected && phoneClient){
@@ -282,7 +286,7 @@ static void bleWorker(void*){
 
   // Clear stale data immediately on link loss, and reconnect saved sensors periodically.
   for(auto&s:bleSlots)if(s.connected&&(!s.client||!s.client->isConnected())){xSemaphoreTake(bleMutex,portMAX_DELAY);s.connected=false;s.hrMs=s.cadMs=s.speedMs=s.powerMs=0;snprintf(s.status,sizeof(s.status),"Disconnected; retrying");xSemaphoreGive(bleMutex);}
-  if(millis()-retry>15000){
+  if(millis()-retry>(rideStarted ? 15000UL : 60000UL)){
    retry=millis();
    bool needRetry=false;
    for(int i=0;i<3;i++)if(bleSlots[i].peer.address[0]&&!bleSlots[i].connected){needRetry=true;break;}
@@ -295,15 +299,16 @@ static void bleWorker(void*){
   }
   bool pendingCmd=false;
   xSemaphoreTake(bleMutex,portMAX_DELAY);pendingCmd=(bleCommand!=0);xSemaphoreGive(bleMutex);
-  if(!antEnabled){
-   if(antReady) antSensorsStop();
-   stopAnyBleScan();
-  }else if(!pendingCmd && !wifiAntPause && !ctsSyncPending){
+  // Publish ownership before checking the Wi-Fi request, including startup/teardown.
+  antRadioActive = true;
+  if(antEnabled && !pendingCmd && !wifiAntPause && !ctsSyncPending){
    if(antDesiredOn && !antReady) antSensorsBegin();
    if(antReady) startAntCoexistScan();
-  }else if(wifiAntPause || ctsSyncPending){
-   if(antReady){antDesiredOn=true;antSensorsStop();}
+  }else if(antReady){
+   stopAnyBleScan();
+   antSensorsStop();
   }
+  antRadioActive = antReady;
   xSemaphoreTake(bleMutex,portMAX_DELAY);bleBusy=false;if(!bleCommand)bleUserWait=false;xSemaphoreGive(bleMutex);vTaskDelay(pdMS_TO_TICKS(100));
  }
 }
@@ -390,6 +395,7 @@ static void bleBegin(){
 
 static int bleHR=0;static bool bleHRReady=false,bleCadReady=false,bleSpeedReady=false,blePowerReady=false;
 static int bleSlotHR=0,bleSlotCad=0,bleSlotPower=0;static float bleSlotSpeed=0;
+static uint32_t wheelTurns = 0, wheelSource = 0;
 static bool bleSlotHrReady=false,bleSlotCadReady=false,bleSlotSpeedReady=false,bleSlotPowerReady=false;
 static float bleSpeed=0;static int bleCad=0,blePower=0;
 static bool bleHrFromBle=false,bleHrFromAnt=false;
@@ -402,6 +408,7 @@ static void bleReadings(){
  bleSlotHrReady=bleSlotCadReady=bleSlotSpeedReady=bleSlotPowerReady=false;
  bleSlotHR=bleSlotCad=bleSlotPower=0; bleSlotSpeed=0.0f;
  bleHrFromBle=bleHrFromAnt=false;
+ wheelSource=0;
  if(bleMutex){
   xSemaphoreTake(bleMutex,portMAX_DELAY);
   bleCircum=cfg.wheelCircumM;
@@ -414,27 +421,28 @@ static void bleReadings(){
     snprintf(bleHrmDevName,sizeof(bleHrmDevName),"%s",s.peer.name[0]?s.peer.name:"BLE HRM");
    }
    if(bleFresh(s.cadMs)){bleCad=s.cad;bleCadReady=true;bleSlotCad=s.cad;bleSlotCadReady=true;}
-   if(bleFresh(s.speedMs)){bleSpeed=s.speed;bleSpeedReady=true;bleSlotSpeed=s.speed;bleSlotSpeedReady=true;}
+   if(!wheelSource && bleFresh(s.speedMs)){wheelSource=1+(&s-bleSlots);wheelTurns=s.validTurns;bleSpeed=s.speed;bleSpeedReady=true;bleSlotSpeed=s.speed;bleSlotSpeedReady=true;}
    if(bleFresh(s.powerMs)){blePower=s.power;blePowerReady=true;bleSlotPower=s.power;bleSlotPowerReady=true;}
   }
   xSemaphoreGive(bleMutex);
  }
  antSensorsUpdate();
- if (antHRMs && (millis() - antHRMs < 5000) && antHR > 0) {
+ if (!bleSlotHrReady && antReady && antHRMs && (millis() - antHRMs < 5000) && antHR > 0) {
   bleHR = antHR;
   bleHRReady = true;
   bleHrFromAnt = true;
   bleHrFromBle = false;
  }
- if (antSpeedMs && (millis() - antSpeedMs < 5000)) {
+ if (!wheelSource && antReady && antSpeedMs && (millis() - antSpeedMs < 5000)) {
+  wheelSource = 0x10000UL + antSpdDevId; wheelTurns = antWheelTurns;
   bleSpeed = antSpeed;
   bleSpeedReady = true;
  }
- if (antCadMs && (millis() - antCadMs < 5000)) {
+ if (!bleSlotCadReady && antReady && antCadMs && (millis() - antCadMs < 5000)) {
   bleCad = antCad;
   bleCadReady = true;
  }
- if (antPowerMs && (millis() - antPowerMs < 5000)) {
+ if (!bleSlotPowerReady && antReady && antPowerMs && (millis() - antPowerMs < 5000)) {
   blePower = antPower;
   blePowerReady = true;
  }

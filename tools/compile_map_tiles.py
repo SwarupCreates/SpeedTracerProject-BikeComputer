@@ -66,6 +66,60 @@ def lat_lon_to_tile_frac(lat, lon, zoom=ZOOM_LEVEL):
     fy = y - ty
     return tx, ty, fx, fy
 
+def split_geometry(points, area=False):
+    """Intersect segments with the tile grid before quantizing local coordinates."""
+    result = defaultdict(list)
+
+    def local(p, x, y):
+        return tuple(max(0, min(4095, int((a-b)*4096))) for a,b in zip(p, (x,y)))
+
+    if area:
+        xs, ys = zip(*points)
+        for x in range(math.floor(min(xs)), math.floor(max(xs))+1):
+            for y in range(math.floor(min(ys)), math.floor(max(ys))+1):
+                ring = points
+                for axis, edge, side in ((0,x,1),(0,x+1,-1),(1,y,1),(1,y+1,-1)):
+                    if not ring:
+                        break
+                    out = []
+                    a = ring[-1]
+                    for b in ring:
+                        inside = (b[axis]-edge)*side >= 0
+                        if inside != ((a[axis]-edge)*side >= 0):
+                            t = (edge-a[axis])/(b[axis]-a[axis])
+                            out.append(tuple(u+t*(v-u) for u,v in zip(a,b)))
+                        if inside:
+                            out.append(b)
+                        a = b
+                    ring = out
+                poly = [local(p,x,y) for p in ring]
+                if len(set(poly)) >= 3:
+                    if poly[0] != poly[-1]:
+                        poly.append(poly[0])
+                    result[x,y].append(poly)
+        return result
+
+    for a,b in zip(points, points[1:]):
+        cuts = {0., 1.}
+        for u,v in zip(a,b):
+            for k in range(math.floor(min(u,v))+1, math.ceil(max(u,v))):
+                cuts.add((k-u)/(v-u))
+        ordered = sorted(cuts)
+        for start, stop in zip(ordered, ordered[1:]):
+            def at(t):
+                return tuple(u+t*(v-u) for u,v in zip(a,b))
+            x,y = map(math.floor, at((start+stop)/2))
+            left, right = local(at(start),x,y), local(at(stop),x,y)
+            if left == right:
+                continue
+            lines = result[x,y]
+            if lines and lines[-1][-1] == left:
+                lines[-1].append(right)
+            else:
+                lines.append([left,right])
+    return result
+
+
 class OsmFeatureExtractor(osmium.SimpleHandler):
     def __init__(self, bbox=None):
         super().__init__()
@@ -105,44 +159,20 @@ class OsmFeatureExtractor(osmium.SimpleHandler):
                 continue
             lat = n.location.lat
             lon = n.location.lon
-            if self.bbox:
-                # Filter bounding box with slight margin
-                min_lat, min_lon, max_lat, max_lon = self.bbox
-                if lat < min_lat or lat > max_lat or lon < min_lon or lon > max_lon:
-                    continue
             coords.append((lat, lon))
-
         if len(coords) < 2:
             return
-
-        # Segment coordinates across tiles
-        # Convert each point to continuous tile coordinates:
-        # X = tx + fx, Y = ty + fy
-        tile_segments = defaultdict(list)
-        current_tile = None
-        current_subpoly = []
-
+        if self.bbox:
+            south, west, north, east = self.bbox
+            lats, lons = zip(*coords)
+            if max(lats)<south or min(lats)>north or max(lons)<west or min(lons)>east:
+                return
+        points = []
         for lat, lon in coords:
-            tx, ty, fx, fy = lat_lon_to_tile_frac(lat, lon, ZOOM_LEVEL)
-            # 12-bit integer coord within tile (0..4095)
-            u = max(0, min(4095, int(fx * 4096.0)))
-            v = max(0, min(4095, int(fy * 4096.0)))
-            tkey = (tx, ty)
-
-            if current_tile is None:
-                current_tile = tkey
-                current_subpoly = [(u, v)]
-            elif current_tile == tkey:
-                current_subpoly.append((u, v))
-            else:
-                # Crossed tile boundary: save segment in current tile
-                if len(current_subpoly) >= 2:
-                    tile_segments[current_tile].append(current_subpoly)
-                current_tile = tkey
-                current_subpoly = [(u, v)]
-
-        if current_tile and len(current_subpoly) >= 2:
-            tile_segments[current_tile].append(current_subpoly)
+            tx, ty, fx, fy = lat_lon_to_tile_frac(lat, lon)
+            points.append((tx + fx, ty + fy))
+        area = feat_type in (FEAT_WATER, FEAT_PARK) and coords[0] == coords[-1]
+        tile_segments = split_geometry(points, area)
 
         # Add segments into self.tiles
         for tkey, polylines in tile_segments.items():
@@ -222,7 +252,7 @@ def create_pak_archive(tile_data_dict, pak_path):
     data_bytes = bytearray()
 
     current_offset = data_start
-    for (tx, ty), tbytes in tile_data_dict.items():
+    for (tx, ty), tbytes in sorted(tile_data_dict.items()):
         tlen = len(tbytes)
         index_bytes.extend(struct.pack("<HHII", tx, ty, current_offset, tlen))
         data_bytes.extend(tbytes)
@@ -251,7 +281,7 @@ def main():
     handler = OsmFeatureExtractor(bbox=args.bbox)
     # osmium NodeLocationsForWays provides locations for way nodes
     print("Reading OSM PBF ways and nodes...")
-    handler.apply_file(args.osm_pbf, locations=True)
+    handler.apply_file(args.osm_pbf, locations=True, idx="sparse_file_array")
 
     print(f"Ways processed: {handler.total_ways_processed}")
     print(f"Total features extracted: {handler.total_features_added}")

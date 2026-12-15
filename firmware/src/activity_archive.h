@@ -69,22 +69,20 @@ static void archiveWriteCsvSample() {
 static void archiveBreakSegment() {
   if (!gpxFile) return;
   gpxFile.print("</trkseg>\n<trkseg>\n");
-  gpxFile.flush();
 }
 
-static void archivePoint(double lat, double lon) {
+static void archivePoint(double lat, double lon, time_t sampleEpoch) {
   if (!gpxFile) return;
   gpxFile.printf("<trkpt lat=\"%.7f\" lon=\"%.7f\">", lat, lon);
   if (altitudeAvailable()) {
     gpxFile.printf("<ele>%.2f</ele>", ride.altM);
   }
-  time_t t = time(nullptr);
+  time_t t = sampleEpoch;
   struct tm utc;
   gmtime_r(&t, &utc);
   char b[32];
   strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%SZ", &utc);
   gpxFile.printf("<time>%s</time></trkpt>\n", b);
-  gpxFile.flush();
 }
 
 static void archiveFinish(bool fitOK) {

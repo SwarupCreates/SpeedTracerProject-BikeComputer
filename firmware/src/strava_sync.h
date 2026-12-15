@@ -152,25 +152,16 @@ public:
       return false;
     }
 
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(fSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = (uint8_t*)malloc(fSize);
-    if (!buf) {
-      f.close();
-      m_uploadState = UP_FAILED;
-      snprintf(m_statusMsg, sizeof(m_statusMsg), "Out of memory");
-      uiRevision++;
-      return false;
-    }
-
-    size_t readBytes = f.read(buf, fSize);
     f.close();
-    if (readBytes != fSize) {
-      heap_caps_free(buf);
+    // Bounded upload memory, even for multi-hour rides.
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
       m_uploadState = UP_FAILED;
-      snprintf(m_statusMsg, sizeof(m_statusMsg), "SD read failed");
+      snprintf(m_statusMsg, sizeof(m_statusMsg), "Upload buffer unavailable");
       uiRevision++;
       return false;
     }
+    m_sourcePath = fitPath;
 
     int slash = fitPath.lastIndexOf('/');
     String baseName = (slash >= 0) ? fitPath.substring(slash + 1) : fitPath;
@@ -300,6 +291,7 @@ private:
   char m_taskFileName[64] = {0};
   char m_taskSport[16] = {0};
   char m_taskTitle[64] = {0};
+  String m_sourcePath;
   uint8_t* m_uploadBuf = nullptr;
   size_t m_uploadLen = 0;
 
@@ -396,8 +388,7 @@ private:
   bool refreshAccessToken(char* errOut, size_t errCap) {
     Serial.printf("[STRAVA] refreshAccessToken start heap=%u maxAlloc=%u\n",
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-    WiFiClientSecure client;
-    client.setInsecure();
+    VerifiedClient client;
     client.setTimeout(15);
     HTTPClient http;
     if (!http.begin(client, "https://www.strava.com/oauth/token")) {
@@ -453,8 +444,7 @@ private:
     outBody = "";
     Serial.printf("[STRAVA] postFitMultipart start len=%u heap=%u maxAlloc=%u\n",
                   (unsigned)m_uploadLen, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-    WiFiClientSecure client;
-    client.setInsecure();
+    VerifiedClient client;
     client.setTimeout(20);
     if (!client.connect("www.strava.com", 443)) {
       char tlsErr[96] = {0};
@@ -506,18 +496,22 @@ private:
     }
 
     size_t sent = 0;
+    File input = SD_MMC.open(m_sourcePath, FILE_READ);
+    if (!input || input.size() != m_uploadLen) { client.stop(); return -3; }
     while (sent < m_uploadLen) {
       size_t chunk = min((size_t)2048, m_uploadLen - sent);
-      size_t w = client.write(m_uploadBuf + sent, chunk);
-      if (w == 0) {
-        client.stop();
-        return -3;
+      if (input.read(m_uploadBuf, chunk) != chunk) { client.stop(); return -3; }
+      for (size_t pos = 0; pos < chunk;) {
+        size_t written = client.write(m_uploadBuf + pos, chunk - pos);
+        if (!written) { client.stop(); return -3; }
+        pos += written;
       }
-      sent += w;
+      sent += chunk;
       m_progress = (uint8_t)(20 + (sent * 55) / m_uploadLen);
       vTaskDelay(pdMS_TO_TICKS(2));
     }
 
+    input.close();
     if (client.write((const uint8_t*)epilogue.c_str(), epilogue.length()) != epilogue.length()) {
       client.stop();
       return -4;
@@ -576,8 +570,7 @@ private:
     for (int attempt = 0; attempt < 4; attempt++) {
       m_progress = (uint8_t)(82 + attempt * 4);
       vTaskDelay(pdMS_TO_TICKS(1400));
-      WiFiClientSecure pClient;
-      pClient.setInsecure();
+      VerifiedClient pClient;
       pClient.setTimeout(8);
       HTTPClient pHttp;
       char pUrl[96];

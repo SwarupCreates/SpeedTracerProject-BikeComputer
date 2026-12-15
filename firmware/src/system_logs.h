@@ -126,7 +126,18 @@ public:
 
   void logBoot(esp_reset_reason_t reason, const String& extraTrace = "") {
     char buf[64];
-    snprintf(buf, sizeof(buf), "Started after restart (%s)", resetReasonLabel(reason));
+    // Report the missing close at detection time. The actual stop time is unknown.
+    for (int i = 0; i < m_logCount; ++i) {
+      const auto& e = getLogNewest(i);
+      if (e.kind == LOG_BOOT || e.kind == LOG_ACT_CLOSE) break;
+      if (e.kind == LOG_ACT_START) {
+        const char* sport = strchr(e.msg, '(');
+        snprintf(buf, sizeof(buf), "Missing close %s", sport ? sport : "");
+        appendEvent(LOG_ALERT, buf);
+        break;
+      }
+    }
+    snprintf(buf, sizeof(buf), "Boot: %s", resetReasonLabel(reason));
     appendEvent(LOG_BOOT, buf);
     if (extraTrace.length() > 0) {
       appendEvent(LOG_ALERT, extraTrace.c_str());
@@ -139,15 +150,19 @@ public:
     appendEvent(LOG_ACT_START, buf);
   }
 
-  void logActivityClose(uint8_t sportMode, bool saved, float distKm) {
+  void logActivityClose(uint8_t sportMode, bool saved, float distKm, bool failed = false) {
     char buf[64];
-    if (saved) {
-      snprintf(buf, sizeof(buf), "Activity closed (%s %.2fkm)", sportName(sportMode), distKm);
+    if (failed) {
+      snprintf(buf, sizeof(buf), "Closed (%s) - not saved", sportName(sportMode));
+    } else if (saved) {
+      snprintf(buf, sizeof(buf), "Saved (%s %.2fkm)", sportName(sportMode), distKm);
     } else {
       snprintf(buf, sizeof(buf), "Activity discarded (%s)", sportName(sportMode));
     }
     appendEvent(LOG_ACT_CLOSE, buf);
   }
+
+  void logWarning(const char* message) { appendEvent(LOG_ALERT, message); }
 
   void logShutdown(bool isRestart = false) {
     appendEvent(LOG_SHUTDOWN, isRestart ? "Restart signal received" : "Shutdown signal received");
@@ -165,7 +180,7 @@ public:
       uint8_t maxCpu = max(m_cpu0Pct, m_cpu1Pct);
       if (maxCpu >= CPU_HIGH_PCT) {
         if (m_highCpuStreak < 10) m_highCpuStreak++;
-        if (m_highCpuStreak >= 2 && (m_lastCpuAlertMs == 0 || nowMs - m_lastCpuAlertMs >= 60000UL)) {
+        if (m_highCpuStreak == 2 && (m_lastCpuAlertMs == 0 || nowMs - m_lastCpuAlertMs >= 60000UL)) {
           m_lastCpuAlertMs = nowMs;
           char buf[64];
           snprintf(buf, sizeof(buf), "High CPU: C0 %u%% C1 %u%%", (unsigned)m_cpu0Pct, (unsigned)m_cpu1Pct);
@@ -176,19 +191,23 @@ public:
       }
 
       // High RAM / PSRAM threshold check
-      if ((m_heapUsedPct >= RAM_HIGH_PCT || m_freeHeapKb < 56) &&
+      bool ramHigh = m_heapUsedPct >= RAM_HIGH_PCT || m_freeHeapKb < 56;
+      if (ramHigh && !m_ramHigh &&
           (m_lastRamAlertMs == 0 || nowMs - m_lastRamAlertMs >= 60000UL)) {
         m_lastRamAlertMs = nowMs;
         char buf[64];
         snprintf(buf, sizeof(buf), "High RAM: %u%% (%uKB free)", (unsigned)m_heapUsedPct, (unsigned)m_freeHeapKb);
         appendEvent(LOG_ALERT, buf);
-      } else if (m_psramUsedPct >= PSRAM_HIGH_PCT &&
-                 (m_lastRamAlertMs == 0 || nowMs - m_lastRamAlertMs >= 60000UL)) {
-        m_lastRamAlertMs = nowMs;
+      }
+      m_ramHigh = ramHigh;
+      if (!m_psramHigh && m_psramUsedPct >= PSRAM_HIGH_PCT &&
+          (m_lastPsramAlertMs == 0 || nowMs - m_lastPsramAlertMs >= 60000UL)) {
+        m_lastPsramAlertMs = nowMs;
         char buf[64];
         snprintf(buf, sizeof(buf), "High PSRAM: %u%%", (unsigned)m_psramUsedPct);
         appendEvent(LOG_ALERT, buf);
       }
+      m_psramHigh = m_psramUsedPct >= PSRAM_HIGH_PCT;
     }
 
     // Battery history sampling (since last full charge)
@@ -240,8 +259,9 @@ private:
   uint32_t m_lastBatPollMs = 0;
   uint32_t m_lastBatWriteMs = 0;
   uint32_t m_lastCpuAlertMs = 0;
-  uint32_t m_lastRamAlertMs = 0;
+  uint32_t m_lastRamAlertMs = 0, m_lastPsramAlertMs = 0;
   uint8_t m_highCpuStreak = 0;
+  bool m_ramHigh = false, m_psramHigh = false;
 
   uint8_t m_cpu0Pct = 0, m_cpu1Pct = 0;
   uint8_t m_heapUsedPct = 0, m_psramUsedPct = 0;
@@ -266,18 +286,19 @@ private:
   }
 
   void sampleResources() {
-    uint32_t b0 = SysCpuHooks::s_busyAccumUs[0];
-    uint32_t t0 = SysCpuHooks::s_tickAccumUs[0];
-    SysCpuHooks::s_busyAccumUs[0] = 0;
-    SysCpuHooks::s_tickAccumUs[0] = 0;
-
-    uint32_t b1 = SysCpuHooks::s_busyAccumUs[1];
-    uint32_t t1 = SysCpuHooks::s_tickAccumUs[1];
-    SysCpuHooks::s_busyAccumUs[1] = 0;
-    SysCpuHooks::s_tickAccumUs[1] = 0;
-
-    m_cpu0Pct = (t0 > 0) ? (uint8_t)constrain((int)((b0 * 100ULL) / t0), 0, 100) : 0;
-    m_cpu1Pct = (t1 > 0) ? (uint8_t)constrain((int)((b1 * 100ULL) / t1), 0, 100) : 0;
+    // Only the tick hooks write the counters. Unsigned deltas handle wraparound.
+    static uint32_t prevBusy[2] = {}, prevTicks[2] = {};
+    for (int c = 0; c < 2; ++c) {
+      uint32_t ticks = SysCpuHooks::s_tickAccumUs[c];
+      uint32_t busy = SysCpuHooks::s_busyAccumUs[c];
+      uint32_t dt = ticks - prevTicks[c];
+      uint32_t db = busy - prevBusy[c];
+      prevTicks[c] = ticks;
+      prevBusy[c] = busy;
+      uint8_t pct = dt ? min(100ULL, db * 100ULL / dt) : 0;
+      if (c == 0) m_cpu0Pct = pct;
+      else m_cpu1Pct = pct;
+    }
 
     uint32_t totH = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     uint32_t freH = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -376,6 +397,21 @@ private:
   }
 
   void pushBatInRam(uint32_t ep, uint32_t up, uint8_t pct, uint16_t mv, uint8_t chg) {
+    // Keep both ends of the charge cycle. Thin the closest interior samples
+    // first so several hours of activity still fit the fixed-size graph.
+    if (m_batCount == MAX_BAT_PTS) {
+      int victim = 1;
+      uint32_t shortest = UINT32_MAX;
+      for (int i = 1; i < m_batCount - 1; ++i) {
+        const auto& l = m_batPts[i - 1];
+        const auto& r = m_batPts[i + 1];
+        uint32_t span = (l.epoch && r.epoch) ? r.epoch - l.epoch : r.uptimeSec - l.uptimeSec;
+        if (span < shortest) { shortest = span; victim = i; }
+      }
+      memmove(m_batPts + victim, m_batPts + victim + 1,
+              (m_batCount - victim - 1) * sizeof(BatHistPoint));
+      m_batHead = --m_batCount;
+    }
     BatHistPoint& p = m_batPts[m_batHead];
     p.epoch = ep;
     p.uptimeSec = up;
@@ -393,23 +429,18 @@ private:
     uint32_t ep = currentEpoch();
     uint32_t up = (uint32_t)(nowMs / 1000UL);
 
-    if (chg && pct >= 98) {
+    bool reachedFull = chg && pct >= 98 && !m_wasChargingFull;
+    if (reachedFull) {
       m_wasChargingFull = true;
     }
     // Anchor a fresh "since last full charge" cycle once unplugged after hitting >= 98%
-    if (m_wasChargingFull && !chg && pct >= 96) {
+    if (m_wasChargingFull && !chg) {
       m_wasChargingFull = false;
       m_batCount = 0;
       m_batHead = 0;
       m_batCycleStartEpoch = ep;
       m_lastBatPct = -1;
-      if (sdOk) {
-        File fw = SD_MMC.open(BAT_FILE, FILE_WRITE);
-        if (fw) {
-          fw.printf("#FULL:%lu\n", (unsigned long)ep);
-          fw.close();
-        }
-      }
+      if (sdOk) rewriteBatHistoryToSd();
     }
 
     bool firstPt = (m_batCount == 0);
@@ -417,11 +448,10 @@ private:
     bool chgChanged = (m_lastBatChg >= 0 && chg != m_lastBatChg);
     bool periodicDue = (m_lastBatWriteMs == 0) || (nowMs - m_lastBatWriteMs >= 120000UL);
 
-    if (firstPt || pctChanged || chgChanged || periodicDue) {
+    if (firstPt || reachedFull || pctChanged || chgChanged || periodicDue) {
       m_lastBatWriteMs = nowMs;
       m_lastBatPct = pct;
       m_lastBatChg = chg;
-      if (m_batCycleStartEpoch == 0 && ep > 0) m_batCycleStartEpoch = ep;
       pushBatInRam(ep, up, (uint8_t)pct, mv, (uint8_t)chg);
       if (sdOk) {
         File chk = SD_MMC.open(BAT_FILE, FILE_READ);
@@ -463,16 +493,7 @@ private:
     if (!sdOk || !SD_MMC.exists(BAT_FILE)) return;
     File f = SD_MMC.open(BAT_FILE, FILE_READ);
     if (!f) return;
-    size_t sz = f.size();
-    if (sz > 8192U) {
-      // Read header first if possible
-      String hdr = f.readStringUntil('\n');
-      if (hdr.startsWith("#FULL:")) {
-        m_batCycleStartEpoch = (uint32_t)strtoul(hdr.substring(6).c_str(), nullptr, 10);
-      }
-      f.seek(sz - 6144U);
-      f.readStringUntil('\n');
-    }
+    // Replay the bounded history through the same graph compaction as live samples.
     m_batCount = 0;
     m_batHead = 0;
     while (f.available()) {
@@ -496,6 +517,7 @@ private:
       pushBatInRam(ep, up, pct, mv, chg);
       m_lastBatPct = pct;
       m_lastBatChg = chg;
+      if (!chg || pct >= 98) m_wasChargingFull = chg;
     }
     f.close();
   }

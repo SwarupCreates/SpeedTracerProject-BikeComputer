@@ -123,28 +123,39 @@ public:
   int currentCenterTileX = -1;
   int currentCenterTileY = -1;
 
-  void begin() {
-    // Check for PAK archives in order of preference
-    const char* candidates[] = {
-      "/maps/kolkata_z14.pak",
-      "/maps/kolkata_test_z14.pak",
-      "/maps/wb_z14.pak",
-      "/maps/eastern_z14.pak"
-    };
+  struct Region {
+    String path;
+    PakIndexEntry* index = nullptr;
+    uint32_t count = 0;
+  };
+  Region regions[8];
+  int regionCount = 0;
+  uint16_t absent = 0;
 
-    for (const char* path : candidates) {
-      if (SD_MMC.exists(path)) {
-        if (openPak(path)) {
-          Serial.printf("[MAP] Loaded PAK archive %s with %lu tiles\n", path, (unsigned long)pakTileCount);
-          return;
-        }
+  void begin() {
+    closePak();
+    for (auto& tile : tiles) tile.freeBuffers();
+    currentCenterTileX = currentCenterTileY = -1;
+    absent = 0;
+    // Prefer the seam-corrected pack. Keep only one live SD file handle.
+    const char* priority[] = {"/maps/kolkata_ride_z14.pak", "/maps/kolkata_z14.pak",
+                              "/maps/wb_z14.pak", "/maps/eastern_z14.pak"};
+    for (auto path : priority) if (SD_MMC.exists(path)) openPak(path);
+    File dir = SD_MMC.open("/maps");
+    if (dir) {
+      for (File f = dir.openNextFile(); f && regionCount < 8; f = dir.openNextFile()) {
+        String path = f.path();
+        f.close();
+        if (path.endsWith(".pak")) openPak(path.c_str());
       }
+      dir.close();
     }
-    Serial.println("[MAP] No PAK archive found, will attempt loose tiles in /maps/tiles/");
+    Serial.printf("[MAP] Indexed %d regional packs\n", regionCount);
   }
 
   bool openPak(const char* path) {
-    if (pakLoaded) closePak();
+    if (regionCount >= 8) return false;
+    for (int i=0; i<regionCount; ++i) if (regions[i].path == path) return true;
     pakFile = SD_MMC.open(path, FILE_READ);
     if (!pakFile) return false;
 
@@ -161,9 +172,7 @@ public:
 
     size_t indexSize = pakTileCount * sizeof(PakIndexEntry);
     pakIndex = (PakIndexEntry*)ps_malloc(indexSize);
-    if (!pakIndex) {
-      pakIndex = (PakIndexEntry*)malloc(indexSize);
-    }
+
     if (!pakIndex) {
       pakFile.close();
       return false;
@@ -176,19 +185,26 @@ public:
       return false;
     }
 
-    std::sort(pakIndex, pakIndex + pakTileCount, [](const PakIndexEntry& a, const PakIndexEntry& b) {
+    auto lessTile = [](const PakIndexEntry& a, const PakIndexEntry& b) {
       if (a.tileX != b.tileX) return a.tileX < b.tileX;
       return a.tileY < b.tileY;
-    });
-
-    pakPath = path;
+    };
+    if (!std::is_sorted(pakIndex, pakIndex + pakTileCount, lessTile))
+      std::sort(pakIndex, pakIndex + pakTileCount, lessTile);
+    regions[regionCount++] = {String(path), pakIndex, pakTileCount};
+    pakFile.close();
+    pakPath = "";
+    pakIndex = nullptr;
     pakLoaded = true;
     return true;
   }
 
   void closePak() {
     if (pakFile) pakFile.close();
-    if (pakIndex) { free(pakIndex); pakIndex = nullptr; }
+    for (int i=0; i<regionCount; ++i) { free(regions[i].index); regions[i] = {}; }
+    regionCount = 0;
+    pakIndex = nullptr;
+    pakPath = "";
     if (readScratch) { free(readScratch); readScratch = nullptr; readScratchCap = 0; }
     pakLoaded = false;
     pakTileCount = 0;
@@ -236,7 +252,8 @@ public:
   bool populateTileFromBuffer(const uint8_t* raw, size_t rawLen, uint16_t tx, uint16_t ty, CachedTile &dst) {
     if (!raw || rawLen < sizeof(MapTileHeader)) return false;
     memcpy(&dst.header, raw, sizeof(MapTileHeader));
-    if (memcmp(dst.header.magic, "MAP1", 4) != 0) return false;
+    if (memcmp(dst.header.magic, "MAP1", 4) != 0 || dst.header.tileX != tx ||
+        dst.header.tileY != ty || dst.header.zoom != MAP_ZOOM_LEVEL) return false;
 
     size_t featBytes = (size_t)dst.header.featureCount * sizeof(MapFeatureRecord);
     size_t ptBytes = (size_t)dst.header.totalPoints * sizeof(MapPoint12);
@@ -268,8 +285,17 @@ public:
     dst.freeBuffers();
 
     // 1. Try PAK archive in a single contiguous SD read
-    if (pakLoaded) {
+    for (int i=0; i<regionCount; ++i) {
+      pakIndex = regions[i].index;
+      pakTileCount = regions[i].count;
       int idx = findInPak(tx, ty);
+      if (idx < 0) continue;
+      if (pakPath != regions[i].path || !pakFile) {
+        if (pakFile) pakFile.close();
+        pakPath = regions[i].path;
+        pakFile = SD_MMC.open(pakPath, FILE_READ);
+        if (!pakFile) continue;
+      }
       if (idx >= 0 && pakIndex[idx].length >= sizeof(MapTileHeader) && pakIndex[idx].length <= 512UL * 1024UL) {
         size_t len = (size_t)pakIndex[idx].length;
         uint8_t* buf = ensureScratch(len);
@@ -307,6 +333,7 @@ public:
 
     if (tx == currentCenterTileX && ty == currentCenterTileY && !hasPendingTiles) return;
 
+    if (currentCenterTileX != tx || currentCenterTileY != ty) absent = 0;
     currentCenterTileX = tx;
     currentCenterTileY = ty;
 
@@ -318,6 +345,7 @@ public:
     bool stillMissing = false;
 
     for (int i = 0; i < 9; i++) {
+      if (absent & (1U << i)) continue;
       uint16_t wantX = (uint16_t)(tx + dxOrder[i]);
       uint16_t wantY = (uint16_t)(ty + dyOrder[i]);
 
@@ -352,7 +380,7 @@ public:
         }
       }
       if (victim >= 0) {
-        loadTile(wantX, wantY, tiles[victim]);
+        if (!loadTile(wantX, wantY, tiles[victim])) absent |= 1U << i;
         loadsThisCall++;
       }
     }

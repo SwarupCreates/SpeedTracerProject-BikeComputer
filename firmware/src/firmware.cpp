@@ -50,10 +50,7 @@
 static float dynamicSeaLevelPa = 0.0f;
 static bool altCalibrated = false;
 static bool userAltCalibrated = false;
-static float userBaroOffsetPa = 0.0f; // Sensor bias relative to live weather model pMsl
-static bool  userBaroOffsetValid = false;
-static float lastWeatherMslPa = 0.0f;
-static bool  s_hasLiveWeatherMsl = false;
+static uint32_t pressureSampleMs = 0;
 static float lastPressurePa = 0.0f;
 static float lastBaroAltM = 0.0f;
 static bool  hasLastBaroAlt = false;
@@ -61,7 +58,7 @@ static bool  hasLastBaroAlt = false;
 static void saveSeaLevelPressure(float seaLevelPa) {
   static float lastSavedPa = 0.0f;
   static uint32_t lastSaveMs = 0;
-  if (fabsf(seaLevelPa - lastSavedPa) >= 5.0f && (millis() - lastSaveMs > 5000 || lastSaveMs == 0)) {
+  if (fabsf(seaLevelPa - lastSavedPa) >= 5.0f && (millis() - lastSaveMs > 300000UL || lastSaveMs == 0)) {
     lastSavedPa = seaLevelPa;
     lastSaveMs = millis();
     Preferences p;
@@ -69,8 +66,6 @@ static void saveSeaLevelPressure(float seaLevelPa) {
       p.putFloat("seaLevelPa", seaLevelPa);
       p.putBool("altCal", altCalibrated);
       p.putBool("userAltCal", userAltCalibrated);
-      p.putFloat("baroOffPa", userBaroOffsetPa);
-      p.putBool("baroOffOk", userBaroOffsetValid);
       p.end();
     }
   }
@@ -78,7 +73,7 @@ static void saveSeaLevelPressure(float seaLevelPa) {
 
 void updateSeaLevelBaseline(float seaLevelPa, bool forceSnap = false) {
   if (seaLevelPa >= 87000.0f && seaLevelPa <= 112000.0f) {
-    if (userAltCalibrated && !forceSnap) {
+    if (userAltCalibrated) {
       // User manual calibration is active: do not overwrite with generic estimations
       return;
     }
@@ -95,34 +90,12 @@ void updateSeaLevelBaseline(float seaLevelPa, bool forceSnap = false) {
 
 void updateSeaLevelBaselineFromWeather(float pMslPa) {
   if (pMslPa >= 87000.0f && pMslPa <= 112000.0f) {
-    lastWeatherMslPa = pMslPa;
-    s_hasLiveWeatherMsl = true;
-    if (userAltCalibrated) {
-      if (!userBaroOffsetValid && dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
-        // User calibrated before live weather fetched: anchor bias to preserve user-set altitude
-        userBaroOffsetPa = dynamicSeaLevelPa - pMslPa;
-        userBaroOffsetValid = true;
-        saveSeaLevelPressure(dynamicSeaLevelPa);
-        Serial.printf("Weather pressure anchor set: pMsl=%.1f Pa, offset=%.1f Pa, seaLevel=%.1f Pa\n",
-                      pMslPa, userBaroOffsetPa, dynamicSeaLevelPa);
-        return;
-      }
-      // Track real weather pressure fluctuations while preserving the user's calibrated local elevation!
-      float targetSeaLevel = pMslPa + userBaroOffsetPa;
-      if (targetSeaLevel >= 87000.0f && targetSeaLevel <= 112000.0f &&
-          fabsf(targetSeaLevel - dynamicSeaLevelPa) <= 1500.0f) {
-        dynamicSeaLevelPa = (0.95f * dynamicSeaLevelPa) + (0.05f * targetSeaLevel);
-        saveSeaLevelPressure(dynamicSeaLevelPa);
-        Serial.printf("Weather pressure tracking: pMsl=%.1f Pa, offset=%.1f Pa -> seaLevel=%.1f Pa\n",
-                      pMslPa, userBaroOffsetPa, dynamicSeaLevelPa);
-      }
-    } else {
-      updateSeaLevelBaseline(pMslPa, !altCalibrated);
-    }
+    // Manual QNH must stay independent of remote weather station updates.
+    if (!userAltCalibrated) updateSeaLevelBaseline(pMslPa, !altCalibrated);
   }
 }
 
-void calibrateAltitudeTo(float targetAltM);
+bool calibrateAltitudeTo(float targetAltM);
 
 struct RideData {
   float    speedKmh     = 0;
@@ -1005,37 +978,25 @@ float getSystemAltitude() {
   return ride.altM;
 }
 
-void calibrateAltitudeTo(float targetAltM) {
-  if (lastPressurePa >= 30000.0f && lastPressurePa <= 125000.0f) {
-    float pSea = lastPressurePa / powf(1.0f - (targetAltM / 44330.0f), 5.255f);
-    if (pSea >= 87000.0f && pSea <= 112000.0f) {
-      dynamicSeaLevelPa = pSea;
-      altCalibrated = true;
-      userAltCalibrated = true;
-      if (s_hasLiveWeatherMsl) {
-        userBaroOffsetPa = pSea - lastWeatherMslPa;
-        userBaroOffsetValid = true;
-      } else {
-        userBaroOffsetPa = 0.0f;
-        userBaroOffsetValid = false;
-      }
+bool calibrateAltitudeTo(float targetAltM) {
+      if (!isBaroAvailable || millis() - pressureSampleMs > 3500 ||
+          !(lastPressurePa >= 30000 && lastPressurePa <= 125000) ||
+          !(targetAltM >= -500 && targetAltM <= 9000)) return false;
+      float pSea = lastPressurePa / powf(1.0f - targetAltM / 44330.0f, 1.0f / 0.1903f);
+      if (!(pSea >= 87000 && pSea <= 112000)) return false;
       Preferences p;
-      if (p.begin("cyclo", false)) {
-        p.putFloat("seaLevelPa", pSea);
-        p.putBool("altCal", true);
-        p.putBool("userAltCal", true);
-        p.putFloat("baroOffPa", userBaroOffsetPa);
-        p.putBool("baroOffOk", userBaroOffsetValid);
-        p.end();
-      }
+      if (!p.begin("cyclo", false)) return false;
+      bool saved = p.putFloat("seaLevelPa", pSea) == sizeof(float) &&
+                   p.putBool("altCal", true) && p.putBool("userAltCal", true);
+      p.end();
+      if (!saved) return false;
+      dynamicSeaLevelPa = pSea;
+      altCalibrated = userAltCalibrated = true;
       lastBaroAltM = targetAltM;
       hasLastBaroAlt = true;
       ride.altM = targetAltM;
       uiRevision++;
-      Serial.printf("Altimeter calibrated to %.1fm (Sea Level: %.1f Pa, Offset: %.1f Pa, Valid: %d)\n",
-                    targetAltM, pSea, userBaroOffsetPa, (int)userBaroOffsetValid);
-    }
-  }
+      return true;
 }
 
 float calculateGradePercentage() {
@@ -1057,7 +1018,30 @@ Qmi8658           imu;
 bool              imuOk = false;
 HardwareSerial    gpsSerial(1);
 
-WebServer         server(80);
+#include <WiFiClientSecure.h>
+extern const uint8_t speedTrustRoots[] asm("_binary_x509_crt_bundle_start");
+// Arduino 2.x shares a CA index. Initialize it once before launching workers.
+class VerifiedClient : public WiFiClientSecure {
+public:
+  VerifiedClient() { _use_ca_bundle = true; }
+};
+static char portalKey[13];
+static volatile uint32_t portalUntil = 0;
+static bool portalActive() { return portalUntil && int32_t(portalUntil - millis()) > 0; }
+static void openPortal() { portalUntil = millis() + 180000UL; }
+class PortalServer : public WebServer {
+public:
+  using WebServer::WebServer;
+  void on(const Uri& uri, HTTPMethod method, THandlerFunction handler) {
+    WebServer::on(uri, method, [this, handler]() {
+      if (!portalActive()) { send(403, "text/plain", "Open Settings > Portal"); return; }
+      if (!authenticate("bike", portalKey)) { requestAuthentication(DIGEST_AUTH, "SpeedTracer"); return; }
+      openPortal();
+      handler();
+    });
+  }
+};
+PortalServer server(80);
 Preferences       prefs;
 // Save only actual changes, not every rendered frame.
 static void setDarkTheme(bool value){
@@ -1157,7 +1141,9 @@ static uint32_t hrSamples=0, powerSamples=0, footCadSamples=0, bikeCadSamples=0,
 static int hrMax=0, hrMin=255, footCadMax=0, bikeCadMax=0;
 static float bikeTotalCycles=0.0f;
 static bool altHadValid=false;
-static uint32_t s_lastFitNoGpsMs=0, s_lastFitStepSeen=0;
+static bool enduranceMode = false, rideDimmed = false;
+static uint32_t lastTrackMs = 0;
+static uint32_t maxLoopGapMs = 0, slowLoopCount = 0;
 static uint32_t rideStartMs  = 0;
 static bool     rideStarted  = false;
 static float    lastLat      = 0, lastLon = 0, lastAltM = 0;
@@ -1172,6 +1158,7 @@ static bool     trackDropoutPending = false;
 static bool     candTrackValid = false, candTrackBreakSeg = false;
 static float    candTrackLat = 0.0f, candTrackLon = 0.0f, candTrackAlt = 0.0f;
 static uint32_t candTrackSec = 0, candTrackMs = 0;
+static time_t candTrackEpoch = 0;
 static bool     s_gpsQualityOk = false, s_gpsSettledNow = false;
 static uint8_t  baroFailStreak = 0;
 bool            autoPauseEnabled = true;
@@ -1991,8 +1978,7 @@ static void resetActivityTelemetry() {
   footCadMax = 0;
   bikeCadMax = 0;
   bikeTotalCycles = 0.0f;
-  s_lastFitNoGpsMs = 0;
-  s_lastFitStepSeen = 0;
+
   ride.distanceKm = 0.0f;
   ride.elevationGainM = 0.0f;
   ride.elevationLossM = 0.0f;
@@ -2013,12 +1999,16 @@ static void resetActivityTelemetry() {
   s_dashArcLastMs = 0;
 }
 #include "system_logs.h"
+#include "activity_recovery.h"
 
 static bool beginActivityFile() {
+  recorderFault = false;
+  activityPath = "";
   activityPoints=0;
+  lastTrackMs = 0;
   resetActivityTelemetry();
   time_t now=time(nullptr);
-  if (gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2024) {
+  if (gps.date.isValid() && gps.time.isValid() && gps.time.age() < 2000 && gps.date.year() >= 2024) {
     int64_t ep = RtcClock::utcCalendarToEpoch(gps.date.year(), gps.date.month(), gps.date.day(),
                                               gps.time.hour(), gps.time.minute(), gps.time.second());
     if (ep >= 1704067200LL) {
@@ -2029,28 +2019,36 @@ static bool beginActivityFile() {
     }
   }
   if (now < 1704067200) {
-    now = 1735689600UL + (millis() / 1000); // Monotonic fallback starting Jan 1 2025
+    activityMessage = "Clock unavailable";
+    return false;
   }
   if (!sdOk) {
     activityMessage = "Live activity (no SD)";
-    SystemLogs::instance().logActivityStart((uint8_t)sportMode);
-    return true;
+    activityPath = "";
+    return false;
   }
   struct tm local; localtime_r(&now, &local); char stamp[32];
   strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H-%M-%S", &local);
   SD_MMC.mkdir("/activities");
   const char* sportPrefix = (sportMode == SPORT_WALK) ? "walk-" : ((sportMode == SPORT_RUN) ? "run-" : "ride-");
   activityPath = String("/activities/") + sportPrefix + stamp + ".fit";
-  if (SD_MMC.exists(activityPath)) {
-    activityPath = String("/activities/") + sportPrefix + stamp + "_" + String(millis() % 1000) + ".fit";
+  String base = String("/activities/") + sportPrefix + stamp;
+  for (unsigned i = 1; SD_MMC.exists(activityPath) ||
+       SD_MMC.exists(companion(activityPath, ".gpx")) ||
+       SD_MMC.exists(companion(activityPath, ".csv")) ||
+       SD_MMC.exists(companion(activityPath, ".journal")); ++i) {
+    if (i > 1000) { activityPath = ""; return false; }
+    activityPath = base + "_" + String(i) + ".fit";
   }
   activityFile = SD_MMC.open(activityPath, FILE_WRITE);
   if (!activityFile) {
     activityMessage = "SD write failed (live mode)";
-    SystemLogs::instance().logActivityStart((uint8_t)sportMode);
-    return true;
+    activityPath = "";
+    return false;
   }
   fitBegin(); archiveBegin();
+  checkpointStart();
+  if (fitFailed || !gpxFile || !samplesFile) recordingError();
   SystemLogs::instance().logActivityStart((uint8_t)sportMode);
   activityMessage = "Recording FIT to SD"; return true;
 }
@@ -2218,7 +2216,7 @@ static void syncExternalSensorMetrics() {
   ride.powerW = (!isFootSport() && blePowerReady) ? blePower : 0;
 }
 
-static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg) {
+static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg, time_t sampleEpoch) {
   syncExternalSensorMetrics();
   if (breakSeg && activityFile) {
     archiveBreakSegment();
@@ -2226,8 +2224,7 @@ static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSe
   if (activityFile) {
     float savedAlt = ride.altM;
     ride.altM = alt;
-    fitPoint(lat, lon);
-    archivePoint(lat, lon);
+    archivePoint(lat, lon, sampleEpoch);
     ride.altM = savedAlt;
   }
   if (track) {
@@ -2248,25 +2245,33 @@ static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSe
 
 static void flushPendingTrackCandidate() {
   if (!candTrackValid) return;
-  commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg);
+  commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg, candTrackEpoch);
   candTrackValid = false;
   candTrackBreakSeg = false;
   trackDropoutPending = false;
 }
 
-static void saveActivity() {
+static bool saveActivity() {
   flushPendingTrackCandidate();
+  if (activityFile) checkpointSample(true);
   bool hadOpen = (bool)activityFile;
   float savedDist = ride.distanceKm;
   uint8_t savedSport = (uint8_t)sportMode;
-  if(activityFile){bool ok=fitFinish();archiveFinish(ok);activityMessage=ok?"Saved "+String(activityPoints)+" FIT points":"FIT save failed";}
-  else activityMessage="No open activity to save";
+  bool ok = false;
+  if (activityFile) {
+    ok = fitFinish();
+    archiveFinish(ok);
+    if (ok) clearCheckpoint();
+    activityMessage = ok ? "Saved "+String(activityPoints)+" FIT points" : "FIT save failed";
+  }
+  else { archiveFinish(false); activityMessage="No open activity to save"; }
   if (hadOpen || rideStarted) {
-    SystemLogs::instance().logActivityClose(savedSport, true, savedDist);
+    SystemLogs::instance().logActivityClose(savedSport, ok, savedDist, !ok);
   }
   rideStarted=false;
   resetActivityTelemetry();
   uiRevision++;
+  return ok;
 }
 static bool activityEndConfirm = false;
 static bool activityShortDiscardConfirm = false;
@@ -2278,6 +2283,7 @@ static void discardActivity() {
   if (gpxFile) gpxFile.close();
   if (samplesFile) samplesFile.close();
   if (sdOk && fitP.length() > 0) {
+    clearCheckpoint();
     SD_MMC.remove(fitP);
     SD_MMC.remove(companion(fitP, ".gpx"));
     SD_MMC.remove(companion(fitP, ".csv"));
@@ -2365,6 +2371,27 @@ static void drawDashScreen() {
   uint16_t fgCol = uiFg();
   uint16_t mutedCol = uiMuted();
 
+  // Cache only the empty dial, before variable-width speed labels overlap its edges.
+  static uint16_t* dial = nullptr;
+  static uint16_t dialBg = 0, dialInk = 0;
+  uint16_t* fb = display.getBuffer();
+  uint16_t arcBg = darkTheme ? 0x2945 : 0xCE79;
+  const int cx = 120, cy = 103;
+  if (fb) {
+    constexpr int side = 134;
+    if (!dial) dial = (uint16_t*)ps_malloc(side*side*sizeof(uint16_t));
+    bool redraw = !dial || dialBg != uiBg() || dialInk != arcBg;
+    if (redraw) mapStrokeArcAA(fb, cx, cy, 61.5f, 6.0f, 135.0f, 270.0f, arcBg);
+    if (dial) {
+      for (int i = 0; i < side; ++i) {
+        auto row = fb + (cy-side/2+i)*DISP_W + cx-side/2;
+        if (redraw) memcpy(dial+i*side, row, side*sizeof(uint16_t));
+        else memcpy(row, dial+i*side, side*sizeof(uint16_t));
+      }
+      dialBg = uiBg();
+      dialInk = arcBg;
+    }
+  }
   // Top Row: AVG (Left) and MAX (Right)
   label(18, 35, "AVG", 1, mutedCol);
   label(18, 52, (ride.elapsedSec ? (isFootSport() ? paceText(ride.avgSpeedKmh) : String(ride.avgSpeedKmh, 1)) : String("--")), 2, fgCol);
@@ -2372,14 +2399,7 @@ static void drawDashScreen() {
   String maxSp = (ride.elapsedSec ? (isFootSport() ? paceText(ride.maxSpeedKmh) : String(ride.maxSpeedKmh, 1)) : String("--"));
   label(222 - textWidth(maxSp, 2), 52, maxSp, 2, fgCol);
 
-  // Center Circular Arc Gauge with Rounded Caps (cx = 120, cy = 103, R = 61.5, W = 6)
-  const int cx = 120, cy = 103;
-  uint16_t arcBg = darkTheme ? 0x2945 : 0xCE79;
-
-  uint16_t* fb = display.getBuffer();
-  if (fb) {
-    mapStrokeArcAA(fb, (float)cx, (float)cy, 61.5f, 6.0f, 135.0f, 270.0f, arcBg);
-  } else {
+  if (!fb) {
     int x_start = cx - 43, y_start = cy + 43;
     int x_end   = cx + 43, y_end   = cy + 43;
     display.fillCircle(x_start, y_start, 3, arcBg);
@@ -3500,8 +3520,7 @@ static bool expandMapsShortLink(const String& startUrl, double& outLat, double& 
         curUrl = curUrl.substring(0, qm) + "/" + curUrl.substring(qm);
       }
     }
-    WiFiClientSecure client;
-    client.setInsecure();
+    VerifiedClient client;
     client.setTimeout(10);
     HTTPClient http;
     http.setTimeout(10000);
@@ -3745,6 +3764,7 @@ void setup() {
   }
   setenv("TZ", "IST-5:30", 1);
   tzset();
+  Serial.setRxBufferSize(4096); // Allow acknowledged 2 KiB SD transfers across write stalls.
   Serial.begin(115200);
 
   // 1. Maintain battery power latch & display backlight pin
@@ -3838,7 +3858,7 @@ void setup() {
   if (SD_MMC.setPins(SD_SCK_PIN, SD_MOSI_PIN, SD_MISO_PIN)) {
     for (uint32_t khz : sdClocksKHz) {
       Serial.printf("SDMMC: mounting 1-bit at %lu kHz\n", (unsigned long)khz);
-      if (SD_MMC.begin("/sd", true, false, khz, 5)) {
+      if (SD_MMC.begin("/sd", true, false, khz, 9)) {
         if (SD_MMC.cardType() != CARD_NONE) {
           sdOk = true;
           break;
@@ -3913,12 +3933,11 @@ void setup() {
   dynamicSeaLevelPa    = prefs.getFloat("seaLevelPa", 0.0f);
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
-  userBaroOffsetPa     = prefs.getFloat("baroOffPa", 0.0f);
-  userBaroOffsetValid  = prefs.getBool("baroOffOk", fabsf(userBaroOffsetPa) > 0.1f);
-  antEnabled           = prefs.getBool("antEn", true);
+  enduranceMode = prefs.getBool("endurance", false);
+  antEnabled = false; // Opt in per boot so a watchdog reset cannot restart ANT+ in a loop.
   if (dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
-    Serial.printf("Restored sea level pressure baseline from NVS: %.1f Pa (calibrated=%d, userCal=%d, offset=%.1f)\n",
-                  dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated, userBaroOffsetPa);
+    Serial.printf("Restored pressure baseline %.1f Pa (calibrated=%d, manual=%d)\n",
+                  dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated);
   }
   prefs.end();
 
@@ -3926,15 +3945,17 @@ void setup() {
   StravaSyncService::instance().begin();
   {
     esp_reset_reason_t rr = esp_reset_reason();
-    String antTrace = (rr == ESP_RST_INT_WDT) ? antGetResetTraceSummary() : String("");
+    String antTrace = antGetResetTraceSummary(rr == ESP_RST_INT_WDT);
     SystemLogs::instance().begin();
     SystemLogs::instance().logBoot(rr, antTrace);
+    if (sdOk) recoverCheckpoints();
   }
 
-  // 7. Start Wi-Fi AP & Web Server
-  WiFi.mode(WIFI_AP);
-  if(!WiFi.softAP("CycloComp", "cycling1234")) Serial.println("Wi-Fi unavailable: AP initialization failed");
-  WiFi.setSleep(true); // Enable modem sleep to drop idle Wi-Fi current by ~80mA
+  WiFiClientSecure roots;
+  roots.setCACertBundle(speedTrustRoots);
+  WiFi.mode(WIFI_STA);
+  snprintf(portalKey, sizeof(portalKey), "%08lX%04X", (unsigned long)esp_random(), unsigned(esp_random() & 65535));
+  WiFi.setSleep(true);
 
   server.on("/",           HTTP_GET,  handleRoot);
   server.on("/banner.jpg", HTTP_GET,  handleBannerJpg);
@@ -4006,8 +4027,8 @@ void setup() {
     JsonDocument doc;
     doc["configured"]   = svc.isConfigured();
     doc["provisioned"]  = svc.isProvisioned();
-    doc["ztpToken"]     = svc.getZtpToken();
-    doc["chipcode"]     = svc.getChipcode();
+    doc["tokenSet"] = svc.getZtpToken().length() > 0;
+    doc["chipcodeSet"] = svc.getChipcode().length() > 0;
     doc["orbitDays"]    = svc.getOrbitDays();
     doc["autoSync"]     = svc.getAutoSync();
     doc["downloads"]    = svc.getMonthlyDownloads();
@@ -4031,10 +4052,10 @@ void setup() {
       server.send(200, "text/plain", "GPS Assist cleared");
       return;
     }
-    if (doc["ztpToken"].is<const char*>()) {
+    if (doc["ztpToken"].is<const char*>() && doc["ztpToken"].as<const char*>()[0]) {
       svc.setZtpToken(String(doc["ztpToken"].as<const char*>()));
     }
-    if (doc["chipcode"].is<const char*>()) {
+    if (doc["chipcode"].is<const char*>() && doc["chipcode"].as<const char*>()[0]) {
       svc.setChipcode(String(doc["chipcode"].as<const char*>()));
     }
     if (doc["orbitDays"].is<int>()) {
@@ -4093,14 +4114,12 @@ void setup() {
   // 8. Start Bluetooth LE AFTER Wi-Fi & Display are up and running!
   bleBegin();
   bleHttp();
-  antSensorsBegin();
 
   // 9. Start Async Network Routing on Core 0
   AsyncNavRouting::instance().begin();
 }
 
 static uint32_t lastDispMs  = 0;
-static uint32_t lastTrackMs = 0;
 
 
 static File uploadFile;
@@ -4191,6 +4210,12 @@ static void handleSerialTransfer() {
     return;
   }
   if (line == "CMD:SYS_INFO") {
+    Serial.printf("LOOP_MAX_MS:%lu OVER_200MS:%lu CHECKPOINT:%lu SD_ERROR:%d DIM:%d MIN_INTERNAL:%u LARGEST_INTERNAL:%u STACK_FREE:%u\n",
+      (unsigned long)maxLoopGapMs, (unsigned long)slowLoopCount, (unsigned long)checkpointSeq, int(recorderFault),
+      int(rideDimmed), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+      (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    Serial.printf("UPTIME_MS:%lu ANT_ENABLED:%d ANT_READY:%d\n", (unsigned long)millis(), (int)antEnabled, (int)antReady);
     Serial.printf("RESET_REASON:%d\n", (int)esp_reset_reason());
     Serial.printf("GPS_READY:%d\n", (int)gpsDataReady);
     Serial.printf("GPS_FIXED:%d\n", (int)ride.gpsFixed);
@@ -4213,6 +4238,7 @@ static void handleSerialTransfer() {
     Serial.printf("ALT_M:%.1f\n", ride.altM);
     Serial.printf("BARO_OK:%d\n", (int)isBaroAvailable);
     Serial.printf("SEA_LEVEL_PA:%.1f\n", dynamicSeaLevelPa);
+    Serial.printf("ALT_MANUAL:%d PRESSURE_PA:%.1f AGE_MS:%lu\n", (int)userAltCalibrated, lastPressurePa, (unsigned long)(millis() - pressureSampleMs));
     Serial.printf("ALT_CALIBRATED:%d\n", (int)altCalibrated);
     Serial.printf("FREE_HEAP:%lu\n", (unsigned long)ESP.getFreeHeap());
     Serial.printf("FREE_PSRAM:%lu\n", (unsigned long)ESP.getFreePsram());
@@ -4248,12 +4274,15 @@ static void handleSerialTransfer() {
     return;
   }
   if (line.startsWith("CMD:CAL_ALT") || line.startsWith("CMD:ALT_CAL") || line.startsWith("CMD:SET_ALT") || line == "CMD:CAL_ALT") {
-    float targetAlt = 12.0f;
-    if (line.indexOf(' ') > 0) {
-      targetAlt = line.substring(line.indexOf(' ') + 1).toFloat();
+    int split = line.indexOf(' ');
+    String arg = split < 0 ? String("") : line.substring(split + 1);
+    arg.trim();
+    char *end = nullptr;
+    float targetAlt = strtof(arg.c_str(), &end);
+    if (!arg.length() || *end || rideStarted || !calibrateAltitudeTo(targetAlt)) {
+      Serial.println("ERR:ALT_CAL check meters, active ride, pressure or storage");
+      return;
     }
-    calibrateAltitudeTo(targetAlt);
-    ride.altM = targetAlt;
     Serial.printf("OK:ALT_CAL target=%.1fm alt=%.1fm seaLevelPa=%.1f\n", targetAlt, ride.altM, dynamicSeaLevelPa);
     uiRevision++;
     return;
@@ -4596,8 +4625,16 @@ static void handleSerialTransfer() {
 }
 
 void loop() {
+  static uint32_t lastLoopMs = 0;
+  uint32_t loopMs = millis();
+  if (lastLoopMs && rideStarted) {
+    uint32_t gap = loopMs - lastLoopMs;
+    maxLoopGapMs = max(maxLoopGapMs, gap);
+    if (gap > 200) ++slowLoopCount;
+  }
+  lastLoopMs = loopMs;
   static uint32_t s_lastTimePersist = 0;
-  if (millis() - s_lastTimePersist >= 30000UL) {
+  if (millis() - s_lastTimePersist >= 300000UL) {
     s_lastTimePersist = millis();
     persistSystemTime();
   }
@@ -4607,7 +4644,7 @@ void loop() {
   // Core 1 Sync with Core 0 Network Routing pipeline
   AsyncNavRouting::instance().updateCore1Sync();
   static uint32_t s_lastTbtTick = 0;
-  if (millis() - s_lastTbtTick >= 500) {
+  if (millis() - s_lastTbtTick >= (rideStarted ? 500UL : 1000UL)) {
     s_lastTbtTick = millis();
     AsyncNavRouting::instance().updateTBT(ride.lat, ride.lon, ride.gpsFixed);
   }
@@ -4619,22 +4656,36 @@ void loop() {
     }
   }
   // Power-aware Wi-Fi control (keep SoftAP & background scans off during offline workouts and GPS cold start)
-  bool wifiUiOpen = (quickOpen && quickDetail == 1) ||
-                    (welcomeOpen && !quickOpen && (homePage == HOME_MAPS || homePage == HOME_WEATHER || archiveShareOpen));
-  wifi_mode_t curWifiMode = WiFi.getMode();
-  bool staActive = (curWifiMode & WIFI_MODE_STA) && (WiFi.status() == WL_CONNECTED);
-  bool apHasClients = (curWifiMode & WIFI_MODE_AP) && (WiFi.softAPgetStationNum() > 0);
-  bool wantQuietWifi = (gpsWaiting || (rideStarted && !wifiUiOpen && !batteryCharging)) &&
-                       !AsyncNavRouting::instance().isFetchingRoute() &&
-                       !WeatherService::instance().isFetching() &&
-                       !staActive &&
-                       !apHasClients;
-  AsyncNavRouting::instance().setWorkoutQuietRadio(wantQuietWifi);
+  bool portalPage = (quickOpen && quickDetail == 6) ||
+      (welcomeOpen && !screenBlanked && !screenLocked &&
+       ((homePage == HOME_SETTINGS && settingsPage == SET_PORTAL) || archiveShareOpen || homePage == HOME_STRAVSYNC));
+  if (portalPage && !screenLocked && !screenBlanked) openPortal();
+  if (portalUntil && !portalActive()) portalUntil = 0;
+  bool wifiUiOpen = (quickOpen && quickDetail == 1) || (welcomeOpen && !screenBlanked &&
+      (homePage == HOME_WEATHER || homePage == HOME_GPS_ASSIST || homePage == HOME_MAP_SEARCH));
+  static uint32_t networkUseMs = 0;
+  if (wifiUiOpen) networkUseMs = millis();
+  if (pendingFitSync.length()) {
+    if (rideStarted || millis() - syncRequestedMs > 60000UL) {
+      SystemLogs::instance().logWarning("Sync deferred - retry in Strava");
+      pendingFitSync = "";
+    } else if (WiFi.status() == WL_CONNECTED && !StravaSyncService::instance().isUploading()) {
+      StravaSyncService::instance().startUpload(pendingFitSync);
+      pendingFitSync = "";
+    }
+  }
+  bool transfer = pendingFitSync.length() || AsyncNavRouting::instance().isFetchingRoute() ||
+      WeatherService::instance().isFetching() || StravaSyncService::instance().isUploading() ||
+      AssistNowService::instance().isDownloading();
+  bool idleTimeout = millis() - networkUseMs > 60000UL;
+  bool quiet = !transfer && !portalActive() && !wifiUiOpen &&
+               (gpsWaiting || rideStarted || idleTimeout || screenBlanked);
+  AsyncNavRouting::instance().setWorkoutQuietRadio(quiet);
 
   // Keep CPU at steady 240 MHz so I2C touch / LEDC backlight / UI wake transitions never glitch
   uint32_t loopDelayMs = 4;
   if (screenBlanked || (screenLocked && lockScreenMode == LOCK_HERO)) {
-    loopDelayMs = 10;
+    loopDelayMs = (screenBlanked && !rideStarted && digitalRead(4) != LOW) ? 32 : 10;
   } else if (touchScrolling || isScrollingActive() || gpsWaiting || gpsRadarInspector ||
              countdownStart || countdownGoStart || (digitalRead(4) == LOW)) {
     loopDelayMs = 1;
@@ -4645,7 +4696,7 @@ void loop() {
   {
     float estMa = 80.0f;
     if (!screenBlanked) {
-      estMa += 15.0f + (brightnessPercent * 0.85f);
+      estMa += 15.0f + ((rideDimmed ? min(15, int(brightnessPercent)) : int(brightnessPercent)) * 0.85f);
       if (!screenLocked && (rideStarted || isScrollingActive())) estMa += 45.0f;
     }
     wifi_mode_t wm = WiFi.getMode();
@@ -4664,13 +4715,12 @@ void loop() {
   static uint32_t lastNmeaCount=0, validGpsMs=0;
   if(gps.passedChecksum()!=lastNmeaCount){lastNmeaCount=gps.passedChecksum();validGpsMs=millis();}
   bool sessionPaused = rideStarted && (ridePaused || autoPaused);
-  bool gpsHighRateNeeded = gpsWaiting || gpsRadarInspector ||
-                           (rideStarted && !sessionPaused) ||
-                           AsyncNavRouting::instance().isNavigating() ||
-                           (!screenBlanked && !quickOpen &&
-                            ((welcomeOpen && (homePage == HOME_MAPS || homePage == HOME_MAP_SEARCH)) ||
-                             (!welcomeOpen && currentScreen == SCR_MAP)));
-  uint16_t gpsRateMs = gpsHighRateNeeded ? 200 : (sessionPaused ? 1000 : (screenBlanked ? 5000 : 2000));
+  // Only the activity pipeline and acquisition screen need 5 Hz.
+  bool gpsHighRateNeeded = gpsWaiting || gpsRadarInspector || (rideStarted && !sessionPaused);
+  bool handheld = AsyncNavRouting::instance().isNavigating() ||
+      (welcomeOpen && !screenBlanked && (homePage == HOME_MAPS || homePage == HOME_MAP_SEARCH));
+  uint16_t gpsRateMs = gpsHighRateNeeded ? 200 : ((sessionPaused || handheld) ? 1000 :
+                          (screenBlanked ? 5000 : 2000));
   uint32_t gpsFreshMs = max<uint32_t>(3000UL, (uint32_t)gpsRateMs * 2UL + 1500UL);
 
   gpsDataReady=(validGpsMs && millis()-validGpsMs<gpsFreshMs) ||
@@ -4697,7 +4747,8 @@ void loop() {
   uint8_t gpsDynModel = (sportMode == SPORT_WALK) ? 3 : 0;
   geprcGps.poll(gpsSerial, gpsDynModel, gpsRateMs);
 
-  imu.setStandby(sessionPaused);
+  bool idleBlank = screenBlanked && !rideStarted && !gpsWaiting && !AsyncNavRouting::instance().isNavigating();
+  imu.setStandby((sessionPaused || idleBlank) && !compass.calibrating);
   if (!sessionPaused) {
     float curSpeedMps = (speedAvailable() ? ride.speedKmh : 0.0f) * (1000.0f / 3600.0f);
     bool curSpeedValid = speedAvailable();
@@ -4712,7 +4763,24 @@ void loop() {
   }
   float imuPitchRad = 0.0f, imuRollRad = 0.0f;
   bool imuAttOk = imu.getAttitudeRad(imuPitchRad, imuRollRad);
-  compass.update(!sessionPaused, imuAttOk, imuPitchRad, imuRollRad);
+  compass.update(!sessionPaused && !idleBlank, imuAttOk, imuPitchRad, imuRollRad);
+
+  // Only one distance source per interval. Reset both anchors on handoff.
+  static uint32_t previousSource = 0, previousTurns = 0;
+  bool wheelActive = sportMode == SPORT_RIDE && wheelSource &&
+                     cfg.wheelCircumM >= 0.5f && cfg.wheelCircumM <= 3.0f;
+  uint32_t source = (rideStarted && !sessionPaused && wheelActive) ? wheelSource : 0;
+  if (source != previousSource) {
+    distAnchorLat = distAnchorLon = 0;
+  } else if (source) {
+    uint32_t turns = wheelTurns - previousTurns;
+    if (turns && turns <= 500) {
+      distAccum += turns * cfg.wheelCircumM * 0.001f;
+      ride.distanceKm = distAccum;
+    }
+  }
+  previousSource = source;
+  previousTurns = wheelTurns;
 
   if (gps.location.isValid() && gps.location.isUpdated()) {
     uint32_t nowMs = millis();
@@ -4822,7 +4890,7 @@ void loop() {
           bool isMotion = (curSpd >= minMotionSpd) || (impliedSpeedKmh >= minMotionSpd);
 
           if (hasMoved && isMotion) {
-            distAccum += delta;
+            if (!source) distAccum += delta;
             ride.distanceKm = distAccum;
             distAnchorLat = nLat;
             distAnchorLon = nLon;
@@ -4907,7 +4975,7 @@ void loop() {
       if (lastTrackCommitMs == 0) {
         lastTrackMs = nowMs;
         trackDropoutPending = false;
-        commitTrackPoint(nLat, nLon, ride.altM, ride.elapsedSec, nowMs, false);
+        commitTrackPoint(nLat, nLon, ride.altM, ride.elapsedSec, nowMs, false, time(nullptr));
       } else if (!candTrackValid) {
         if (!isSegmentImpossible(lastTrackLat, lastTrackLon, lastTrackCommitMs, nLat, nLon, nowMs)) {
           float dtPrevS = (nowMs - lastTrackCommitMs) / 1000.0f;
@@ -4918,6 +4986,7 @@ void loop() {
           candTrackAlt = ride.altM;
           candTrackSec = ride.elapsedSec;
           candTrackMs = nowMs;
+          candTrackEpoch = time(nullptr);
           candTrackBreakSeg = (trackDropoutPending && dtPrevS >= 30.0f && dPrevM >= 40.0f);
           lastTrackMs = nowMs;
         }
@@ -4948,12 +5017,13 @@ void loop() {
             candTrackAlt = ride.altM;
             candTrackSec = ride.elapsedSec;
             candTrackMs = nowMs;
+            candTrackEpoch = time(nullptr);
             candTrackBreakSeg = (trackDropoutPending && dtPrevS >= 30.0f && dPrevM >= 40.0f);
             lastTrackMs = nowMs;
           }
         } else {
           // Verified by both neighbors -> commit buffered candidate and promote incoming point
-          commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg);
+          commitTrackPoint(candTrackLat, candTrackLon, candTrackAlt, candTrackSec, candTrackMs, candTrackBreakSeg, candTrackEpoch);
           trackDropoutPending = false;
           candTrackValid = false;
           candTrackBreakSeg = false;
@@ -4964,6 +5034,7 @@ void loop() {
             candTrackAlt = ride.altM;
             candTrackSec = ride.elapsedSec;
             candTrackMs = nowMs;
+            candTrackEpoch = time(nullptr);
           }
           lastTrackMs = nowMs;
         }
@@ -5017,22 +5088,6 @@ void loop() {
   }
   syncExternalSensorMetrics();
 
-  // Fallback FIT record during prolonged GPS dropout or indoor workout when live non-GPS sensors are active
-  if (rideStarted && !ridePaused && !autoPaused && activityFile) {
-    uint32_t fNowMs = millis();
-    bool recentGpsFit = (lastTrackCommitMs > 0 && (fNowMs - lastTrackCommitMs) < 3800UL) ||
-                        (candTrackValid && (fNowMs - candTrackMs) < 3800UL);
-    if (!recentGpsFit && (fNowMs - s_lastFitNoGpsMs) >= 3000UL && (lastTrackCommitMs == 0 || (fNowMs - lastTrackCommitMs) >= 4000UL)) {
-      bool footLive = isFootSport() && imu.isReady() && (ride.stepCadenceSpm > 0 || ride.stepCount != s_lastFitStepSeen);
-      bool rideLive = !isFootSport() && (bleSpeedReady || bleCadReady || blePowerReady);
-      if (bleHRReady || footLive || rideLive) {
-        fitPoint(NAN, NAN);
-        s_lastFitNoGpsMs = fNowMs;
-        s_lastFitStepSeen = ride.stepCount;
-      }
-    }
-  }
-
   // Auto-Pause & Auto-Resume Detection (3-tier filter with speed hysteresis, temporal & spatial confirmation)
   if (rideStarted && !ridePaused && autoPauseEnabled) {
     float pauseSpeedThreshold = (sportMode == SPORT_WALK) ? 0.3f : ((sportMode == SPORT_RUN) ? 0.4f : 1.0f);
@@ -5051,7 +5106,9 @@ void loop() {
           autoResumeMovementStartMs = 0;
           autoPauseAnchorLat = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lat() : 0.0f;
           autoPauseAnchorLon = (ride.gpsFixed && gps.location.isValid()) ? (float)gps.location.lng() : 0.0f;
+          flushPendingTrackCandidate();
           fitEvent(4); // Pause FIT event
+          if (activityFile) checkpointSample(true);
           uiRevision++;
         }
       } else {
@@ -5061,7 +5118,7 @@ void loop() {
       // Auto-resume check:
       // Require HDOP to be reasonable to prevent indoor multipath false triggers
       bool hdopAcceptable = (!gps.hdop.isValid() || gps.hdop.hdop() <= 5.5f);
-      bool movingNow = (curSpd >= resumeSpeedThreshold) && hdopAcceptable;
+      bool movingNow = (curSpd >= resumeSpeedThreshold) && (hdopAcceptable || wheelActive);
 
       if (!movingNow) {
         autoResumeMovementStartMs = 0;
@@ -5081,7 +5138,7 @@ void loop() {
           // Fast resume if moving fast (>= highSpeedThreshold for 800ms), standard resume (>= 1.0s sustained with > 3.5m displacement),
           // or foot-sport displaced >= 2.5m sustained for >= 600ms (prevents Ride GPS jitter false-resumes).
           bool highSpeedConfirm = (curSpd >= highSpeedThreshold && moveDuration >= 800);
-          bool normalConfirm = (moveDuration >= 1000 && displacementOk);
+          bool normalConfirm = (moveDuration >= 1000 && (displacementOk || wheelActive));
           bool footDisplaceConfirm = isFootSport() && (dispMeters >= 2.5f && moveDuration >= 600);
           if (footDisplaceConfirm) normalConfirm = true;
 
@@ -5165,7 +5222,13 @@ void loop() {
   static float filteredGpsAlt = 0.0f;
 
   // Barometer reading + GPS pressure calibration (iPhone-grade fusion with 7Semi BMP581 & BMP3XX support)
-  uint32_t baroInterval = sessionPaused ? 1000 : 100;
+  static bool slowBaro = false;
+  if (isBaroAvailable && isBmp581 && slowBaro != idleBlank) {
+    if (bmp581.setODRFrequency(idleBlank ? BMP5_ODR_01_HZ : BMP5_ODR_50_HZ) == BMP5_OK)
+      slowBaro = idleBlank;
+    else isBaroAvailable = false;
+  }
+  uint32_t baroInterval = idleBlank ? 2000 : (sessionPaused ? 1000 : 100);
   if(isBaroAvailable && millis()-sensorMs > baroInterval){
     sensorMs=millis();
     float currentPressure = 0.0f;
@@ -5187,6 +5250,7 @@ void loop() {
     if(readSuccess){
       baroFailStreak = 0;
       lastPressurePa = currentPressure;
+      pressureSampleMs = millis();
       // GPS altitude drift calibration:
       // If uncalibrated, snap immediately. Once calibrated, slowly pull towards solid outdoor GPS altitude (sats >= 8, vAcc <= 18m)
       if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f && geprcGps.vAccM <= 18.0f))) {
@@ -5200,7 +5264,16 @@ void loop() {
       }
       if (altCalibrated && dynamicSeaLevelPa >= 87000.0f) {
         float rawBaroAlt = 44330.0f * (1.0f - powf(currentPressure / dynamicSeaLevelPa, 0.1903f));
-        if (!hasLastBaroAlt || fabsf(rawBaroAlt - lastBaroAltM) <= 5.0f) {
+        // Reject isolated spikes but reacquire after sustained displacement.
+        static float candidate = NAN;
+        static unsigned consistent = 0;
+        if (hasLastBaroAlt && fabsf(rawBaroAlt - lastBaroAltM) > 5.0f) {
+          consistent = fabsf(rawBaroAlt - candidate) < 1.5f ? consistent + 1 : 1;
+          candidate = rawBaroAlt;
+          if (consistent >= 4) hasLastBaroAlt = false;
+        } else consistent = 0;
+        if (!hasLastBaroAlt || consistent == 0) {
+          consistent = 0;
           lastBaroAltM = hasLastBaroAlt ? (0.80f * lastBaroAltM + 0.20f * rawBaroAlt) : rawBaroAlt;
           hasLastBaroAlt = true;
           ride.altM = lastBaroAltM;
@@ -5224,9 +5297,9 @@ void loop() {
 
   // Periodic sensor probe (every 5 seconds)
   static uint32_t retryMs=0;
-  if(millis()-retryMs>5000){
+  if(millis()-retryMs > (idleBlank ? 30000UL : 5000UL)){
     retryMs=millis();
-    if(!isBaroAvailable) isBaroAvailable = beginBarometer();
+    if(!isBaroAvailable) { slowBaro = false; isBaroAvailable = beginBarometer(); }
     bool present=externalPresent(0x20);
     if(!present)buttonsOk=false;
     else if(!buttonsOk){buttonsOk=externalPresent(0x20) && buttons.begin_I2C(0x20,&Wire);if(buttonsOk)for(int i=0;i<4;i++)buttons.pinMode(i,INPUT_PULLUP);}
@@ -5300,11 +5373,17 @@ void loop() {
   syncExternalSensorMetrics();
   ride.vo2est = cfg.maximumHR>cfg.restingHR && cfg.restingHR>=30 ? 15.3f*cfg.maximumHR/cfg.restingHR : 0; // HR-ratio population estimate, not a live measurement.
 
+  if (activityRecording()) ride.elapsedSec = (millis() - rideStartMs) / 1000;
   // Sample only fresh, measured data, at one-second intervals.
   if(millis()-statsMs>=1000){uint32_t dt=millis()-statsMs;statsMs=millis();
     if(rideStarted && !ridePaused && !autoPaused){
       updateMaxSpeed(ride.speedKmh);
+      // Sample sensor fields now, independently of the slower GPX lookahead filter.
+      bool positionOk = ride.gpsFixed && s_gpsSettledNow && gps.location.age() < 1500;
+      fitPoint(positionOk ? preciseLat : NAN, positionOk ? preciseLon : NAN);
       archiveWriteCsvSample();
+      if (activityFile && !checkpointSeq) checkpointSample();
+
       if(bleHRReady&&bleHR>0&&cfg.massConfirmed&&cfg.ageYears>=18&&cfg.ageYears<=80&&cfg.calorieSex&&dt<=2000){
         float kj=cfg.calorieSex==1 ? -55.0969f+0.6309f*bleHR+0.1988f*cfg.riderMassKg+0.2017f*cfg.ageYears : -20.4022f+0.4472f*bleHR-0.1263f*cfg.riderMassKg+0.074f*cfg.ageYears;
         calorieEstimate+=max(0.0f,kj/4.184f)*dt/60000.0f;calorieSeconds+=dt/1000;
@@ -5325,6 +5404,7 @@ void loop() {
     }
   }
 
+  if (activityRecording() && activityFile && millis()-checkpointMs >= 5000UL) checkpointSample();
   // Ride timer
   if (rideStarted && !ridePaused && !autoPaused) {
     ride.elapsedSec = (millis() - rideStartMs) / 1000;
@@ -5382,14 +5462,33 @@ void loop() {
 
   updateRideCountdown();
 
+  // Preserve GNSS and map cadence. Dim only the backlight after inactivity.
+  static uint32_t pauseBegan = 0;
+  if (!sessionPaused) pauseBegan = 0;
+  else if (!pauseBegan) pauseBegan = millis();
+  bool dim = rideStarted && !screenBlanked && !quickOpen && !shutdownDialog &&
+             !activityEndConfirm && !s_manualResumePromptOpen && !recorderFault && activityFile &&
+             !AsyncNavRouting::instance().isTurnAlertActive() &&
+             ((pauseBegan && millis()-pauseBegan > 30000UL) || (enduranceMode && currentScreen != SCR_MAP)) &&
+             (millis() - lastTouchActivityMs > 30000UL) && (millis() - rideStartMs > 30000UL);
+  if (dim != rideDimmed) {
+    rideDimmed = dim;
+    if (!screenBlanked) analogWrite(5, ((dim ? min(15, int(brightnessPercent)) : int(brightnessPercent))*255+50)/100);
+  }
+
   // Web server
-  if (WiFi.getMode() != WIFI_OFF) server.handleClient();
+  if (portalActive() && !rideStarted && WiFi.getMode() != WIFI_OFF) server.handleClient();
   serviceAppRefresh();
   pollQuickTouch();
   serviceKineticScroll();
 
+  if (rideStarted && activityPath.length() && !activityFile) recordingError();
   // Event-driven display refresh (halted completely while screenBlanked so LCD SPI sleeps without halting processes)
-  if (!screenBlanked && millis() - lastDispMs >= 16) {
+  bool liveMap = rideStarted && !quickOpen && !welcomeOpen && !screenLocked && currentScreen == SCR_MAP;
+  // Leave CPU time for logging between expensive rotating vector redraws.
+  uint32_t frameMs = liveMap && !touchScrolling && !g_mapCache.hasPendingTiles ? 100 :
+                     (screenLocked && lockScreenMode == LOCK_HERO ? 200 : 16);
+  if (!screenBlanked && millis() - lastDispMs >= frameMs) {
     lastDispMs = millis();
 
     float arcMinSpd = (sportMode == SPORT_WALK) ? 0.5f : ((sportMode == SPORT_RUN) ? 0.6f : 0.8f);
@@ -5491,7 +5590,10 @@ void loop() {
     static UIState prevState = {};
     if (memcmp(&curState, &prevState, sizeof(UIState)) == 0) return;
     prevState = curState;
-    if(drawLifecycleScreen()){drawGlobalNav();drawAppRefresh();display.refresh();return;}
+    if(drawLifecycleScreen()){
+      if (!lifecycleUnchanged) { drawGlobalNav(); drawAppRefresh(); display.refresh(); }
+      return;
+    }
     if(quickOpen){drawQuickSettings();drawGlobalNav();drawAppRefresh();display.refresh();return;}
     if(s_manualResumePromptOpen && rideStarted && ridePaused){
       drawManualResumePromptScreen();
@@ -5516,6 +5618,10 @@ void loop() {
     }
     drawGlobalNav();
     drawAppRefresh();
+    if (rideStarted && (recorderFault || !activityFile)) {
+      display.fillRect(0, 0, 240, 25, 0xB800);
+      centeredLabel(0, 6, 240, !activityFile ? "NOT RECORDING" : "SD CHECKPOINT ERROR", 1, 0xFFFF);
+    }
     display.refresh();
   }
 }

@@ -930,8 +930,8 @@ static void drawStravSyncScreens() {
       drawQrCodeBox(42, 64, 156, qrUrl.c_str());
 
       String netLine = (canShowHomeQr || usePhoneHotspotSta)
-                       ? ("Wi-Fi: " + WiFi.SSID())
-                       : "CycloComp  |  cycling1234";
+                       ? (String("bike: ") + portalKey)
+                       : String("CycloComp / bike: ") + portalKey;
       int l1Sz = (textWidth(netLine, 0) <= 228) ? 0 : 1;
       int l2Sz = (textWidth(qrUrl, 0) <= 228) ? 0 : 1;
       centeredLabel(6, 234, 228, netLine, l1Sz, uiFg());
@@ -1458,6 +1458,8 @@ static int wifiListCount = 0;
 // Shared tray reserves y=290..319 on every interactive page.
 static int compassSubpage = 0; // 0 = Compass, 1 = Level Mode (Clinometer)
 static bool compassCalModalOpen = false;
+static bool altitudeEditor = false, altitudeError = false;
+static int altitudeDraft = 0;
 static bool compassCalFailHint = false;
 static bool globalHasNext(){
   if(quickOpen && quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) return true;
@@ -1467,7 +1469,7 @@ static bool globalHasNext(){
   if(homePage==HOME_FILES && fileDetailOpen)return false;
   if(homePage==HOME_MAPS && !mapOptionsOpen) return true;
   if(homePage==HOME_MAP_SEARCH) return true;
-  if(homePage==HOME_COMPASS) return !compassCalModalOpen;
+  if(homePage==HOME_COMPASS) return !compassCalModalOpen && !altitudeEditor;
   if(homePage==HOME_WEATHER) return true;
   if(homePage==HOME_GPS_ASSIST) return (assistView == ASSIST_VIEW_KEYBOARD);
   if(homePage==HOME_SETTINGS && settingsPage == SET_STRAVA_AUTH_KB) return true;
@@ -1600,6 +1602,7 @@ static void globalHome(){
   quickOpen=false;quickDetail=0;welcomeOpen=true;homePage=HOME_MAIN;appsPage=0;appsScroll=0;
   settingsPage=SET_MAIN;settingsScroll=0;settingChangePin=false;settingFormatConfirm=false;pinInput="";
   compassSubpage = 0;
+  altitudeEditor = false;
   compassCalModalOpen = false;
   compassCalFailHint = false;
   assistView = ASSIST_VIEW_FORM; assistScroll = 0; assistGuideScroll = 0;
@@ -1630,6 +1633,7 @@ static void globalBack(){
       homePage = HOME_APPS;
     }
     else if(homePage == HOME_COMPASS) {
+      if(altitudeEditor) { altitudeEditor = false; uiRevision++; return; }
       if(compassCalModalOpen) {
         if (compass.calibrating) compass.calibrating = false;
         compassCalModalOpen = false;
@@ -1911,20 +1915,13 @@ static void drawActivitySettingsApp() {
   // Row 3 (y = 162, 224x54, R = 27): Target Calories
   drawStepperPill(162, CustomIcon::caloriesIcon, ORANGE, String(cfg.targetCalories), "KCAL");
 
-  // Row 4 (y = 224, 224x54, R = 27): Auto-Pause Toggle Capsule
-  {
-    int y = 224;
-    uint16_t apBg = autoPauseEnabled ? (darkTheme ? 0x0940 : 0xD753) : idleBg;
-    uint16_t apFg = autoPauseEnabled ? (darkTheme ? 0x7FE0 : 0x2400) : uiMuted();
-    display.fillRoundRect(8, y, 224, 54, 27, apBg);
-    if (!darkTheme) display.drawRoundRect(8, y, 224, 54, 27, autoPauseEnabled ? apFg : 0xD69A);
-
-    display.fillRect(26, y + 19, 4, 16, apFg);
-    display.fillRect(33, y + 19, 4, 16, apFg);
-    label(52, y + (54 - textFont(2).cap) / 2, "AUTO PAUSE", 2, autoPauseEnabled ? apFg : uiFg());
-    drawToggleSwitch(168, y + 27, autoPauseEnabled);
+  for (int i = 0; i < 2; ++i) {
+    int x = 8 + 116*i;
+    bool active = i ? enduranceMode : autoPauseEnabled;
+    display.fillRoundRect(x, 224, 108, 54, 19, active ? (darkTheme ? 0x0940 : 0xD753) : idleBg);
+    centeredLabel(x, 233, 108, i ? "Endurance" : "Auto pause", 0, uiFg());
+    centeredLabel(x, 254, 108, active ? "ON" : "OFF", 1, active ? (darkTheme ? 0x7FE0 : 0x2400) : uiMuted());
   }
-
   drawGlobalNav();
 }
 
@@ -1977,6 +1974,13 @@ static void tapActivitySettings(int x, int y) {
 
   // Row 4 (y = 224..280): Auto-Pause Toggle
   if (y >= 224 && y < 280) {
+    if (x >= 120) {
+      enduranceMode = !enduranceMode;
+      Preferences pref;
+      if (pref.begin("cyclo", false)) { pref.putBool("endurance", enduranceMode); pref.end(); }
+      ++uiRevision;
+      return;
+    }
     autoPauseEnabled = !autoPauseEnabled;
     Preferences p;
     if (p.begin("cyclo", false)) {
@@ -2207,6 +2211,22 @@ static void drawCompassCalScreen() {
 }
 
 static void drawCompassApp() {
+  if (altitudeEditor) {
+    statusBar();
+    display.fillRect(0,30,240,260,uiBg());
+    centeredLabel(0,46,240,"Known altitude",2,uiFg());
+    String meters = String(altitudeDraft) + " m";
+    centeredLabel(0,84,240,meters.c_str(),3,uiFg());
+    const char *buttons[] = {"-10","-1","+1","+10","Cancel","Save"};
+    for (int i=0;i<6;i++) {
+      int w=i<4?60:120, x=i<4?i*w:(i-4)*w, y=i<4?132:222;
+      display.fillRoundRect(x+3,y,w-6,50,14,uiCard());
+      centeredLabel(x,y+17,w,buttons[i],2,uiFg());
+    }
+    centeredLabel(0,196,240,rideStarted?"End activity first":altitudeError?"Check barometer or storage":"Use current location",1,uiMuted());
+    drawGlobalNav();
+    return;
+  }
   if (compassCalModalOpen) {
     drawCompassCalScreen();
     return;
@@ -3447,7 +3467,7 @@ static void tapHeartRateApp(int x, int y) {
     if (x >= 180 && x <= 232 && y >= 230 && y <= 284) {
       if (bleIsWaiting()) return;
       if (antHrOk) {
-        antSearchHrm();
+        if (antEnabled) antSearchHrm(); else antEnabled = true;
         hrScanAntMs = now;
       } else {
         hrScanAntMs = 0;
@@ -3476,7 +3496,7 @@ static void tapHeartRateApp(int x, int y) {
   // Bottom Dual Scan Buttons: ANT+ (left) and BLE (right)
   if (y >= 224 && y <= 284) {
     if (x >= 8 && x < 118) {
-      antSearchHrm();
+      if (antEnabled) antSearchHrm(); else antEnabled = true;
       hrScanAntMs = now;
       uiRevision++;
     } else if (x >= 122 && x <= 232) {
@@ -4286,6 +4306,8 @@ static void openGpsInspector() {
   gpsRadarInspector=true;gpsWaiting=false;gpsScroll=0;quickOpen=false;quickDetail=0;uiRevision++;
 }
 static void enterPowerOff() {
+  SystemLogs::instance().logShutdown();
+  persistSystemTime(true);
   // Always finish FIT before releasing the battery latch.
   if(rideStarted || activityFile) saveActivity();
   countdownStart=0;gpsWaiting=false;gpsRadarInspector=false;
@@ -4373,15 +4395,26 @@ static void initQuickTouch() {
   Serial.println(touchReady ? "Touch ready (CST3530)" : "Touch: hardware not ready");
 }
 
-static void toggleRide() {
+static String pendingFitSync;
+static uint32_t syncRequestedMs = 0;
+static bool confirmLiveOnly = false;
+static void toggleRide(bool allowLive = false) {
   if (!rideStarted) {
-    beginActivityFile();
+    if (!allowLive && !beginActivityFile()) {
+      confirmLiveOnly = true;
+      ++uiRevision;
+      return;
+    }
+    if (allowLive) SystemLogs::instance().logActivityStart((uint8_t)sportMode);
     distAccum=0; trackLen=0; ride.distanceKm=0;ride.elevationGainM=0;ride.elapsedSec=0;
     ride.avgSpeedKmh=0;ride.maxSpeedKmh=0;ride.maxPowerW=0;
     resetMaxSpeedTracker();
     hrSum=powerSum=0;hrSamples=powerSamples=0;hrMax=0;lastLat=lastLon=0;distAnchorLat=distAnchorLon=0;
+    portalUntil = 0; // Keep web requests out of the ride loop.
     rideStarted = true;
     rideStartMs = millis();
+    statsMs = rideStartMs;
+    maxLoopGapMs = slowLoopCount = 0;
     ridePaused = false;
   } else if (!ridePaused) {
     if (autoPaused) {
@@ -4394,7 +4427,9 @@ static void toggleRide() {
       autoResumeMovementStartMs = 0;
       autoPauseAnchorLat = autoPauseAnchorLon = 0.0f;
     } else {
+      flushPendingTrackCandidate();
       fitEvent(4);
+      if (activityFile) checkpointSample(true);
     }
     ridePaused = true;
     pauseStart = millis();
@@ -4754,7 +4789,19 @@ static void drawHomeClockWidget() {
 }
 
 
+static bool lifecycleUnchanged = false;
 bool drawLifecycleScreen() {
+  lifecycleUnchanged = false;
+  if (confirmLiveOnly && !screenLocked && !shutdownDialog) {
+    display.fillScreen(uiBg());
+    centeredLabel(0, 60, 240, "Cannot record", 2, 0xF800);
+    centeredLabel(0, 102, 240, activityMessage == "Clock unavailable" ? "Sync device time" : "Check the microSD card", 1, uiFg());
+    display.fillRoundRect(10, 142, 220, 52, 22, uiCard());
+    centeredLabel(10, 160, 220, "Cancel", 1, uiFg());
+    display.fillRoundRect(10, 208, 220, 52, 22, uiCard());
+    centeredLabel(10, 226, 220, "Live only - no save", 1, uiFg());
+    return true;
+  }
   static String previous;
   String state;
   if(screenLocked) {
@@ -4859,7 +4906,7 @@ bool drawLifecycleScreen() {
   }
   if(quickOpen && !screenLocked && !shutdownDialog && !gpsWaiting && !gpsRadarInspector && !countdownStart && !countdownGoStart){previous="";return false;}
   if(state.isEmpty()){previous="";return false;}
-  if(state==previous)return true;
+  if(state==previous){lifecycleUnchanged = true;return true;}
   previous=state;
   if(screenLocked){
     drawLockScreen();
@@ -5211,6 +5258,15 @@ static uint32_t bleQuickScanMs = 0;
 static uint32_t antQuickScanMs = 0;
 
 static void quickTap(int x, int y) {
+  if (confirmLiveOnly && !screenLocked && !shutdownDialog) {
+    if (x < 10 || x > 230) return;
+    if (y >= 142 && y < 194) { welcomeOpen = true; homePage = HOME_MAIN; }
+    else if (y >= 208 && y < 260) { toggleRide(true); welcomeOpen = false; }
+    else return;
+    confirmLiveOnly = false;
+    ++uiRevision;
+    return;
+  }
   if (screenLocked) {
     return;
   }
@@ -5266,6 +5322,9 @@ static void quickTap(int x, int y) {
       enterPowerOff();
       return;
     } else if(!shutdownPending && y>=214 && y<=278 && x>=14 && x<=226) {
+      SystemLogs::instance().logShutdown(true);
+      if (rideStarted || activityFile) saveActivity();
+      persistSystemTime(true);
       ESP.restart();
       return;
     } else if(y >= 286 || (x < 14 || x > 226 || (y > 206 && y < 214))) {
@@ -5398,6 +5457,18 @@ static void quickTap(int x, int y) {
       return;
     }
     if(homePage==HOME_COMPASS){
+      if (altitudeEditor) {
+        if (y>=132 && y<182 && x>=0 && x<240) {
+          const int steps[] = {-10,-1,1,10};
+          altitudeDraft = constrain(altitudeDraft + steps[x/60],-500,9000);
+          altitudeError = false;
+        } else if (y>=222 && y<272) {
+          if (x<120) altitudeEditor=false;
+          else if (!rideStarted) altitudeEditor=altitudeError=!calibrateAltitudeTo(altitudeDraft);
+        }
+        uiRevision++;
+        return;
+      }
       if (compassCalModalOpen) {
         if (compass.calibrating) {
           if (x >= 8 && x <= 232 && y >= 166 && y <= 218) {
@@ -5467,10 +5538,10 @@ static void quickTap(int x, int y) {
           uiRevision++;
           return;
         }
-        // Tap altitude box (X=120..236, Y=220..280) to recalibrate to 12m
         if (x >= 120 && x <= 236 && y >= 220 && y <= 280) {
-          extern void calibrateAltitudeTo(float targetAltM);
-          calibrateAltitudeTo(12.0f);
+          altitudeDraft = altitudeAvailable() ? (int)lroundf(ride.altM) : 0;
+          altitudeEditor = true;
+          altitudeError = false;
           uiRevision++;
           return;
         }
@@ -5725,7 +5796,7 @@ static void quickTap(int x, int y) {
         }
         if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
           if (bleReady) bleRequest(1);
-          else antSearchAll();
+          else if (antEnabled) antSearchAll(); else antEnabled = true;
           sensorsScanStartMs = millis();
           uiRevision++;
           return;
@@ -5742,7 +5813,7 @@ static void quickTap(int x, int y) {
       }
       if (x >= 8 && x <= 232 && y >= 216 && y <= 274) {
         if (bleReady) bleRequest(1);
-        else antSearchAll();
+        else if (antEnabled) antSearchAll(); else antEnabled = true;
         sensorsScanStartMs = millis();
         uiRevision++;
         return;
@@ -6039,9 +6110,10 @@ static void quickTap(int x, int y) {
         if (y >= 160 && y <= 224 && x >= 8 && x <= 232) {
           activityShortDiscardConfirm = false;
           activityEndConfirm = false;
-          saveActivity();
-          if (StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
-            StravaSyncService::instance().startUpload(activityPath);
+          bool saved = saveActivity();
+          if (saved && StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
+            pendingFitSync = activityPath;
+            syncRequestedMs = millis();
           }
           ridePaused = false;
           welcomeOpen = true;
@@ -6077,9 +6149,10 @@ static void quickTap(int x, int y) {
             return;
           }
           activityEndConfirm = false;
-          saveActivity();
-          if (StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
-            StravaSyncService::instance().startUpload(activityPath);
+          bool saved = saveActivity();
+          if (saved && StravaSyncService::instance().getAutoSync() && StravaSyncService::instance().hasAuthConfig() && activityPath.endsWith(".fit")) {
+            pendingFitSync = activityPath;
+            syncRequestedMs = millis();
           }
           ridePaused = false;
           welcomeOpen = true;
@@ -6104,7 +6177,14 @@ static void quickTap(int x, int y) {
 
       // Row 2: Auto Pause Activity toggle (y = 102..156)
       if (y >= 102 && y < 156 && x >= 8 && x < 232) {
-        autoPauseEnabled = !autoPauseEnabled;
+        if (x >= 120) {
+      enduranceMode = !enduranceMode;
+      Preferences pref;
+      if (pref.begin("cyclo", false)) { pref.putBool("endurance", enduranceMode); pref.end(); }
+      ++uiRevision;
+      return;
+    }
+    autoPauseEnabled = !autoPauseEnabled;
         Preferences p;
         if (p.begin("cyclo", false)) {
           p.putBool("autoPause", autoPauseEnabled);
@@ -6185,8 +6265,8 @@ static void quickTap(int x, int y) {
   }
   if (quickDetail == 4 && x >= 8 && x <= 232 && y >= 220 && y <= 284) {
     if (bleIsWaiting()) return;
-    antSearchAll();
-    antQuickScanMs = millis();
+    antEnabled = !antEnabled;
+    antQuickScanMs = antEnabled ? millis() : 0;
     uiRevision++;
     return;
   }
@@ -6305,8 +6385,8 @@ static void serviceKineticScroll() {
       int next = constrain((int)roundf(sc + scrollVelocity), 0, maxS);
       if (next == sc || next == 0 || next == maxS) scrollVelocity = 0.0f;
       sc = next;
-    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC)) {
-      int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 260);
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC || (settingsPage == SET_LOGS && logsTab == 0))) {
+      int maxS = settingsPage == SET_LOGS ? logsMaxScroll() : (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 394);
       int next = constrain((int)roundf(settingsScroll + scrollVelocity), 0, maxS);
       if (next == settingsScroll || next == 0 || next == maxS) scrollVelocity = 0.0f;
       settingsScroll = next;
@@ -6727,7 +6807,7 @@ static void pollQuickTouch() {
         int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
         int offset = constrain(startScroll + startY - y, 0, maxS);
         if (offset != sc) { sc = offset; uiRevision++; }
-      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC)){
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC || (settingsPage == SET_LOGS && logsTab == 0))){
         uint32_t now = millis();
         if (lastTouchYMs > 0 && now > lastTouchYMs) {
           uint32_t dt = now - lastTouchYMs;
@@ -6738,7 +6818,7 @@ static void pollQuickTouch() {
         }
         lastTouchY = y;
         lastTouchYMs = now;
-        int maxS = (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 260);
+        int maxS = settingsPage == SET_LOGS ? logsMaxScroll() : (settingsPage == SET_LOCK_METRIC) ? max(0, NUM_LOCK_METRICS * 64 - 236) : ((settingsPage == SET_FONT) ? 140 : 394);
         int offset=constrain(startScroll+startY-y,0,maxS);
         if(offset!=settingsScroll){settingsScroll=offset;uiRevision++;}
       } else if (quickOpen) {
@@ -6828,7 +6908,7 @@ static void pollQuickTouch() {
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
       startScroll = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
       sliderGesture=false;
-    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC) && y >= 28 && y < 286){
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_SETTINGS && (settingsPage == SET_MAIN || settingsPage == SET_FONT || settingsPage == SET_LOCK_METRIC || (settingsPage == SET_LOGS && logsTab == 0)) && y >= 28 && y < 286){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=settingsScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_MAIN && y >= 28 && y < 320){
@@ -6969,7 +7049,7 @@ static void drawQuickSettings() {
       uint16_t btnFg = antScanActive ? (darkTheme ? 0x7FE0 : 0x2400) : (bleWaitNow ? uiMuted() : (darkTheme ? 0xFA60 : 0xD400));
       display.fillRoundRect(8, 224, 224, 54, 27, btnBg);
       if (!darkTheme) display.drawRoundRect(8, 224, 224, 54, 27, btnFg);
-      const char* lbl = bleWaitNow ? "PAUSED" : (antReady ? (antScanActive ? "SEARCHING" : "PAIR ANT+") : "STANDBY");
+      const char* lbl = bleWaitNow ? "PAUSED" : (antEnabled ? "TURN OFF" : "TURN ON");
       int bw = 20 + 8 + textWidth(lbl, 2);
       int bx = 8 + (224 - bw) / 2;
       drawCustomIcon(display, bx, 241, btnFg, CustomIcon::antIconLarge, 20, 20);
@@ -7030,7 +7110,7 @@ static void drawQuickSettings() {
       centeredLabel(8, 52 + (54 - cap2) / 2, 224, "Wi-Fi: CycloComp", 2, uiFg());
       display.fillRoundRect(8, 118, 224, 54, 27, qCardBg);
       if (!darkTheme) display.drawRoundRect(8, 118, 224, 54, 27, qBorder);
-      centeredLabel(8, 118 + (54 - cap2) / 2, 224, "Pass: cycling1234", 2, uiMuted());
+      centeredLabel(8, 118 + (54 - cap2) / 2, 224, String(portalKey), 2, uiMuted());
       display.fillRoundRect(8, 184, 224, 54, 27, darkTheme ? 0x09A5 : 0xCFF7);
       centeredLabel(8, 184 + (54 - cap2) / 2, 224, "192.168.4.1", 2, darkTheme ? 0x475F : 0x0395);
       return;

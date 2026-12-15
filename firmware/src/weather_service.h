@@ -344,8 +344,7 @@ public:
 
     // Primary: Photon OSM reverse geocoder (compact JSON returning neighbourhood/locality/city)
     {
-      WiFiClientSecure client;
-      client.setInsecure();
+      VerifiedClient client;
       client.setTimeout(5);
       HTTPClient http;
       char geoUrl[160];
@@ -378,14 +377,15 @@ public:
       }
     }
 
-    // Fallback: BigDataCloud plain HTTP reverse geocoder
+    // Fallback: BigDataCloud HTTPS reverse geocoder
     if (resolved[0] == '\0') {
+      VerifiedClient verified;
       HTTPClient http;
       char bdcUrl[180];
       snprintf(bdcUrl, sizeof(bdcUrl),
-               "http://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.4f&longitude=%.4f&localityLanguage=en",
+               "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.4f&longitude=%.4f&localityLanguage=en",
                lat, lon);
-      if (http.begin(bdcUrl)) {
+      if (http.begin(verified, bdcUrl)) {
         http.setTimeout(5000);
         http.setUserAgent("SpeedTracer-ESP32/1.0");
         int code = http.GET();
@@ -594,14 +594,15 @@ public:
 
     char url[512];
     snprintf(url, sizeof(url),
-             "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure,pressure_msl&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max&timezone=auto&forecast_days=7",
+             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure,pressure_msl&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max&timezone=auto&forecast_days=7",
              lat, lon);
 
     Serial.printf("WeatherService: Querying Open-Meteo: %s\n", url);
 
+    VerifiedClient verified;
     HTTPClient http;
     http.setTimeout(7000); // 7-second network timeout
-    http.begin(url);
+    http.begin(verified, url);
     http.setUserAgent("ESP32-CycleComputer-Weather/1.0");
     http.addHeader("Accept", "application/json");
 

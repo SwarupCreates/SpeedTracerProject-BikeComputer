@@ -29,8 +29,28 @@ static uint32_t fitLocalTimestamp(uint32_t fitUtc) {
   return (uint32_t)((int64_t)fitUtc + tzSec);
 }
 
+static bool fitFailed = false;
+static uint16_t fitBodyCrc = 0;
+static uint32_t lastRecordTime = 0;
+
+// Reuse the real FIT serializer to checkpoint a complete stop/lap/session footer.
+static uint8_t* footerTarget = nullptr;
+static size_t footerBytes = 0;
+static constexpr size_t footerCapacity = 484;
 static void fitU(uint32_t v, int n) {
-  for (int i = 0; i < n; i++) activityFile.write(uint8_t(v >> (i * 8)));
+  if (footerTarget) {
+    for (int i = 0; i < n; ++i) {
+      if (footerBytes < footerCapacity) footerTarget[footerBytes] = uint8_t(v >> (8*i));
+      ++footerBytes;
+    }
+    return;
+  }
+  uint8_t bytes[4];
+  for (int i = 0; i < n; ++i) {
+    bytes[i] = uint8_t(v >> (i * 8));
+    fitBodyCrc = fitCRC(fitBodyCrc, bytes[i]);
+  }
+  if (activityFile.write(bytes, n) != size_t(n)) fitFailed = true;
 }
 
 struct FitField { uint8_t number, size, type; };
@@ -58,7 +78,9 @@ static void fitEvent(uint8_t type) {
 
 static void fitBegin() {
   uint8_t header[14] = {14, 0x10, 0xD0, 0x07, 0, 0, 0, 0, '.', 'F', 'I', 'T', 0, 0};
-  activityFile.write(header, 14);
+  fitBodyCrc = 0;
+  lastRecordTime = 0;
+  fitFailed = activityFile.write(header, 14) != 14;
   fitStart = fitNow();
   fitWallStart = millis();
 
@@ -93,9 +115,11 @@ static void fitBegin() {
 }
 
 static void fitPoint(double lat, double lon) {
-  if (!activityFile || fitNow() == 0xFFFFFFFF) return;
+  uint32_t stamp = fitNow();
+  if (!activityFile || stamp == 0xFFFFFFFF || stamp <= lastRecordTime) return;
+  lastRecordTime = stamp;
   fitU(1, 1);
-  fitU(fitNow(), 4);
+  fitU(stamp, 4);
 
   bool posValid = isfinite(lat) && isfinite(lon) && (lat != 0.0 || lon != 0.0);
   fitU(posValid ? (uint32_t)(int32_t)llround(lat * 2147483648.0 / 180.0) : 0x7FFFFFFFUL, 4);
@@ -156,8 +180,8 @@ static void fitPoint(double lat, double lon) {
   }
   fitU(stepLenRaw, 2);
 
-  activityFile.flush();
-  if (activityFile.getWriteError()) {
+  if (fitFailed || activityFile.getWriteError()) {
+    fitFailed = true;
     activityMessage = "SD WRITE ERROR";
     activityFile.close();
   } else {
@@ -268,7 +292,7 @@ static void fitWriteSummaryMsg(bool isSession, uint32_t endTs, uint32_t elapsedM
   }
 }
 
-static bool fitFinish() {
+static void fitFooter() {
   fitEvent(4); // timer stop_all
   uint32_t end = fitNow();
   uint32_t elapsedMs = millis() - fitWallStart;
@@ -288,6 +312,10 @@ static bool fitFinish() {
   fitU(1, 1);
   fitU(fitLocalTimestamp(end), 4);
 
+}
+
+static bool fitFinish() {
+  fitFooter();
   uint32_t size = activityFile.position() - 14;
   activityFile.flush();
   uint8_t h[14] = {14, 0x10, 0xD0, 0x07, 0, 0, 0, 0, '.', 'F', 'I', 'T', 0, 0};
@@ -296,21 +324,13 @@ static bool fitFinish() {
   for (int i = 0; i < 12; i++) c = fitCRC(c, h[i]);
   h[12] = c;
   h[13] = c >> 8;
-  activityFile.seek(0);
-  activityFile.write(h, 14);
+  // A 14-byte header with its own CRC leaves a zero CRC seed for the body.
+  // Append before patching the header, keeping the checkpoint prefix intact.
+  uint8_t tail[] = {uint8_t(fitBodyCrc), uint8_t(fitBodyCrc >> 8)};
+  bool ok = !fitFailed && activityFile.write(tail, 2) == 2 &&
+            activityFile.seek(0) && activityFile.write(h, 14) == 14;
   activityFile.flush();
-  activityFile.close();
-
-  File f = SD_MMC.open(activityPath, FILE_READ);
-  if (!f) return false;
-  c = 0;
-  while (f.available()) c = fitCRC(c, f.read());
-  f.close();
-  activityFile = SD_MMC.open(activityPath, FILE_APPEND);
-  if (!activityFile) return false;
-  fitU(c, 2);
-  activityFile.flush();
-  bool ok = !activityFile.getWriteError();
+  ok = ok && !activityFile.getWriteError() && activityFile.size() == size + 16;
   activityFile.close();
   return ok;
 }

@@ -7,7 +7,7 @@
 extern volatile int antHR;
 extern volatile uint32_t antHRMs;
 extern volatile float antSpeed;
-extern volatile uint32_t antSpeedMs;
+extern volatile uint32_t antSpeedMs, antWheelTurns;
 extern volatile int antCad;
 extern volatile uint32_t antCadMs;
 extern volatile int antPower;
@@ -36,4 +36,4 @@ void antSensorsStop();
 void antSensorsUpdate();
 void antSearchAll();
 void antSearchHrm();
-String antGetResetTraceSummary();
+String antGetResetTraceSummary(bool watchdog);

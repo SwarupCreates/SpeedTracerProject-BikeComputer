@@ -2012,6 +2012,7 @@ static void resetActivityTelemetry() {
   s_dashArcSpeed = 0.0f;
   s_dashArcLastMs = 0;
 }
+#include "system_logs.h"
 
 static bool beginActivityFile() {
   activityPoints=0;
@@ -2032,6 +2033,7 @@ static bool beginActivityFile() {
   }
   if (!sdOk) {
     activityMessage = "Live activity (no SD)";
+    SystemLogs::instance().logActivityStart((uint8_t)sportMode);
     return true;
   }
   struct tm local; localtime_r(&now, &local); char stamp[32];
@@ -2045,9 +2047,12 @@ static bool beginActivityFile() {
   activityFile = SD_MMC.open(activityPath, FILE_WRITE);
   if (!activityFile) {
     activityMessage = "SD write failed (live mode)";
+    SystemLogs::instance().logActivityStart((uint8_t)sportMode);
     return true;
   }
-  fitBegin(); archiveBegin(); activityMessage = "Recording FIT to SD"; return true;
+  fitBegin(); archiveBegin();
+  SystemLogs::instance().logActivityStart((uint8_t)sportMode);
+  activityMessage = "Recording FIT to SD"; return true;
 }
 static float topPeaks[4] = {0, 0, 0, 0};
 static int peakCount = 0;
@@ -2251,8 +2256,14 @@ static void flushPendingTrackCandidate() {
 
 static void saveActivity() {
   flushPendingTrackCandidate();
+  bool hadOpen = (bool)activityFile;
+  float savedDist = ride.distanceKm;
+  uint8_t savedSport = (uint8_t)sportMode;
   if(activityFile){bool ok=fitFinish();archiveFinish(ok);activityMessage=ok?"Saved "+String(activityPoints)+" FIT points":"FIT save failed";}
   else activityMessage="No open activity to save";
+  if (hadOpen || rideStarted) {
+    SystemLogs::instance().logActivityClose(savedSport, true, savedDist);
+  }
   rideStarted=false;
   resetActivityTelemetry();
   uiRevision++;
@@ -2260,6 +2271,8 @@ static void saveActivity() {
 static bool activityEndConfirm = false;
 static bool activityShortDiscardConfirm = false;
 static void discardActivity() {
+  float discDist = ride.distanceKm;
+  uint8_t discSport = (uint8_t)sportMode;
   String fitP = activityPath;
   if (activityFile) activityFile.close();
   if (gpxFile) gpxFile.close();
@@ -2269,6 +2282,9 @@ static void discardActivity() {
     SD_MMC.remove(companion(fitP, ".gpx"));
     SD_MMC.remove(companion(fitP, ".csv"));
     SD_MMC.remove(companion(fitP, ".summary.json"));
+  }
+  if (rideStarted || fitP.length() > 0) {
+    SystemLogs::instance().logActivityClose(discSport, false, discDist);
   }
   activityPath = "";
   activityPoints = 0;
@@ -3899,6 +3915,7 @@ void setup() {
   userAltCalibrated    = prefs.getBool("userAltCal", false);
   userBaroOffsetPa     = prefs.getFloat("baroOffPa", 0.0f);
   userBaroOffsetValid  = prefs.getBool("baroOffOk", fabsf(userBaroOffsetPa) > 0.1f);
+  antEnabled           = prefs.getBool("antEn", true);
   if (dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
     Serial.printf("Restored sea level pressure baseline from NVS: %.1f Pa (calibrated=%d, userCal=%d, offset=%.1f)\n",
                   dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated, userBaroOffsetPa);
@@ -3907,6 +3924,12 @@ void setup() {
 
   AssistNowService::instance().begin();
   StravaSyncService::instance().begin();
+  {
+    esp_reset_reason_t rr = esp_reset_reason();
+    String antTrace = (rr == ESP_RST_INT_WDT) ? antGetResetTraceSummary() : String("");
+    SystemLogs::instance().begin();
+    SystemLogs::instance().logBoot(rr, antTrace);
+  }
 
   // 7. Start Wi-Fi AP & Web Server
   WiFi.mode(WIFI_AP);
@@ -4634,6 +4657,7 @@ void loop() {
     s_batEstimatedLoadMa = estMa;
   }
   updateBattery();
+  SystemLogs::instance().update();
   saveBrightnessIfNeeded();
   // GPS feed
   while (gpsSerial.available()){gpsByteMs=millis();geprcGps.feed(gpsSerial.read(),gps);}

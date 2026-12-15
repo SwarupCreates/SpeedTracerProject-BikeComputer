@@ -56,10 +56,18 @@ enum SettingsSubpage {
   SET_STRAVA_AUTH_KB,
   SET_RESET,
   SET_POWER,
-  SET_BATTERY
+  SET_BATTERY,
+  SET_LOGS
 };
 
 static SettingsSubpage settingsPage = SET_MAIN;
+static uint8_t logsTab = 0; // 0 = Events, 1 = Battery Graph, 2 = CPU/RAM Live
+static int logsScroll = 0;
+
+static int logsMaxScroll() {
+  int cnt = SystemLogs::instance().getLogCount();
+  return max(0, cnt * 50 - 186);
+}
 static uint8_t stravaAuthField = 0; // 0 = Client ID, 1 = Client Secret, 2 = Refresh Token
 static String stravaAuthEdit = "";
 static bool stravaAuthReturnToSync = false;
@@ -197,6 +205,7 @@ static void executeSdFormat() {
 static void executeSoftReset() {
   drawLoadingScreen("Rebooting device...", "Please wait!", HOME_SETTINGS);
   if (rideStarted || activityFile) saveActivity();
+  SystemLogs::instance().logShutdown(true);
   delay(600);
   ESP.restart();
 }
@@ -753,11 +762,244 @@ static void drawPowerMenuScreen(bool isSettingsView = false) {
   drawGlobalNav();
 }
 
+static void drawLogsResourceRow(int x, int y, const char* title, const char* detail, uint8_t pct, bool highAlert) {
+  uint16_t cardBg = uiCard();
+  uint16_t fillCol = highAlert ? 0xF800 : (pct >= 65 ? 0xFA60 : (darkTheme ? 0x3DF7 : 0x0395));
+  uint16_t badgeBg = highAlert ? (darkTheme ? 0x3800 : 0xFDD0) : (darkTheme ? 0x0940 : 0xD753);
+  uint16_t badgeFg = highAlert ? 0xF800 : (darkTheme ? 0x7FE0 : 0x2400);
+
+  display.fillRoundRect(x, y, 224, 46, 16, cardBg);
+  if (highAlert) display.drawRoundRect(x, y, 224, 46, 16, 0xF800);
+  label(x + 12, y + 8, title, 1, uiFg());
+  label(x + 12, y + 23, detail, 0, uiMuted());
+
+  char pctStr[10];
+  snprintf(pctStr, sizeof(pctStr), "%u%%", (unsigned)pct);
+  int pw = textWidth(pctStr, 1);
+  display.fillRoundRect(x + 212 - max(pw + 12, 34), y + 6, max(pw + 12, 34), 16, 8, badgeBg);
+  centeredLabel(x + 212 - max(pw + 12, 34), y + 9, max(pw + 12, 34), pctStr, 0, badgeFg);
+
+  // Progress bar
+  int barX = x + 12, barY = y + 36, barW = 200;
+  display.fillRoundRect(barX, barY, barW, 5, 2, darkTheme ? 0x2945 : 0xD6BA);
+  int fw = constrain((barW * (int)pct) / 100, 3, barW);
+  if (pct > 0) display.fillRoundRect(barX, barY, fw, 5, 2, fillCol);
+}
+
+static void drawLogsSettingsPage() {
+  SystemLogs& sys = SystemLogs::instance();
+  display.fillRect(0, 26, 240, 260, uiBg());
+
+  // 3 Top Tabs (y = 34, h = 28)
+  const char* tabLbls[3] = {"EVENTS", "BATTERY", "SYSTEM"};
+  for (int t = 0; t < 3; t++) {
+    int tx = 8 + t * 76;
+    bool sel = (logsTab == t);
+    uint16_t tBg = sel ? (darkTheme ? 0x09A5 : 0xCFF7) : uiCard();
+    uint16_t tFg = sel ? (darkTheme ? 0x475F : 0x0395) : uiMuted();
+    display.fillRoundRect(tx, 34, 72, 28, 14, tBg);
+    if (!darkTheme && !sel) display.drawRoundRect(tx, 34, 72, 28, 14, 0xD6BA);
+    centeredLabel(tx, 42, 72, tabLbls[t], 0, tFg);
+  }
+
+  if (logsTab == 0) {
+    int cnt = sys.getLogCount();
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "%d recent events", cnt);
+    label(12, 70, hdr, 0, uiMuted());
+
+    // Clear pill
+    display.fillRoundRect(178, 67, 54, 18, 9, darkTheme ? 0x3800 : 0xFDD0);
+    centeredLabel(178, 70, 54, "CLEAR", 0, 0xF800);
+
+    if (cnt == 0) {
+      display.fillRoundRect(8, 118, 224, 96, 20, uiCard());
+      centeredLabel(16, 158, 208, "No logged events yet", 1, uiMuted());
+      return;
+    }
+
+    int maxS = logsMaxScroll();
+    if (logsScroll > maxS) logsScroll = maxS;
+    if (logsScroll < 0) logsScroll = 0;
+
+    for (int i = 0; i < cnt; i++) {
+      int y = 90 - logsScroll + i * 50;
+      if (y + 44 <= 88 || y >= 286) continue;
+      const SysLogEntry& e = sys.getLogNewest(i);
+
+      uint16_t dotCol = darkTheme ? 0x475F : 0x0395;
+      if (e.kind == LOG_ACT_START) dotCol = darkTheme ? 0x07E0 : 0x2400;
+      else if (e.kind == LOG_ACT_CLOSE) dotCol = darkTheme ? 0x3DF7 : 0x0395;
+      else if (e.kind == LOG_SHUTDOWN) dotCol = 0xFA60;
+      else if (e.kind == LOG_ALERT || (e.kind == LOG_BOOT && (strstr(e.msg, "WDT") || strstr(e.msg, "PANIC") || strstr(e.msg, "BROWNOUT")))) {
+        dotCol = 0xF800;
+      }
+
+      display.fillRoundRect(8, y, 224, 44, 14, uiCard());
+      if (!darkTheme) display.drawRoundRect(8, y, 224, 44, 14, 0xD6BA);
+      display.fillCircle(20, y + 14, 4, dotCol);
+
+      char tBuf[24];
+      if (e.epoch >= 1704067200UL) {
+        time_t tt = (time_t)e.epoch;
+        struct tm tmL;
+        localtime_r(&tt, &tmL);
+        snprintf(tBuf, sizeof(tBuf), "%02d/%02d %02d:%02d:%02d",
+                 tmL.tm_mday, tmL.tm_mon + 1, tmL.tm_hour, tmL.tm_min, tmL.tm_sec);
+      } else {
+        uint32_t m = e.uptimeSec / 60UL;
+        uint32_t s = e.uptimeSec % 60UL;
+        snprintf(tBuf, sizeof(tBuf), "UP %02lu:%02lu", (unsigned long)m, (unsigned long)s);
+      }
+      label(30, y + 8, tBuf, 0, uiMuted());
+
+      String msgStr = String(e.msg);
+      if (msgStr.length() > 30) msgStr = msgStr.substring(0, 28) + "..";
+      label(16, y + 24, msgStr, 0, uiFg());
+    }
+    // Mask header overlap while keeping nav/status clean
+    display.fillRect(0, 62, 240, 26, uiBg());
+    label(12, 70, hdr, 0, uiMuted());
+    display.fillRoundRect(178, 67, 54, 18, 9, darkTheme ? 0x3800 : 0xFDD0);
+    centeredLabel(178, 70, 54, "CLEAR", 0, 0xF800);
+  }
+  else if (logsTab == 1) {
+    // Android-style Battery Usage Graph Since Last Full Charge
+    display.fillRoundRect(8, 68, 224, 44, 16, uiCard());
+    uint16_t batCol = batteryCharging ? (darkTheme ? 0x07E0 : 0x2400) : (batteryPercent <= 20 ? 0xF800 : uiFg());
+    String curPct = batteryConnected ? (String(batteryPercent) + "%") : "--%";
+    label(18, 76, curPct, 2, batCol);
+    String vStr = batteryConnected ? (String(batteryVoltage, 2) + "V") : "";
+    label(18, 96, vStr, 0, uiMuted());
+
+    int bCnt = sys.getBatCount();
+    uint32_t cycStart = sys.getBatCycleStartEpoch();
+    time_t nowEp = time(nullptr);
+    String spanStr = batteryCharging ? "Charging" : "Since full";
+    if (!batteryCharging && cycStart >= 1704067200UL && nowEp >= (time_t)cycStart) {
+      uint32_t mins = (uint32_t)((nowEp - (time_t)cycStart) / 60L);
+      char sb[28];
+      if (mins >= 60) snprintf(sb, sizeof(sb), "Since full %luh%02lum", (unsigned long)(mins / 60), (unsigned long)(mins % 60));
+      else snprintf(sb, sizeof(sb), "Since full %lum", (unsigned long)mins);
+      spanStr = String(sb);
+    } else if (bCnt >= 2) {
+      const BatHistPoint& first = sys.getBatPoint(0);
+      const BatHistPoint& last = sys.getBatPoint(bCnt - 1);
+      int drop = (int)first.pct - (int)last.pct;
+      if (drop >= 0) spanStr = "Used " + String(drop) + "% in log";
+    }
+    int sw = textWidth(spanStr, 0);
+    label(222 - sw, 82, spanStr, 0, uiMuted());
+
+    // Graph Container (x=8, y=118, w=224, h=162)
+    display.fillRoundRect(8, 118, 224, 162, 18, uiCard());
+    if (!darkTheme) display.drawRoundRect(8, 118, 224, 162, 18, 0xD6BA);
+
+    const int gx = 40, gy = 132, gw = 180, gh = 114;
+    uint16_t gridCol = darkTheme ? 0x2945 : 0xD6BA;
+    for (int p = 0; p <= 100; p += 25) {
+      int yy = gy + gh - (gh * p) / 100;
+      display.drawFastHLine(gx, yy, gw, gridCol);
+    }
+    label(12, gy - 4, "100", 0, uiMuted());
+    label(18, gy + gh / 2 - 4, "50", 0, uiMuted());
+    label(24, gy + gh - 6, "0", 0, uiMuted());
+
+    uint16_t* fb = display.getBuffer();
+    if (bCnt >= 2) {
+      uint32_t tMin = sys.getBatPoint(0).epoch ? sys.getBatPoint(0).epoch : sys.getBatPoint(0).uptimeSec;
+      uint32_t tMax = sys.getBatPoint(bCnt - 1).epoch ? sys.getBatPoint(bCnt - 1).epoch : sys.getBatPoint(bCnt - 1).uptimeSec;
+      bool useEpoch = (sys.getBatPoint(0).epoch >= 1704067200UL && sys.getBatPoint(bCnt - 1).epoch >= 1704067200UL);
+      if (tMax <= tMin) tMax = tMin + 1;
+
+      int prevPx = gx;
+      int prevPy = gy + gh - (gh * sys.getBatPoint(0).pct) / 100;
+      for (int i = 1; i < bCnt; i++) {
+        const BatHistPoint& bp = sys.getBatPoint(i);
+        uint32_t tv = useEpoch ? bp.epoch : bp.uptimeSec;
+        if (tv < tMin) tv = tMin;
+        int px = gx + (int)(((uint64_t)(tv - tMin) * (uint64_t)gw) / (uint64_t)(tMax - tMin));
+        px = constrain(px, gx, gx + gw);
+        int py = gy + gh - (gh * bp.pct) / 100;
+        py = constrain(py, gy, gy + gh);
+
+        uint16_t lineCol = bp.chg ? (darkTheme ? 0x07E0 : 0x2400) : (bp.pct <= 20 ? 0xF800 : (darkTheme ? 0x3DF7 : 0x0395));
+        uint16_t fillShade = blendText(lineCol, uiCard(), 5);
+        int spanX = max(1, px - prevPx);
+        for (int xx = prevPx; xx <= px; xx++) {
+          int yy = prevPy + ((py - prevPy) * (xx - prevPx)) / spanX;
+          if (yy < gy + gh) display.drawFastVLine(xx, yy, (gy + gh) - yy, fillShade);
+        }
+        mapRenderLineAA((float)prevPx, (float)prevPy, (float)px, (float)py, lineCol, 2, gx - 1, gy - 1, gx + gw + 1, gy + gh + 1, fb);
+        prevPx = px;
+        prevPy = py;
+      }
+      display.fillCircle(prevPx, prevPy, 3, batCol);
+
+      // X-axis time labels
+      char leftT[12] = "Start", rightT[12] = "Now";
+      if (useEpoch) {
+        time_t t0 = (time_t)sys.getBatPoint(0).epoch;
+        struct tm l0; localtime_r(&t0, &l0);
+        snprintf(leftT, sizeof(leftT), "%02d:%02d", l0.tm_hour, l0.tm_min);
+        time_t t1 = (time_t)sys.getBatPoint(bCnt - 1).epoch;
+        struct tm l1; localtime_r(&t1, &l1);
+        snprintf(rightT, sizeof(rightT), "%02d:%02d", l1.tm_hour, l1.tm_min);
+      }
+      label(gx, gy + gh + 8, leftT, 0, uiMuted());
+      int rw = textWidth(rightT, 0);
+      label(gx + gw - rw, gy + gh + 8, rightT, 0, uiMuted());
+    } else {
+      int curY = gy + gh - (gh * constrain(batteryPercent, 0, 100)) / 100;
+      display.drawFastHLine(gx, curY, gw, darkTheme ? 0x3DF7 : 0x0395);
+      centeredLabel(gx, gy + gh / 2 - 6, gw, "Sampling battery...", 0, uiMuted());
+    }
+  }
+  else {
+    // LIVE CPU & RAM Telemetry + High-Threshold Warnings
+    uint8_t c0 = sys.getCpu0Pct();
+    uint8_t c1 = sys.getCpu1Pct();
+    uint8_t hp = sys.getHeapUsedPct();
+    uint8_t pp = sys.getPsramUsedPct();
+
+    char b0[32], b1[32], b2[32], b3[32];
+    snprintf(b0, sizeof(b0), "Radio / WiFi  (Alert >=%u%%)", (unsigned)SystemLogs::CPU_HIGH_PCT);
+    snprintf(b1, sizeof(b1), "UI / GPS / SD (Alert >=%u%%)", (unsigned)SystemLogs::CPU_HIGH_PCT);
+    snprintf(b2, sizeof(b2), "%u/%u KB free (Alert >=%u%%)", (unsigned)sys.getFreeHeapKb(), (unsigned)sys.getTotalHeapKb(), (unsigned)SystemLogs::RAM_HIGH_PCT);
+    snprintf(b3, sizeof(b3), "%u/%u KB free (Alert >=%u%%)", (unsigned)sys.getFreePsramKb(), (unsigned)sys.getTotalPsramKb(), (unsigned)SystemLogs::PSRAM_HIGH_PCT);
+
+    drawLogsResourceRow(8, 68,  "CPU Core 0", b0, c0, c0 >= SystemLogs::CPU_HIGH_PCT);
+    drawLogsResourceRow(8, 120, "CPU Core 1", b1, c1, c1 >= SystemLogs::CPU_HIGH_PCT);
+    drawLogsResourceRow(8, 172, "Internal RAM", b2, hp, hp >= SystemLogs::RAM_HIGH_PCT);
+    drawLogsResourceRow(8, 224, "PSRAM (8MB)", b3, pp, pp >= SystemLogs::PSRAM_HIGH_PCT);
+  }
+}
+
+static void tapLogsSettingsPage(int x, int y) {
+  if (y >= 32 && y <= 64) {
+    for (int t = 0; t < 3; t++) {
+      int tx = 8 + t * 76;
+      if (x >= tx && x <= tx + 72) {
+        logsTab = (uint8_t)t;
+        logsScroll = 0;
+        uiRevision++;
+        return;
+      }
+    }
+  }
+  if (logsTab == 0 && x >= 170 && x <= 236 && y >= 64 && y <= 90) {
+    SystemLogs::instance().clearLogs();
+    logsScroll = 0;
+    uiRevision++;
+    return;
+  }
+}
+
 static void drawSettingsApp() {
   initSecuritySettings();
 
   if (settingsPage == SET_MAIN) {
-    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Strava Auth", "Battery", "Power", "Reset"};
+    const char* titles[] = {"Theme & Font", "Language", "Time & Region", "Security", "Strava Auth", "Battery", "Logs", "Power", "Reset"};
     CustomIcon icons[] = {
       CustomIcon::themeSwitcherIcon,
       CustomIcon::languageIcon,
@@ -765,12 +1007,13 @@ static void drawSettingsApp() {
       CustomIcon::lockIconLarge,
       CustomIcon::stravaIcon,
       CustomIcon::batteryFullIcon,
+      CustomIcon::systemIconLarge,
       CustomIcon::powerIcon,
       CustomIcon::refreshIcon
     };
 
     display.fillRect(0, 26, 240, 264, uiBg());
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
       int y = 38 - settingsScroll + i * 64;
       if (y + 54 <= 26 || y >= 286) continue;
       display.fillRoundRect(8, y, 224, 54, 27, uiCard());
@@ -1046,6 +1289,9 @@ static void drawSettingsApp() {
   else if (settingsPage == SET_POWER) {
     drawPowerMenuScreen(true);
   }
+  else if (settingsPage == SET_LOGS) {
+    drawLogsSettingsPage();
+  }
 
   // Redraw fixed status bar and navigation bar for all settings pages
   statusBar(true, false);
@@ -1058,17 +1304,21 @@ static void tapSettings(int x, int y) {
     if (x >= 8 && x <= 232 && y >= 26 && y < 286) {
       int yScrolled = y - 38 + settingsScroll;
       int item = yScrolled / 64;
-      if (item >= 0 && item < 8 && (yScrolled % 64) < 54) {
+      if (item >= 0 && item < 9 && (yScrolled % 64) < 54) {
         if (item == 0) { settingsPage = SET_THEME; uiRevision++; }
         else if (item == 1) { settingsPage = SET_LANGUAGE; uiRevision++; }
         else if (item == 2) { settingsPage = SET_TIME_REGION; uiRevision++; }
         else if (item == 3) { settingsPage = SET_SECURITY; secMessage = ""; uiRevision++; }
         else if (item == 4) { settingsPage = SET_STRAVA_AUTH; stravaAuthReturnToSync = false; uiRevision++; }
         else if (item == 5) { settingsPage = SET_BATTERY; uiRevision++; }
-        else if (item == 6) { settingsPage = SET_POWER; uiRevision++; }
-        else if (item == 7) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
+        else if (item == 6) { settingsPage = SET_LOGS; logsScroll = 0; uiRevision++; }
+        else if (item == 7) { settingsPage = SET_POWER; uiRevision++; }
+        else if (item == 8) { settingsPage = SET_RESET; resetMessage = ""; settingFormatConfirm = false; uiRevision++; }
       }
     }
+  }
+  else if (settingsPage == SET_LOGS) {
+    tapLogsSettingsPage(x, y);
   }
   else if (settingsPage == SET_STRAVA_AUTH || settingsPage == SET_STRAVA_AUTH_KB) {
     tapStravaAuthSettingsPage(x, y);

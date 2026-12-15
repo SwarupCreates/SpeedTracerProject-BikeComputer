@@ -1075,7 +1075,9 @@ private:
 
     // Monitor connection progress
     if (m_netState == NET_CONNECTING) {
+      wifiAntPause = true;
       if (WiFi.status() == WL_CONNECTED) {
+        wifiAntPause = false;
         ensurePublicDns();
         m_netState = NET_CONNECTED;
         snprintf(m_statusMsg, sizeof(m_statusMsg), "Hotspot OK: %s", WiFi.localIP().toString().c_str());
@@ -1089,6 +1091,7 @@ private:
           doFetchRoute();
         }
       } else if (millis() - m_connectStartMs > 15000) {
+        wifiAntPause = false;
         m_netState = NET_FAILED;
         snprintf(m_statusMsg, sizeof(m_statusMsg), "Connect timeout");
         m_lastAutoScanMs = millis();
@@ -1201,6 +1204,7 @@ private:
   }
 
   void doConnectHotspot() {
+    wifiAntPause = true;
     m_netState = NET_CONNECTING;
     m_connectStartMs = millis();
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Connecting to %s...", m_hotspotSsid);
@@ -1220,6 +1224,7 @@ private:
   }
 
   void doScanWifi() {
+    wifiAntPause = true;
     m_netState = NET_SCANNING;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Scanning...");
     uiRevision++;
@@ -1264,6 +1269,7 @@ private:
         doConnectHotspot();
       }
     }
+    if (m_netState != NET_CONNECTING) wifiAntPause = false;
   }
 
   void doTestInternet() {

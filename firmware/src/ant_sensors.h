@@ -13,6 +13,7 @@ extern volatile uint32_t antCadMs;
 extern volatile int antPower;
 extern volatile uint32_t antPowerMs;
 extern volatile bool antReady;
+extern volatile bool antEnabled;
 extern volatile uint32_t antWheelCircumMm;
 
 // Learned / Paired device & HRM beat/debug telemetry
@@ -35,3 +36,4 @@ void antSensorsStop();
 void antSensorsUpdate();
 void antSearchAll();
 void antSearchHrm();
+String antGetResetTraceSummary();

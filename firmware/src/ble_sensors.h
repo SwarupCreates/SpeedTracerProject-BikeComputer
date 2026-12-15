@@ -26,7 +26,8 @@ static BleSlot bleSlots[3];
 static BlePeer bleFound[16]; static int bleFoundCount=0;
 static bool bleReady=false,bleBusy=false;
 static volatile bool bleUserWait=false;
-static bool antDesiredOn=false;
+static volatile bool wifiAntPause=false;
+static bool antDesiredOn=true;
 static int bleCommand=0,bleArg=0; // 1 scan, 2 connect discovered index, 3 forget slot
 static float bleCircum=2.096f;
 static bool bleFresh(uint32_t ms){return ms && millis()-ms<10000;}
@@ -242,9 +243,13 @@ static void bleWorker(void*){
    int slot=-1;xSemaphoreTake(bleMutex,portMAX_DELAY);if(arg>=0&&arg<bleFoundCount){for(int i=0;i<3;i++)if(!strcmp(bleSlots[i].peer.address,bleFound[arg].address)){slot=i;break;}if(slot<0)for(int i=0;i<3;i++)if(!bleSlots[i].peer.address[0]){slot=i;break;}if(slot>=0)bleSlots[slot].peer=bleFound[arg];}xSemaphoreGive(bleMutex);if(slot>=0){bleSave();if(!bleSlots[slot].connected)bleConnect(slot);}
   }else if(cmd==3&&arg>=0&&arg<3){auto c=bleSlots[arg].client;if(c)c->disconnect();xSemaphoreTake(bleMutex,portMAX_DELAY);bleSlots[arg]=BleSlot();bleSlots[arg].client=c;xSemaphoreGive(bleMutex);bleSave();}
   
-  // CTS Time Sync Handshake with connected phone
+  if(!antEnabled || wifiAntPause) {
+    if(antReady) antSensorsStop();
+  }
+  // CTS Time Sync Handshake with connected phone (keep ANT+ stopped while BLE scan is paused)
   if(ctsSyncPending && phoneConnected && phoneClient){
     stopAnyBleScan();
+    if(antReady){antDesiredOn=true;antSensorsStop();}
     bool success=false;
     if(phoneClient->isConnected()){
       phoneClient->secureConnection();
@@ -290,8 +295,15 @@ static void bleWorker(void*){
   }
   bool pendingCmd=false;
   xSemaphoreTake(bleMutex,portMAX_DELAY);pendingCmd=(bleCommand!=0);xSemaphoreGive(bleMutex);
-  if(!pendingCmd && antDesiredOn && !antReady) antSensorsBegin();
-  if(!pendingCmd && !ctsSyncPending && antReady) startAntCoexistScan();
+  if(!antEnabled){
+   if(antReady) antSensorsStop();
+   stopAnyBleScan();
+  }else if(!pendingCmd && !wifiAntPause && !ctsSyncPending){
+   if(antDesiredOn && !antReady) antSensorsBegin();
+   if(antReady) startAntCoexistScan();
+  }else if(wifiAntPause || ctsSyncPending){
+   if(antReady){antDesiredOn=true;antSensorsStop();}
+  }
   xSemaphoreTake(bleMutex,portMAX_DELAY);bleBusy=false;if(!bleCommand)bleUserWait=false;xSemaphoreGive(bleMutex);vTaskDelay(pdMS_TO_TICKS(100));
  }
 }

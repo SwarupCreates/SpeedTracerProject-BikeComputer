@@ -10,6 +10,7 @@ volatile uint32_t antCadMs = 0;
 volatile int antPower = 0;
 volatile uint32_t antPowerMs = 0;
 volatile bool antReady = false;
+volatile bool antEnabled = true;
 volatile uint32_t antWheelCircumMm = 2096;
 
 volatile uint16_t antHrmDevId = 0;
@@ -153,7 +154,7 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
 }
 
 void antSensorsBegin() {
-    if (antReady) return;
+    if (antReady || !antEnabled) return;
     ant_node_config_t cfg = {};
     cfg.on_data = on_ant_data;
     cfg.store = &ant_node_store_ram;
@@ -210,4 +211,25 @@ void antSearchAll() {
     ant_node_pair(&s_antNode, 3, ANTPLUS_DEVTYPE_BIKE_SPEED, 8118);
     ant_node_pair(&s_antNode, 4, ANTPLUS_DEVTYPE_BIKE_CADENCE, 8102);
     Serial.println("ANT+: Wildcard search re-triggered on all 5 channels");
+}
+
+String antGetResetTraceSummary() {
+    size_t n = ant_espphy_trace_count();
+    if (n == 0) return "";
+    String out = "ANT trace(";
+    out += String((unsigned)n);
+    out += "):";
+    size_t start = (n > 4) ? (n - 4) : 0;
+    for (size_t i = start; i < n; i++) {
+        uint32_t t_us = 0;
+        const char *tp = nullptr;
+        uint8_t a = 0;
+        uint16_t b = 0;
+        if (ant_espphy_trace_get(i, &t_us, &tp, &a, &b) && tp) {
+            out += " ";
+            out += tp;
+        }
+    }
+    ant_espphy_trace_reset();
+    return out;
 }

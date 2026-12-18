@@ -2,7 +2,7 @@
 set -e
 
 echo "========================================================"
-echo " SpeedTracer ESP32-S3 Firmware Flasher (Schematik.io Build)"
+echo " SpeedTracer ESP32-S3 Firmware Flasher"
 echo "========================================================"
 echo ""
 

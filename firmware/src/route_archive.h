@@ -1,6 +1,17 @@
 #pragma once
 struct ArchivePoint {double lat,lon;float ele;};
-ArchivePoint preview[MAX_ROUTE];int previewLen=0;
+ArchivePoint* preview = nullptr;int previewLen=0;
+
+struct PsramScratch {
+  char* p = nullptr;
+  explicit PsramScratch(size_t n) {
+    p = (char*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = (char*)malloc(n);
+  }
+  ~PsramScratch() {
+    if (p) heap_caps_free(p);
+  }
+};
 float previewKm=0,previewGain=0;bool previewElevation=false;
 String previewPath,completedText;JsonDocument archiveSummary;
 
@@ -13,11 +24,13 @@ static bool mapPanGesture = false;
 static double startPanLat = 0.0;
 static double startPanLon = 0.0;
 
-// Graph cache for HR and Speed so we never re-read SD CSV on every screen redraw:
+// Graph cache for HR, Speed, and Power so we never re-read SD CSV on every screen redraw:
 static float archiveHrValues[100];
 static float archiveSpeedValues[100];
+static float archivePowerValues[100];
 static float archiveHrTop = 0;
 static float archiveSpeedTop = 0;
+static float archivePowerTop = 0;
 static bool archiveCsvLoaded = false;
 
 static uint32_t parseIsoEpoch(const char* s){
@@ -30,14 +43,14 @@ static uint32_t parseIsoEpoch(const char* s){
   int h=(s[11]-'0')*10+(s[12]-'0');
   int mn=(s[14]-'0')*10+(s[15]-'0');
   int sc=(s[17]-'0')*10+(s[18]-'0');
-  struct tm tm{};
-  tm.tm_year=y-1900;
-  tm.tm_mon=m-1;
-  tm.tm_mday=d;
-  tm.tm_hour=h;
-  tm.tm_min=mn;
-  tm.tm_sec=sc;
-  return (uint32_t)mktime(&tm);
+  // Civil calendar algorithm to calculate true UTC seconds since 1970-01-01
+  y -= (m <= 2);
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m <= 2 ? 9 : -3)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long long days = (long long)era * 146097LL + doe - 719468LL;
+  return (uint32_t)(days * 86400LL + h * 3600 + mn * 60 + sc);
 }
 
 // Fast stream-buffered GPX parser (4096-byte blocks, zero heap thrashing, ~50-80ms total)
@@ -47,16 +60,19 @@ static bool readGPX(String path){
   uint32_t t0Sec=0,tEndSec=0;
   uint32_t gpxHrSum=0,gpxHrCount=0;float gpxHrMax=0;
   double gpxSpeedSum=0;uint32_t gpxSpeedCount=0;float gpxSpeedMax=0;
-  uint32_t totalDuration=0;
+  uint32_t totalDuration=0, movingDuration=0;
+  float lastSpd=0;
   const int CHUNK_SIZE=4096;
-  static char buf[CHUNK_SIZE+256];
+  PsramScratch bufGuard(CHUNK_SIZE+256);
+  char* buf=bufGuard.p;
+  if(!buf)return false;
 
   for(int pass=0;pass<2;pass++){
     File f=SD_MMC.open(path,FILE_READ);if(!f)return false;
     uint32_t index=0;
     uint32_t stride=1;
     if(pass==1){stride=max(1UL,(unsigned long)((count+MAX_ROUTE-2)/(MAX_ROUTE-1)));}
-    double lastA=0,lastB=0;float lastE=NAN;uint32_t lastTSec=0;
+    double lastA=0,lastB=0;float lastE=NAN;uint32_t lastTSec=0;float gpxElevMin=0,gpxElevMax=0;
     int carry=0;
 
     while(true){
@@ -130,15 +146,36 @@ static bool readGPX(String path){
                 previewKm+=d;
                 if(isfinite(ele)){
                   previewElevation=true;
-                  if(isfinite(lastE)&&ele>lastE) previewGain+=(ele-lastE);
+                  if(!isfinite(lastE)){
+                    lastE=ele; gpxElevMin=ele; gpxElevMax=ele;
+                  }else{
+                    if(ele < gpxElevMin){
+                      gpxElevMin=ele; gpxElevMax=ele;
+                    }else if(ele > gpxElevMax){
+                      if(ele - gpxElevMin >= 2.5f){
+                        previewGain += (ele - gpxElevMin);
+                        gpxElevMin = ele; gpxElevMax = ele;
+                      }else{
+                        gpxElevMax = ele;
+                      }
+                    }else if(gpxElevMax - ele >= 2.0f){
+                      gpxElevMin = ele; gpxElevMax = ele;
+                    }
+                  }
                 }
                 if(lastTSec>0 && tSec>lastTSec){
                   uint32_t dt=tSec-lastTSec;
                   if(dt>0 && dt<=120){
-                    float spd=(d/dt)*3600.0f;
-                    if(spd>=0 && spd<120.0f){
+                    float rawSpd=(d/dt)*3600.0f;
+                    if(rawSpd>=1.2f && rawSpd<100.0f){
+                      float maxDelta = 2.0f * 3.6f * dt;
+                      float spd = (lastSpd > 0 && fabs(rawSpd - lastSpd) > maxDelta)
+                                  ? (rawSpd > lastSpd ? lastSpd + maxDelta : lastSpd - maxDelta)
+                                  : rawSpd;
+                      movingDuration += dt;
                       gpxSpeedSum+=spd; gpxSpeedCount++;
-                      if(spd>gpxSpeedMax) gpxSpeedMax=spd;
+                      if(spd > gpxSpeedMax && spd < 80.0f) gpxSpeedMax=spd;
+                      lastSpd = spd;
                     }
                   }
                 }
@@ -167,9 +204,22 @@ static bool readGPX(String path){
                 if(lastTSec>0 && tSec>lastTSec){
                   uint32_t dt=tSec-lastTSec;
                   if(dt>0 && dt<=120){
-                    float spd=(haversineKm(lastA,lastB,a,b)/dt)*3600.0f;
-                    if(spd>=0 && spd<120.0f){
+                    float rawSpd=(haversineKm(lastA,lastB,a,b)/dt)*3600.0f;
+                    float maxDelta = 2.0f * 3.6f * dt;
+                    float spd = (lastSpd > 0 && fabs(rawSpd - lastSpd) > maxDelta)
+                                ? (rawSpd > lastSpd ? lastSpd + maxDelta : lastSpd - maxDelta)
+                                : rawSpd;
+                    if(spd>=0 && spd<80.0f){
                       archiveSpeedValues[bucket]=spd;
+                      // Estimated cycling power curve from speed physics
+                      float vMps = spd * (1.0f / 3.6f);
+                      float pRoll = 3.7f * vMps;
+                      float pAero = 0.20f * (vMps * vMps * vMps);
+                      float pwr = (pRoll + pAero) / 0.97f;
+                      if(pwr > 0){
+                        archivePowerValues[bucket] = pwr;
+                        if(pwr > archivePowerTop) archivePowerTop = pwr;
+                      }
                     }
                   }
                 }
@@ -204,36 +254,51 @@ static bool readGPX(String path){
       if(gpxHrCount>0 || gpxSpeedCount>0){
         archiveHrTop=gpxHrMax;
         archiveSpeedTop=gpxSpeedMax;
-        for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;}
+        archivePowerTop=0;
+        for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;archivePowerValues[i]=NAN;}
       }
     }
   }
 
   if(gpxHrCount>0 || gpxSpeedCount>0){
     archiveCsvLoaded=true;
-    if(!archiveSummary["seconds"].is<uint32_t>() || archiveSummary["seconds"].as<uint32_t>()==0){
-      archiveSummary["seconds"]=totalDuration;
+    // Refresh metrics from parsed GPX track only if summary not already present
+    uint32_t activeSec = (movingDuration > 0) ? movingDuration : totalDuration;
+    if (!archiveSummary["distanceKm"].is<float>() || archiveSummary["distanceKm"].as<float>() <= 0.01f) {
+      archiveSummary["seconds"]=activeSec;
+      archiveSummary["movingSeconds"]=activeSec;
+      archiveSummary["elapsedSeconds"]=totalDuration;
       archiveSummary["distanceKm"]=previewKm;
       archiveSummary["elevationGainM"]=previewGain;
-      if(gpxHrCount>0){
+      if(gpxHrCount>0 && cfg.massConfirmed && cfg.ageYears>=18 && cfg.ageYears<=80 && cfg.calorieSex){
         float avgHr=(float)gpxHrSum/gpxHrCount;
         archiveSummary["avgHeartRate"]=avgHr;
         archiveSummary["maxHeartRate"]=gpxHrMax;
-        int cal=(int)(((-55.0969f+0.6309f*avgHr+0.1988f*75.0f+0.2017f*30.0f)/4.184f)*(totalDuration/60.0f));
-        if(cal<50 && totalDuration>300) cal=(int)(previewKm*32.0f);
-        archiveSummary["caloriesEstimate"]=cal;
+        float kj = (cfg.calorieSex == 1)
+                 ? (-55.0969f + 0.6309f * avgHr + 0.1988f * cfg.riderMassKg + 0.2017f * cfg.ageYears)
+                 : (-20.4022f + 0.4472f * avgHr - 0.1263f * cfg.riderMassKg + 0.074f * cfg.ageYears);
+        int cal=(int)(max(0.0f, kj / 4.184f) * (activeSec / 60.0f));
+        if(cal>0) archiveSummary["caloriesEstimate"]=cal;
+      } else if(gpxHrCount>0){
+        float avgHr=(float)gpxHrSum/gpxHrCount;
+        archiveSummary["avgHeartRate"]=avgHr;
+        archiveSummary["maxHeartRate"]=gpxHrMax;
       }
       if(gpxSpeedCount>0){
-        float avgSpd=(totalDuration>0)?(previewKm/(totalDuration/3600.0f)):((float)gpxSpeedSum/gpxSpeedCount);
+        float avgSpd=(activeSec>0)?(previewKm/(activeSec/3600.0f)):((float)gpxSpeedSum/gpxSpeedCount);
         archiveSummary["avgSpeedKmh"]=avgSpd;
         archiveSummary["maxSpeedKmh"]=gpxSpeedMax;
       }
-      if(tEndSec>0){
-        archiveSummary["completedEpoch"]=tEndSec;
-        time_t tt=(time_t)tEndSec; struct tm local; localtime_r(&tt,&local);
-        char b[40]; strftime(b,sizeof b,"%d %b %Y %I:%M %p",&local);
-        completedText=b;
+    }
+    uint32_t startEpoch = (t0Sec > 0) ? t0Sec : tEndSec;
+    if(startEpoch>0){
+      if (!archiveSummary["startEpoch"].is<uint32_t>() || archiveSummary["startEpoch"].as<uint32_t>() == 0) {
+        archiveSummary["startEpoch"]=startEpoch;
+        archiveSummary["completedEpoch"]=(tEndSec > 0) ? tEndSec : startEpoch;
       }
+      time_t tt=(time_t)archiveSummary["startEpoch"].as<uint32_t>(); struct tm local; localtime_r(&tt,&local);
+      char b[40]; strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);
+      completedText=b;
     }
   }
 
@@ -247,11 +312,40 @@ static void loadArchiveCsv(String csvPath){
   archiveCsvLoaded=false;
   archiveHrTop=0;
   archiveSpeedTop=0;
-  for(int i=0;i<100;i++){archiveHrValues[i]=NAN;archiveSpeedValues[i]=NAN;}
+  archivePowerTop=0;
+  for(int i=0;i<100;i++){
+    archiveHrValues[i]=NAN;
+    archiveSpeedValues[i]=NAN;
+    archivePowerValues[i]=NAN;
+  }
 
-  uint32_t duration=archiveSummary["seconds"]|0;
+  uint32_t duration = archiveSummary["elapsedSeconds"].is<uint32_t>() && archiveSummary["elapsedSeconds"].as<uint32_t>() > 0
+                    ? archiveSummary["elapsedSeconds"].as<uint32_t>()
+                    : (archiveSummary["seconds"] | 0);
+
+  // Fast seek to CSV tail to find true total elapsed seconds if not in summary
+  size_t fsz = f.size();
+  if (fsz > 64) {
+    f.seek(fsz - 64);
+    String tail = f.readString();
+    int lastNl = tail.lastIndexOf('\n');
+    if (lastNl > 0) {
+      int prevNl = tail.lastIndexOf('\n', lastNl - 1);
+      String lastLine = tail.substring(prevNl >= 0 ? prevNl + 1 : 0, lastNl);
+      lastLine.trim();
+      long endSec = strtol(lastLine.c_str(), nullptr, 10);
+      if (endSec > (long)duration) {
+        duration = (uint32_t)endSec;
+        archiveSummary["elapsedSeconds"] = duration;
+      }
+    }
+    f.seek(0);
+  }
+
   const int CHUNK_SIZE=2048;
-  static char buf[CHUNK_SIZE+128];
+  PsramScratch bufGuard(CHUNK_SIZE+128);
+  char* buf=bufGuard.p;
+  if(!buf)return;
   int carry=0;
   bool headerSkipped=false;
 
@@ -291,12 +385,33 @@ static void loadArchiveCsv(String csvPath){
           if(hr>archiveHrTop)archiveHrTop=hr;
         }
       }
+      float spd = -1.0f;
       if(*(c2+1)!='\0'){
-        float spd=strtof(c2+1,nullptr);
+        spd=strtof(c2+1,nullptr);
         if(spd>=0){
           archiveSpeedValues[bucket]=spd;
           if(spd>archiveSpeedTop)archiveSpeedTop=spd;
         }
+      }
+
+      // Check for explicit 4th column (power) in CSV
+      float pwr = -1.0f;
+      char *c3 = strchr(c2 + 1, ',');
+      if(c3 && *(c3 + 1) != '\0'){
+        pwr = strtof(c3 + 1, nullptr);
+      }
+      // If no explicit power in CSV, estimate power from speed physics
+      if(pwr <= 0.0f && spd > 1.0f){
+        float vMps = spd * (1.0f / 3.6f);
+        // Standard cycling physics: rolling resistance (3.7 * v) + aero drag (0.20 * v^3)
+        // normalized through ~97% drivetrain efficiency
+        float pRoll = 3.7f * vMps;
+        float pAero = 0.20f * (vMps * vMps * vMps);
+        pwr = (pRoll + pAero) / 0.97f;
+      }
+      if(pwr > 0.0f){
+        archivePowerValues[bucket] = pwr;
+        if(pwr > archivePowerTop) archivePowerTop = pwr;
       }
     }
 
@@ -325,8 +440,27 @@ static void loadArchive(String path){
     else if(SD_MMC.exists("/routes/"+fn)) summary="/routes/"+fn;
     else if(SD_MMC.exists("/"+fn)) summary="/"+fn;
   }
+  bool hadSummary = false;
   File f=SD_MMC.open(summary,FILE_READ);
-  if(f){deserializeJson(archiveSummary,f);f.close();time_t t=archiveSummary["completedEpoch"]|0;if(t){struct tm local;localtime_r(&t,&local);char b[40];strftime(b,sizeof b,"%d %b %Y %I:%M %p",&local);completedText=b;}}
+  if(f){
+    deserializeJson(archiveSummary,f);
+    f.close();
+    hadSummary = (archiveSummary.size() > 0 && archiveSummary["distanceKm"].as<float>() > 0.01f);
+    time_t t=0;
+    if(archiveSummary["startEpoch"].is<uint32_t>() && archiveSummary["startEpoch"].as<uint32_t>() > 0){
+      t = archiveSummary["startEpoch"].as<uint32_t>();
+    } else if(archiveSummary["completedEpoch"].is<uint32_t>()){
+      t = archiveSummary["completedEpoch"].as<uint32_t>();
+    }
+    if(t){
+      struct tm local;
+      localtime_r(&t,&local);
+      char b[40];
+      strftime(b,sizeof b,"%d %b, %Y %I:%M%p",&local);
+      if(b[12]=='0')memmove(b+12,b+13,strlen(b+13)+1);
+      completedText=b;
+    }
+  }
   
   String gpxP=companion(path,".gpx");
   if(!SD_MMC.exists(gpxP)){
@@ -351,66 +485,29 @@ static void loadArchive(String path){
   if(completedText=="Completion unavailable" && previewLen>=2){
     completedText=String(previewKm,2)+" km completed";
   }
-}
 
-static void fillPolygon(const int* polyX, const int* polyY, int n, uint16_t color,
-                        int clipX1, int clipY1, int clipX2, int clipY2) {
-  if (n < 3) return;
-  int minY = polyY[0], maxY = polyY[0];
-  for (int i = 1; i < n; i++) {
-    if (polyY[i] < minY) minY = polyY[i];
-    if (polyY[i] > maxY) maxY = polyY[i];
-  }
-  minY = max(clipX1 < 0 ? 0 : clipY1, minY);
-  maxY = min(clipY2, maxY);
-  if (minY > maxY) return;
-
-  const int MAX_INTERSECTIONS = 32;
-  int xInt[MAX_INTERSECTIONS];
-
-  for (int y = minY; y <= maxY; y++) {
-    int intCount = 0;
-    for (int i = 0; i < n; i++) {
-      int j = (i + 1 == n) ? 0 : (i + 1);
-      int y0 = polyY[i], x0 = polyX[i];
-      int y1 = polyY[j], x1 = polyX[j];
-      if ((y0 <= y && y < y1) || (y1 <= y && y < y0)) {
-        if (intCount < MAX_INTERSECTIONS) {
-          int x = x0 + (int)((int64_t)(y - y0) * (x1 - x0) / (y1 - y0));
-          xInt[intCount++] = x;
-        }
-      }
-    }
-    // Insertion sort xInt
-    for (int a = 1; a < intCount; a++) {
-      int tmp = xInt[a];
-      int b = a - 1;
-      while (b >= 0 && xInt[b] > tmp) {
-        xInt[b + 1] = xInt[b];
-        b--;
-      }
-      xInt[b + 1] = tmp;
-    }
-    for (int k = 0; k + 1 < intCount; k += 2) {
-      int xa = max(clipX1, min(clipX2, xInt[k]));
-      int xb = max(clipX1, min(clipX2, xInt[k + 1]));
-      if (xb >= xa) {
-        display.drawFastHLine(xa, y, xb - xa + 1, color);
-      }
+  // Auto-cache / refresh updated summary on SD card only if newly calculated
+  if(!hadSummary && archiveSummary.size() > 0){
+    File sf = SD_MMC.open(summary, FILE_WRITE);
+    if(sf){
+      serializeJson(archiveSummary, sf);
+      sf.close();
     }
   }
 }
 
-static void previewDraw(int y, int h) {
+static void previewDraw(int y, int h, bool showControls = true) {
   if (y + h <= 28 || y >= 290) return;
-  const int cardX = 6, cardW = 228;
-  const uint16_t terrainBg = 0xF79D; // #F2F1EE (Strava light beige-grey base color)
-  display.fillRoundRect(cardX, y, cardW, h, 8, terrainBg);
-  display.drawRoundRect(cardX, y, cardW, h, 8, darkTheme ? 0x2945 : 0xD69A);
+  const int cardX = showControls ? 8 : 6;
+  const int cardW = showControls ? 224 : 228;
+  const int cardR = showControls ? 20 : 8;
+  const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xF79D;
+  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xD69A;
+  display.fillRoundRect(cardX, y, cardW, h, cardR, terrainBg);
+  display.drawRoundRect(cardX, y, cardW, h, cardR, mapBorder);
 
   if (previewLen < 2) {
-    label(14, y + 6, "ROUTE PREVIEW", 1, 0x4208);
-    centeredLabel(cardX, y + h / 2, cardW, "GPX route unavailable", 1, uiMuted());
+    centeredLabel(cardX, y + h / 2 - 4, cardW, "No GPX Route", 1, uiMuted());
     return;
   }
 
@@ -424,7 +521,7 @@ static void previewDraw(int y, int h) {
   double centerLon = 0.0;
   double scale = 1.0;
 
-  if (previewZoomLevel == 0) {
+  if (!showControls || previewZoomLevel == 0) {
     // --- MODE 0: FULL ROUTE OVERVIEW (Instantaneous, 0 basemap disk reads, never freezes) ---
     double minA = preview[0].lat, maxA = minA, minB = preview[0].lon, maxB = minB;
     for (int i = 1; i < previewLen; i++) {
@@ -438,7 +535,9 @@ static void previewDraw(int y, int h) {
     double co = cos(radians(centerLat));
     double spanLonM = max(0.000001, (maxB - minB) * co * 111320.0);
     double spanLatM = max(0.000001, (maxA - minA) * 111320.0);
-    scale = min((cardW - 30.0) / (spanLonM * 1.15), (h - 30.0) / (spanLatM * 1.15));
+    double padW = showControls ? 30.0 : 40.0;
+    double padH = showControls ? 30.0 : 20.0;
+    scale = min((cardW - padW) / (spanLonM * 1.15), (h - padH) / (spanLatM * 1.15));
     previewScale = scale;
   } else {
     // --- MODE 1 & 2: ZOOMED-IN PROCEDURAL STREET INSPECTION (PSRAM 3x3 tiles only) ---
@@ -467,66 +566,17 @@ static void previewDraw(int y, int h) {
   int cardCenterX = cardX + cardW / 2;
   int cardCenterY = y + h / 2;
 
-  auto projectCoord = [&](double pLat, double pLon, int &outX, int &outY) {
+  auto projectCoordF = [&](double pLat, double pLon, float &outX, float &outY) {
     double dxM = (pLon - centerLon) * co * 111320.0;
     double dyM = (pLat - centerLat) * 111320.0;
-    outX = cardCenterX + (int)lround(dxM * scale);
-    outY = cardCenterY - (int)lround(dyM * scale);
+    outX = (float)cardCenterX + (float)(dxM * scale);
+    outY = (float)cardCenterY - (float)(dyM * scale);
   };
 
-  auto clipAndDrawLine = [&](int x0, int y0, int x1, int y1, uint16_t color, int width) {
-    if ((x0 < clipX1 && x1 < clipX1) || (x0 > clipX2 && x1 > clipX2) ||
-        (y0 < clipY1 && y1 < clipY1) || (y0 > clipY2 && y1 > clipY2)) return;
-
-    auto getCode = [&](int x, int y) -> uint8_t {
-      uint8_t code = 0;
-      if (x < clipX1) code |= 1;
-      else if (x > clipX2) code |= 2;
-      if (y < clipY1) code |= 4;
-      else if (y > clipY2) code |= 8;
-      return code;
-    };
-    uint8_t c0 = getCode(x0, y0), c1 = getCode(x1, y1);
-    while (true) {
-      if (!(c0 | c1)) {
-        if (width <= 1) {
-          display.drawLine(x0, y0, x1, y1, color);
-        } else if (width == 2) {
-          display.drawLine(x0, y0, x1, y1, color);
-          display.drawLine(x0 + 1, y0, x1 + 1, y1, color);
-        } else {
-          for (int w = -(width / 2); w <= width / 2; w++) {
-            display.drawLine(x0 + w, y0, x1 + w, y1, color);
-            display.drawLine(x0, y0 + w, x1, y1 + w, color);
-          }
-        }
-        return;
-      } else if (c0 & c1) {
-        return;
-      } else {
-        int x, y;
-        uint8_t cOut = c0 ? c0 : c1;
-        if (cOut & 8) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY2 - y0) / (y1 - y0))) : x0;
-          y = clipY2;
-        } else if (cOut & 4) {
-          x = (y1 != y0) ? (x0 + (int)((int64_t)(x1 - x0) * (clipY1 - y0) / (y1 - y0))) : x0;
-          y = clipY1;
-        } else if (cOut & 2) {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX2 - x0) / (x1 - x0))) : y0;
-          x = clipX2;
-        } else {
-          y = (x1 != x0) ? (y0 + (int)((int64_t)(y1 - y0) * (clipX1 - x0) / (x1 - x0))) : y0;
-          x = clipX1;
-        }
-        if (cOut == c0) { x0 = x; y0 = y; c0 = getCode(x0, y0); }
-        else { x1 = x; y1 = y; c1 = getCode(x1, y1); }
-      }
-    }
-  };
+  uint16_t* fb = display.getBuffer();
 
   // --- DRAW BASEMAP ONLY WHEN ZOOMED IN (Ultra-Fast Slippy Integer Projection) ---
-  if (previewZoomLevel > 0) {
+  if (showControls && previewZoomLevel > 0) {
     int centerTX, centerTY;
     float cfx, cfy;
     MapTileCache::latLonToTile(centerLat, centerLon, centerTX, centerTY, cfx, cfy);
@@ -541,16 +591,16 @@ static void previewDraw(int y, int h) {
     int maxDxU = (int)(120.0f / pxPerUnit) + 120;
     int maxDyU = (int)(100.0f / pxPerUnit) + 120;
 
-    static int s_polyX[256];
-    static int s_polyY[256];
+    static float s_polyX[256];
+    static float s_polyY[256];
 
     // Colors matching Strava (#F2F1EE base, #D1D3D6 casings, #FFFFFF fills)
-    const uint16_t parkFill = 0xC673;    // Soft pale green (#CBE8BA / #C8E6C9)
-    const uint16_t parkBorder = 0xAE30;  // Subtle dark green outline
-    const uint16_t waterFill = 0x9E5F;   // Soft sky blue (#90CAF9)
-    const uint16_t waterBorder = 0x7CD8; // Subtle deeper blue outline
-    const uint16_t roadCasing = 0xD69A;  // Grey road outlines (#D1D3D6)
-    const uint16_t roadFill   = 0xFFFF;  // Pure white road fill (#FFFFFF)
+    const uint16_t parkFill    = darkTheme ? 0x1A44 : 0xC673;
+    const uint16_t parkBorder  = darkTheme ? 0x1222 : 0xAE30;
+    const uint16_t waterFill   = darkTheme ? 0x1A36 : 0x9E5F;
+    const uint16_t waterBorder = darkTheme ? 0x1171 : 0x7CD8;
+    const uint16_t roadCasing  = darkTheme ? 0x3186 : 0xD69A;
+    const uint16_t roadFill    = darkTheme ? 0x52AA : 0xFFFF;
 
     // -----------------------------------------------------------------
     // PASS 1: FILLED POLYGONS (Parks & Water Bodies)
@@ -595,21 +645,21 @@ static void previewDraw(int y, int h) {
                                      abs(pts[off].v - pts[off + cnt - 1].v) <= 35);
 
         for (uint8_t k = 0; k < cnt; k++) {
-          s_polyX[k] = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-          s_polyY[k] = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+          s_polyX[k] = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+          s_polyY[k] = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
         }
 
         if (ft == FEAT_PARK || isClosed) {
           uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
           uint16_t bCol = (ft == FEAT_PARK) ? parkBorder : waterBorder;
-          fillPolygon(s_polyX, s_polyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2);
+          mapFillPolygonAA(s_polyX, s_polyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb);
           for (uint8_t k = 1; k < cnt; k++) {
-            clipAndDrawLine(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], bCol, 1);
+            mapRenderLineAA(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], bCol, 1, clipX1, clipY1, clipX2, clipY2, fb);
           }
         } else {
           // Open linear waterway (canal, stream)
           for (uint8_t k = 1; k < cnt; k++) {
-            clipAndDrawLine(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], waterFill, 3);
+            mapRenderLineAA(s_polyX[k - 1], s_polyY[k - 1], s_polyX[k], s_polyY[k], waterFill, 3, clipX1, clipY1, clipX2, clipY2, fb);
           }
         }
       }
@@ -618,8 +668,8 @@ static void previewDraw(int y, int h) {
     // -----------------------------------------------------------------
     // PASS 2: ROADS (Casings in #D1D3D6 first, then Pure White #FFFFFF fills)
     // -----------------------------------------------------------------
-    int minorCasingW = (previewZoomLevel >= 3) ? 3 : 2;
-    int minorFillW   = 1;
+    int minorCasingW = (previewZoomLevel == 4) ? 5 : (previewZoomLevel == 3) ? 4 : (previewZoomLevel == 2) ? 3 : 2;
+    int minorFillW   = (previewZoomLevel == 4) ? 3 : (previewZoomLevel == 3) ? 2 : (previewZoomLevel == 2) ? 1 : 1;
     int majorCasingW = (previewZoomLevel == 4) ? 7 : (previewZoomLevel == 3) ? 5 : (previewZoomLevel == 2) ? 4 : 3;
     int majorFillW   = (previewZoomLevel == 4) ? 5 : (previewZoomLevel == 3) ? 3 : (previewZoomLevel == 2) ? 2 : 1;
 
@@ -655,19 +705,19 @@ static void previewDraw(int y, int h) {
         bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
         int w = isMajor ? majorCasingW : minorCasingW;
 
-        int sx0 = cardCenterX + (int)(p0X * pxPerUnit);
-        int sy0 = cardCenterY + (int)(p0Y * pxPerUnit);
+        float sx0 = (float)cardCenterX + (float)p0X * pxPerUnit;
+        float sy0 = (float)cardCenterY + (float)p0Y * pxPerUnit;
         for (uint8_t k = 1; k < cnt; k++) {
           if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-            sx0 = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-            sy0 = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+            sx0 = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+            sy0 = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
             continue;
           }
           int pkX = tileDeltaX + pts[off + k].u;
           int pkY = tileDeltaY + pts[off + k].v;
-          int sx1 = cardCenterX + (int)(pkX * pxPerUnit);
-          int sy1 = cardCenterY + (int)(pkY * pxPerUnit);
-          clipAndDrawLine(sx0, sy0, sx1, sy1, roadCasing, w);
+          float sx1 = (float)cardCenterX + (float)pkX * pxPerUnit;
+          float sy1 = (float)cardCenterY + (float)pkY * pxPerUnit;
+          mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, w, clipX1, clipY1, clipX2, clipY2, fb);
           sx0 = sx1;
           sy0 = sy1;
         }
@@ -706,19 +756,19 @@ static void previewDraw(int y, int h) {
         bool isMajor = (ft == FEAT_MOTORWAY || ft == FEAT_PRIMARY || ft == FEAT_SECONDARY);
         int w = isMajor ? majorFillW : minorFillW;
 
-        int sx0 = cardCenterX + (int)(p0X * pxPerUnit);
-        int sy0 = cardCenterY + (int)(p0Y * pxPerUnit);
+        float sx0 = (float)cardCenterX + (float)p0X * pxPerUnit;
+        float sy0 = (float)cardCenterY + (float)p0Y * pxPerUnit;
         for (uint8_t k = 1; k < cnt; k++) {
           if (abs(pts[off + k].u - pts[off + k - 1].u) > 500 || abs(pts[off + k].v - pts[off + k - 1].v) > 500) {
-            sx0 = cardCenterX + (int)((tileDeltaX + pts[off + k].u) * pxPerUnit);
-            sy0 = cardCenterY + (int)((tileDeltaY + pts[off + k].v) * pxPerUnit);
+            sx0 = (float)cardCenterX + (float)(tileDeltaX + pts[off + k].u) * pxPerUnit;
+            sy0 = (float)cardCenterY + (float)(tileDeltaY + pts[off + k].v) * pxPerUnit;
             continue;
           }
           int pkX = tileDeltaX + pts[off + k].u;
           int pkY = tileDeltaY + pts[off + k].v;
-          int sx1 = cardCenterX + (int)(pkX * pxPerUnit);
-          int sy1 = cardCenterY + (int)(pkY * pxPerUnit);
-          clipAndDrawLine(sx0, sy0, sx1, sy1, roadFill, w);
+          float sx1 = (float)cardCenterX + (float)pkX * pxPerUnit;
+          float sy1 = (float)cardCenterY + (float)pkY * pxPerUnit;
+          mapRenderLineAA(sx0, sy0, sx1, sy1, roadFill, w, clipX1, clipY1, clipX2, clipY2, fb);
           sx0 = sx1;
           sy0 = sy1;
         }
@@ -726,77 +776,96 @@ static void previewDraw(int y, int h) {
     }
   }
 
-  // --- DRAW GPX ROUTE VECTOR// --- DRAW GPX ROUTE VECTOR// --- DRAW GPX ROUTE VECTOR (Vibrant Orange, 3px or 4px) ---
-  const uint16_t routeOrange = 0xFD00; // #FF7A00
+  // --- DRAW GPX ROUTE VECTOR (Vibrant Orange, 3px or 4px) ---
+  const uint16_t routeOrange = 0xFA40; // #FF7A00
   int routeW = (previewZoomLevel >= 2) ? 4 : 3;
   for (int i = 1; i < previewLen; i++) {
-    int sx0, sy0, sx1, sy1;
-    projectCoord(preview[i - 1].lat, preview[i - 1].lon, sx0, sy0);
-    projectCoord(preview[i].lat, preview[i].lon, sx1, sy1);
-    clipAndDrawLine(sx0, sy0, sx1, sy1, routeOrange, routeW);
+    float sx0, sy0, sx1, sy1;
+    projectCoordF(preview[i - 1].lat, preview[i - 1].lon, sx0, sy0);
+    projectCoordF(preview[i].lat, preview[i].lon, sx1, sy1);
+    mapRenderLineAA(sx0, sy0, sx1, sy1, routeOrange, routeW, clipX1, clipY1, clipX2, clipY2, fb);
   }
 
   // Start (Green SVG Marker) & End (Checkered Finish Marker) Badges
-  int sx, sy, ex, ey;
-  projectCoord(preview[0].lat, preview[0].lon, sx, sy);
-  projectCoord(preview[previewLen - 1].lat, preview[previewLen - 1].lon, ex, ey);
-  if (sy >= clipY1 - 8 && sy <= clipY2 + 8 && sx >= clipX1 - 8 && sx <= clipX2 + 8) {
-    drawStartNodeIcon(display, sx - 8, sy - 8);
+  float sxF, syF, exF, eyF;
+  projectCoordF(preview[0].lat, preview[0].lon, sxF, syF);
+  projectCoordF(preview[previewLen - 1].lat, preview[previewLen - 1].lon, exF, eyF);
+  int sx = (int)lroundf(sxF), sy = (int)lroundf(syF);
+  int ex = (int)lroundf(exF), ey = (int)lroundf(eyF);
+  if (sy >= clipY1 - 10 && sy <= clipY2 + 10 && sx >= clipX1 - 10 && sx <= clipX2 + 10) {
+    drawStartNodeIcon(display, sx - 10, sy - 10);
   }
-  if (ey >= clipY1 - 8 && ey <= clipY2 + 8 && ex >= clipX1 - 8 && ex <= clipX2 + 8) {
-    drawFinishNodeIcon(display, ex - 8, ey - 8);
-  }
-
-  // Draw clean rounded card border over map layers to frame map neatly
-  display.drawRoundRect(cardX, y, cardW, h, 8, darkTheme ? 0x2945 : 0xD69A);
-
-  // --- HEADER & HINTS ON CARD ---
-  if (previewZoomLevel == 0) {
-    label(14, y + 6, "ROUTE PREVIEW", 1, 0x4208);
-    label(14, y + 18, "Overview", 1, uiMuted());
-    label(14, y + h - 14, "Tap + to inspect turns", 1, uiMuted());
-  } else {
-    label(14, y + 6, "STREET DETAIL", 1, 0x4208);
-    const char* sub = (previewZoomLevel == 1) ? "1x District (~1.4km)" :
-                      (previewZoomLevel == 2) ? "2x Area (~800m)" :
-                      (previewZoomLevel == 3) ? "3x Neighborhood (~450m)" : "4x Street Detail (Max)";
-    label(14, y + 18, sub, 1, 0x02E0);
-    label(14, y + h - 14, "Drag to pan along route", 1, uiMuted());
+  if (ey >= clipY1 - 10 && ey <= clipY2 + 10 && ex >= clipX1 - 10 && ex <= clipX2 + 10) {
+    drawFinishNodeIcon(display, ex - 10, ey - 10);
   }
 
-  // --- ZOOM & NAVIGATION BUTTONS (+ / - / Start / End) at top-right corner ---
-  int btnX = cardX + cardW - 32; // 202
-  int btnW = 26, btnH = 24;
+  // Erase vector bleed on rounded corners and re-stroke clean AA border
+  if (showControls) {
+    for (int dy = 0; dy < cardR; dy++) {
+      for (int dx = 0; dx < cardR; dx++) {
+        if ((cardR - 1 - dx) * (cardR - 1 - dx) + (cardR - 1 - dy) * (cardR - 1 - dy) > cardR * cardR) {
+          display.drawPixel(cardX + dx, y + dy, uiBg());
+          display.drawPixel(cardX + cardW - 1 - dx, y + dy, uiBg());
+          display.drawPixel(cardX + dx, y + h - 1 - dy, uiBg());
+          display.drawPixel(cardX + cardW - 1 - dx, y + h - 1 - dy, uiBg());
+        }
+      }
+    }
+    display.drawRoundRect(cardX, y, cardW, h, cardR, mapBorder);
+  } else if (!darkTheme) {
+    display.drawRoundRect(cardX, y, cardW, h, cardR, 0xD69A);
+  }
 
-  // 1. Plus Button (+)
-  int btnPlusY = y + 6;
-  display.fillRoundRect(btnX, btnPlusY, btnW, btnH, 4, (previewZoomLevel < 4) ? 0xFFFF : 0xE71C);
-  display.drawRoundRect(btnX, btnPlusY, btnW, btnH, 4, 0xCE79);
-  uint16_t plusCol = (previewZoomLevel < 4) ? 0x0000 : 0x8410;
-  display.drawFastHLine(btnX + 7, btnPlusY + 11, 12, plusCol);
-  display.drawFastHLine(btnX + 7, btnPlusY + 12, 12, plusCol);
-  display.drawFastVLine(btnX + 12, btnPlusY + 6, 12, plusCol);
-  display.drawFastVLine(btnX + 13, btnPlusY + 6, 12, plusCol);
+  if (!showControls) {
+    label(14, y + 6, "ROUTE MAP", 1, 0x4208);
+    label(14, y + 18, String(previewKm, 2) + " km", 1, uiMuted());
+    label(14, y + h - 14, "Tap to open route details", 1, uiMuted());
 
-  // 2. Minus Button (-)
-  int btnMinusY = btnPlusY + 28;
-  display.fillRoundRect(btnX, btnMinusY, btnW, btnH, 4, (previewZoomLevel > 0) ? 0xFFFF : 0xE71C);
-  display.drawRoundRect(btnX, btnMinusY, btnW, btnH, 4, 0xCE79);
-  uint16_t minusCol = (previewZoomLevel > 0) ? 0x0000 : 0x8410;
-  display.drawFastHLine(btnX + 7, btnMinusY + 11, 12, minusCol);
-  display.drawFastHLine(btnX + 7, btnMinusY + 12, 12, minusCol);
+    // Single Route Map Icon Button at top-right
+    int btnW = 28, btnH = 26;
+    int btnX = cardX + cardW - btnW - 6;
+    int btnY = y + 6;
+    display.fillRoundRect(btnX, btnY, btnW, btnH, 4, 0xFFFF);
+    display.drawRoundRect(btnX, btnY, btnW, btnH, 4, 0xCE79);
+    drawCustomIcon(display, btnX + 6, btnY + 5, 0x0000, CustomIcon::routeMapIcon);
+    return;
+  }
 
-  // 3. Snap to Start Point Button
-  int btnStartY = btnMinusY + 28;
-  display.fillRoundRect(btnX, btnStartY, btnW, btnH, 4, 0xFFFF);
-  display.drawRoundRect(btnX, btnStartY, btnW, btnH, 4, 0xCE79);
-  drawStartNodeIcon(display, btnX + 5, btnStartY + 4);
+  // --- FLOATING CIRCULAR MAP CONTROLS (+ / - / Start / End) ---
+  const int ctrlCx = cardX + cardW - 20; // 212
+  const int ctrlR  = 14;
+  uint16_t ctrlBg = uiCard();
+  uint16_t ctrlBorder = darkTheme ? 0x39E7 : 0xC618;
 
-  // 4. Snap to End Point Button
-  int btnEndY = btnStartY + 28;
-  display.fillRoundRect(btnX, btnEndY, btnW, btnH, 4, 0xFFFF);
-  display.drawRoundRect(btnX, btnEndY, btnW, btnH, 4, 0xCE79);
-  drawFinishNodeIcon(display, btnX + 5, btnEndY + 4);
+  // 1. Plus (+)
+  int cPlusY = y + 24;
+  display.fillCircle(ctrlCx, cPlusY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cPlusY, ctrlR, ctrlBorder);
+  uint16_t plusCol = (previewZoomLevel < 4) ? uiFg() : uiMuted();
+  display.drawFastHLine(ctrlCx - 5, cPlusY, 11, plusCol);
+  display.drawFastHLine(ctrlCx - 5, cPlusY + 1, 11, plusCol);
+  display.drawFastVLine(ctrlCx, cPlusY - 5, 11, plusCol);
+  display.drawFastVLine(ctrlCx - 1, cPlusY - 5, 11, plusCol);
+
+  // 2. Minus (-)
+  int cMinusY = y + 58;
+  display.fillCircle(ctrlCx, cMinusY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cMinusY, ctrlR, ctrlBorder);
+  uint16_t minusCol = (previewZoomLevel > 0) ? uiFg() : uiMuted();
+  display.drawFastHLine(ctrlCx - 5, cMinusY, 11, minusCol);
+  display.drawFastHLine(ctrlCx - 5, cMinusY + 1, 11, minusCol);
+
+  // 3. Snap to Start
+  int cStartY = y + 92;
+  display.fillCircle(ctrlCx, cStartY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cStartY, ctrlR, ctrlBorder);
+  drawStartNodeIcon(display, ctrlCx - 10, cStartY - 10);
+
+  // 4. Snap to End
+  int cEndY = y + 126;
+  display.fillCircle(ctrlCx, cEndY, ctrlR, ctrlBg);
+  display.drawCircle(ctrlCx, cEndY, ctrlR, ctrlBorder);
+  drawFinishNodeIcon(display, ctrlCx - 10, cEndY - 10);
 }
 
 static void archiveGraph(String path,int y,int col,const char* title,const char* subtitle=nullptr){
@@ -822,4 +891,164 @@ static void archiveGraph(String path,int y,int col,const char* title,const char*
     }
     prev=yy;
   }
+}
+
+
+static void drawActivitySquareMap(int x, int y, int w, int h) {
+  if (y + h <= 68 || y >= 290) return;
+  display.fillRoundRect(x, y, w, h, 10, uiCard());
+  if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
+
+  if (previewLen < 2) {
+    drawCustomIcon(display, x + 8, y + 8, uiFg(), CustomIcon::routeMapIcon, 20, 20);
+    centeredLabel(x, y + h / 2 - 4, w, "No GPX", 1, uiMuted());
+    return;
+  }
+
+  double minA = preview[0].lat, maxA = minA, minB = preview[0].lon, maxB = minB;
+  for (int i = 1; i < previewLen; i++) {
+    minA = min(minA, preview[i].lat);
+    maxA = max(maxA, preview[i].lat);
+    minB = min(minB, preview[i].lon);
+    maxB = max(maxB, preview[i].lon);
+  }
+  double centerLat = (minA + maxA) / 2.0;
+  double centerLon = (minB + maxB) / 2.0;
+  double co = cos(radians(centerLat));
+  double spanLonM = max(0.000001, (maxB - minB) * co * 111320.0);
+  double spanLatM = max(0.000001, (maxA - minA) * 111320.0);
+  double pad = 24.0;
+  double scale = min((w - pad) / spanLonM, (h - pad) / spanLatM);
+  int cardCenterX = x + w / 2;
+  int cardCenterY = y + h / 2;
+
+  const int clipX1 = x + 3;
+  const int clipY1 = max(68, y + 3);
+  const int clipX2 = x + w - 4;
+  const int clipY2 = min(289, y + h - 4);
+
+  uint16_t* fb = display.getBuffer();
+  const uint16_t routeOrange = 0xFA40; // Vibrant Strava Orange
+  for (int i = 1; i < previewLen; i++) {
+    float sx0 = (float)cardCenterX + (float)((preview[i - 1].lon - centerLon) * co * 111320.0 * scale);
+    float sy0 = (float)cardCenterY - (float)((preview[i - 1].lat - centerLat) * 111320.0 * scale);
+    float sx1 = (float)cardCenterX + (float)((preview[i].lon - centerLon) * co * 111320.0 * scale);
+    float sy1 = (float)cardCenterY - (float)((preview[i].lat - centerLat) * 111320.0 * scale);
+    mapRenderLineAA(sx0, sy0, sx1, sy1, routeOrange, 3, clipX1, clipY1, clipX2, clipY2, fb);
+  }
+
+  // Floating map icon at top-left: square 20x20 with uiFg()
+  drawCustomIcon(display, x + 8, y + 8, uiFg(), CustomIcon::routeMapIcon, 20, 20);
+  if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
+}
+
+static void drawActivityGraph(int x, int y, int w, int h, int col) {
+  if (y + h <= 68 || y >= 290) return;
+  display.fillRoundRect(x, y, w, h, 10, uiCard());
+  if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
+
+  float *vals = (col == 1 ? archiveHrValues : (col == 2 ? archiveSpeedValues : archivePowerValues));
+  float top = (col == 1 ? archiveHrTop : (col == 2 ? archiveSpeedTop : archivePowerTop));
+
+  // Header: Icon on left (square 24x24), max metric on right (size 2), center aligned vertically with each other
+  if (col == 1) {
+    drawCustomIcon(display, x + 10, y + 8, 0xF800, CustomIcon::heartRateIcon, 24, 24);
+    String metricStr = (top > 0) ? (String((int)top) + " BPM") : "-- BPM";
+    int tw = textWidth(metricStr, 2);
+    label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
+  } else if (col == 2) {
+    const uint16_t speedCol = darkTheme ? 0x475F : 0x03D4; // High-contrast deep cyan in light theme, neon cyan in dark theme
+    drawCustomIcon(display, x + 10, y + 8, speedCol, CustomIcon::speedometerIcon, 24, 24);
+    String metricStr = (top > 0) ? (String(top, 1) + " KMPH") : "-- KMPH";
+    int tw = textWidth(metricStr, 2);
+    label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
+  } else {
+    const uint16_t powerCol = 0xFE20; // Vibrant Gold / Amber (#F5A623)
+    drawCustomIcon(display, x + 10, y + 8, powerCol, CustomIcon::powerIcon, 24, 24);
+    String metricStr = (top > 0) ? (String((int)top) + " W") : "-- W";
+    int tw = textWidth(metricStr, 2);
+    label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
+  }
+
+  if (!archiveCsvLoaded || top <= 0) {
+    centeredLabel(x, y + h / 2 + 6, w, col == 1 ? "No heart rate data" : (col == 2 ? "No speed data" : "No power data"), 1, uiMuted());
+    return;
+  }
+
+  const uint16_t fillColor   = (col == 1 ? (darkTheme ? 0x58E4 : 0xFCCF) : (col == 2 ? (darkTheme ? 0x1229 : 0xCFBF) : (darkTheme ? 0x52E0 : 0xFEC0))); // HR rose, Speed teal, Power warm amber
+  const uint16_t lineColor   = (col == 1 ? (darkTheme ? 0x8926 : 0xE8A6) : (col == 2 ? (darkTheme ? 0x1B2E : 0x2475) : (darkTheme ? 0xFE20 : 0xD500)));
+  const uint16_t peakDotCol  = (col == 1 ? 0xF800 : (col == 2 ? (darkTheme ? 0x475F : 0x03D4) : (darkTheme ? 0xFE20 : 0xD500)));
+
+  const int Y_base = y + h - 5;
+  const int Y_top = y + 32;
+  const int H_graph = Y_base - Y_top;
+  const int clipY1 = max(68, y + 3);
+  const int clipY2 = min(289, Y_base);
+
+  int peakI = -1;
+  float peakVal = -1.0f;
+  int polyX[100];
+  int polyY[100];
+
+  for (int i = 0; i < 100; i++) {
+    polyX[i] = x + 10 + (int)(i * 2.04f);
+    float v = vals[i];
+    if (isfinite(v) && v > 0) {
+      if (v > peakVal) { peakVal = v; peakI = i; }
+      polyY[i] = Y_base - constrain((int)(v * H_graph / max(1.0f, top)), 1, H_graph);
+    } else {
+      polyY[i] = Y_base;
+    }
+  }
+
+  for (int i = 0; i < 99; i++) {
+    int x0 = polyX[i];
+    int x1 = polyX[i + 1];
+    int y0 = polyY[i];
+    int y1 = polyY[i + 1];
+    for (int xi = x0; xi < x1; xi++) {
+      if (xi >= x + 4 && xi <= x + w - 4) {
+        int yi = y0 + (y1 - y0) * (xi - x0) / max(1, x1 - x0);
+        int vy0 = constrain(yi, clipY1, clipY2);
+        int vy1 = constrain(Y_base, clipY1, clipY2);
+        if (vy1 > vy0) {
+          display.drawFastVLine(xi, vy0, vy1 - vy0, fillColor);
+        }
+      }
+    }
+    if (x0 >= x + 4 && x1 <= x + w - 4 && y0 >= clipY1 && y0 <= clipY2 && y1 >= clipY1 && y1 <= clipY2) {
+      display.drawLine(x0, y0, x1, y1, lineColor);
+    }
+  }
+
+  // Peak Crest Dot with tile color coding
+  if (peakI >= 0 && peakVal > 0) {
+    int px = polyX[peakI];
+    int py = polyY[peakI];
+    if (px >= x + 6 && px <= x + w - 6 && py >= clipY1 + 3 && py <= clipY2 - 3) {
+      display.fillCircle(px, py, 3, peakDotCol);
+    }
+  }
+
+  if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
+}
+
+static void drawStravaSyncButton(int x, int y, int w, int h) {
+  if (y + h <= 68 || y >= 290) return;
+  const uint16_t stravaOrange = 0xFA80; // Vibrant Strava #FC5200
+  display.fillRoundRect(x, y, w, h, h / 2, stravaOrange);
+  // Center-aligned Strava Logo + "Sync to Strava" content
+  const char* labelText = "Sync to Strava";
+  int iconW = 18;
+  int iconH = 26;
+  int gap = 8;
+  int tw = textWidth(labelText, 2);
+  int totalW = iconW + gap + tw;
+  int startX = x + (w - totalW) / 2;
+  int iconY = y + (h - iconH) / 2;
+  int textY = y + (h - 14) / 2;
+  // White Strava Logo
+  drawCustomIcon(display, startX, iconY, 0xFFFF, CustomIcon::stravaIcon, iconW, iconH);
+  // White text "Sync to Strava"
+  label(startX + iconW + gap, textY, labelText, 2, 0xFFFF);
 }

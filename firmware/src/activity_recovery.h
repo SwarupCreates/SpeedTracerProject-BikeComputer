@@ -10,7 +10,7 @@ struct RideCommit {
 };
 static_assert(sizeof(RideCommit) == 512, "journal layout");
 static uint32_t checkpointSeq, checkpointMs;
-static bool recorderFault;
+static bool recorderFault, journalFault;
 
 static uint16_t commitCrc(const RideCommit& entry) {
   uint16_t crc = 0;
@@ -19,14 +19,15 @@ static uint16_t commitCrc(const RideCommit& entry) {
   return crc;
 }
 
-static void recordingError() {
+static void recordingError(const char* reason = "Recording stream error") {
   if (recorderFault) return;
   recorderFault = true;
   ++uiRevision;
-  SystemLogs::instance().logWarning("Recording storage error");
+  SystemLogs::instance().logWarning(reason);
 }
 
 static void checkpointStart() {
+  journalFault = false;
   checkpointSeq = 0;
   checkpointMs = millis();
 }
@@ -37,29 +38,53 @@ static void clearCheckpoint() {
   if (SD_MMC.exists(path)) SD_MMC.remove(path);
 }
 
+static void journalError(const char* reason) {
+  if (!journalFault) {
+    journalFault = true;
+    ++uiRevision;
+    SystemLogs::instance().logWarning(reason);
+  }
+}
+
 static void checkpointSample(bool force = false) {
   if (!activityFile || fitFailed) { recordingError(); return; }
-  if (!force && checkpointSeq && millis() - checkpointMs < 4800) return;
+  if (!force && (checkpointSeq || journalFault) && millis() - checkpointMs < 4800) return;
   checkpointMs = millis();
   activityFile.flush();
   if (gpxFile) gpxFile.flush();
   if (samplesFile) samplesFile.flush();
   if (activityFile.getWriteError() || !gpxFile || !samplesFile ||
       gpxFile.getWriteError() || samplesFile.getWriteError()) recordingError();
-  RideCommit entry = {0x31525453, ++checkpointSeq, uint32_t(activityFile.position()),
+  RideCommit entry = {0x31525453, checkpointSeq + 1, uint32_t(activityFile.position()),
     gpxFile ? uint32_t(gpxFile.position()) : 0, samplesFile ? uint32_t(samplesFile.position()) : 0,
     fitBodyCrc, 0, {}, 0, 0};
   footerTarget = entry.footer;
   footerBytes = 0;
   fitFooter();
   footerTarget = nullptr;
-  if (footerBytes > sizeof(entry.footer)) { recordingError(); return; }
+  if (footerBytes > sizeof(entry.footer)) { journalError("SD footer overflow"); return; }
   entry.footerLength = footerBytes;
   entry.checksum = commitCrc(entry);
-  File out = SD_MMC.open(companion(activityPath, ".journal"), FILE_APPEND);
-  if (!out || out.size() % sizeof(entry) != 0 ||
-      out.write(reinterpret_cast<const uint8_t*>(&entry), sizeof(entry)) != sizeof(entry)) recordingError();
-  if (out) out.close();
+  String path = companion(activityPath, ".journal");
+  // The ESP32 VFS caches stat before fopen. Size is undefined for a new file.
+  // Only inspect existing files and verify flushed length before committing.
+  bool existing = SD_MMC.exists(path);
+  if (!existing && checkpointSeq) { journalError("SD journal disappeared"); return; }
+  File out = SD_MMC.open(path, existing ? FILE_APPEND : FILE_WRITE);
+  if (!out) { journalError("SD journal open failed"); return; }
+  size_t before = existing ? out.size() : 0;
+  const char* error = nullptr;
+  if (before != checkpointSeq * sizeof(entry)) error = "SD journal size mismatch";
+  else if (out.write(reinterpret_cast<const uint8_t*>(&entry), sizeof(entry)) != sizeof(entry))
+    error = "SD journal short write";
+  else {
+    out.flush();
+    if (out.getWriteError() || out.size() != before + sizeof(entry)) error = "SD journal flush failed";
+  }
+  out.close();
+  if (error) { journalError(error); return; }
+  checkpointSeq = entry.sequence;
+  if (journalFault) { journalFault = false; ++uiRevision; }
 }
 
 static bool recoverPrefix(const String& source, const String& destination, uint32_t length,

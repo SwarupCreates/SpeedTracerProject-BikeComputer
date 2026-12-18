@@ -3,6 +3,28 @@
 #include "ant_node.h"
 #include "antplus_profiles.h"
 
+enum AntCatKind : uint8_t {
+  ANT_CAT_HRM = 0,
+  ANT_CAT_SPD = 1,
+  ANT_CAT_CAD = 2,
+  ANT_CAT_PWR = 3
+};
+
+struct AntDiscoveredPeer {
+  uint16_t devNum;
+  uint8_t  devType;   // Pairing bit stripped (120=HRM, 121=SPDCAD, 122=CAD, 123=SPD, 11=PWR)
+  uint8_t  transType;
+  int8_t   rssi;
+  uint32_t lastSeenMs;
+};
+
+struct AntBoundTarget {
+  bool     enabled;
+  uint16_t devNum;
+  uint8_t  devType;
+  uint8_t  transType;
+};
+
 // Volatile sensor values updated atomically from ANT TDMA task on Core 0
 extern volatile int antHR;
 extern volatile uint32_t antHRMs;
@@ -31,9 +53,17 @@ extern volatile int8_t antCadRssi;
 extern volatile uint16_t antPowerDevId;
 extern volatile int8_t antPowerRssi;
 
+void antSensorsLoadBindings();
 void antSensorsBegin();
 void antSensorsStop();
 void antSensorsUpdate();
 void antSearchAll();
 void antSearchHrm();
+void antSetDiscoveryFilter(int cat /* 0=off, 1..4=HRM/SPD/CAD/PWR */);
+void antClearDiscovery();
+void antBindSensor(int cat /* 1..4 */, uint16_t devNum, uint8_t devType, uint8_t transType);
+void antUnbindSensor(int cat /* 1..4 */);
+bool antGetBoundTarget(int cat /* 1..4 */, AntBoundTarget* out);
+int  antGetDiscovered(int cat /* 1..4 */, AntDiscoveredPeer* out, int maxOut);
+int  antConnectedCount();
 String antGetResetTraceSummary(bool watchdog);

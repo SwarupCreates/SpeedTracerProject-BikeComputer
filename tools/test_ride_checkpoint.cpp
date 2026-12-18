@@ -14,6 +14,7 @@ using namespace std;
 using String = string;
 using Bytes = vector<uint8_t>;
 static map<String, Bytes> disk;
+static bool failJournalOpen;
 enum { FILE_READ, FILE_WRITE, FILE_APPEND };
 struct File {
   String name;
@@ -21,7 +22,11 @@ struct File {
   operator bool() const { return !name.empty(); }
   String path() { return name; }
   void close() { name.clear(); }
-  size_t size() { return disk[name].size(); }
+  size_t size() {
+    // A newly created VFS file has no valid cached stat until the first write.
+    if (name.ends_with(".journal") && disk[name].empty()) return 123;
+    return disk[name].size();
+  }
   size_t position() { return pos; }
   void flush() {}
   bool getWriteError() { return false; }
@@ -47,6 +52,7 @@ struct File {
 struct {
   bool exists(String p) { return p == "/activities" || disk.count(p); }
   File open(String p, int mode = FILE_READ) {
+    if (failJournalOpen && p.ends_with(".journal")) return {};
     if (mode == FILE_WRITE) disk[p].clear();
     return {p, mode == FILE_APPEND ? disk[p].size() : 0};
   }
@@ -105,9 +111,16 @@ int main() {
     ride.distanceKm=s*0.006f;
     fitPoint(22.5,88.4);
     samplesFile.print("sample\n");
-    checkpointSample();
+    if (s==6) {
+      failJournalOpen=true;
+      checkpointSample();
+      assert(journalFault && !recorderFault && checkpointSeq==1);
+      failJournalOpen=false;
+      checkpointSample(true);
+      assert(!journalFault && checkpointSeq==2);
+    } else checkpointSample();
   }
-  assert(!recorderFault && checkpointSeq==3);
+  assert(!recorderFault && !journalFault && checkpointSeq==3);
   auto& journal=disk["/activities/test.journal"];
   assert(journal.size()==3*sizeof(RideCommit));
   journal.back()^=1; // damaged latest checkpoint

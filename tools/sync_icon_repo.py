@@ -94,6 +94,7 @@ MATERIAL_ICONS = [
     ("zoom_out",              "zoom_out_48px.svg",               "msZoomOutIcon",          24),
     ("straighten",            "straighten_48px.svg",             "msStraightenIcon",       24),
     ("sensors",               "sensors_48px.svg",                "msSensorsIcon",          32),
+    ("diagnosis",             "diagnosis_48px.svg",              "msDiagnosticsIcon",      32),
     ("wifi",                  "wifi_48px.svg",                   "msWifiIcon",             24),
     ("wifi_off",              "wifi_off_48px.svg",               "msWifiOffIcon",          24),
     ("wifi_tethering",        "wifi_tethering_48px.svg",         "msHotspotIcon",          24),

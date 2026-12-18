@@ -1762,24 +1762,6 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
     bool antCadConn = antReady && (antCadMs > 0 && (nowMs - antCadMs < 5000));
     bool antConnected = (antHrConn || antPwrConn || antSpdConn || antCadConn);
 
-    // Per-sensor-type connected flags (either BLE or ANT+)
-    bool bleSlotHr = false, bleSlotSpd = false, bleSlotCad = false, bleSlotPwr = false;
-    if (bleMutex) {
-      xSemaphoreTake(bleMutex, portMAX_DELAY);
-      for (const auto& s : bleSlots) {
-        if (!s.connected) continue;
-        if (bleFresh(s.hrMs))    bleSlotHr  = true;
-        if (bleFresh(s.speedMs)) bleSlotSpd = true;
-        if (bleFresh(s.cadMs))   bleSlotCad = true;
-        if (bleFresh(s.powerMs)) bleSlotPwr = true;
-      }
-      xSemaphoreGive(bleMutex);
-    }
-    bool sensorHrConn  = bleSlotHr  || antHrConn;
-    bool sensorSpdConn = bleSlotSpd || antSpdConn;
-    bool sensorCadConn = bleSlotCad || antCadConn;
-    bool sensorPwrConn = bleSlotPwr || antPwrConn;
-
     bool showBleIcon = false;
     uint16_t bleColor = uiFg();
     bool showAntIcon = false;
@@ -1798,6 +1780,7 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
       antColor = uiFg();
     }
 
+    // Connected sensor-type icons were moved to the Homepage hero card & Quick Settings top card
     const wifi_mode_t mode = WiFi.getMode();
     const bool wifiOff = mode == WIFI_OFF;
     const bool apReady = (mode == WIFI_AP || mode == WIFI_AP_STA) &&
@@ -1806,14 +1789,9 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
 
     int count = (recording ? 1 : 0) + 1 /* Satellite */ +
                 (showBleIcon ? 1 : 0) + (showAntIcon ? 1 : 0) +
-                (sensorHrConn ? 1 : 0) + (sensorSpdConn ? 1 : 0) +
-                (sensorCadConn ? 1 : 0) + (sensorPwrConn ? 1 : 0) +
                 1 /* Wi-Fi */;
     int iconSize = 16, gap = 6;
     if (count == 5) { iconSize = 14; gap = 5; }
-    else if (count == 6) { iconSize = 13; gap = 4; }
-    else if (count == 7) { iconSize = 12; gap = 3; }
-    else if (count >= 8) { iconSize = 10; gap = 2; }
     int iconY = 5 + (16 - iconSize) / 2;
     int x = (DISP_W - (count * iconSize + (count - 1) * gap)) / 2;
 
@@ -1837,24 +1815,6 @@ static void statusBar(bool showStatusIcons = true, bool clearPage = true) {
     // ANT+ Icon (White when connected to an ANT+ sensor)
     if (showAntIcon) {
       drawCustomIcon(display, x, iconY, antColor, CustomIcon::antIcon, iconSize, iconSize);
-      x += iconSize + gap;
-    }
-
-    // Connected Sensor Type Icons in status bar center
-    if (sensorHrConn) {
-      drawCustomIcon(display, x, iconY, darkTheme ? 0xF800 : 0xC800, CustomIcon::msHeartIcon, iconSize, iconSize);
-      x += iconSize + gap;
-    }
-    if (sensorSpdConn) {
-      drawCustomIcon(display, x, iconY, darkTheme ? 0x3DF7 : 0x0395, CustomIcon::msSpeedIcon, iconSize, iconSize);
-      x += iconSize + gap;
-    }
-    if (sensorCadConn) {
-      drawCustomIcon(display, x, iconY, darkTheme ? 0xFA60 : 0xD400, CustomIcon::msBikeIcon, iconSize, iconSize);
-      x += iconSize + gap;
-    }
-    if (sensorPwrConn) {
-      drawCustomIcon(display, x, iconY, darkTheme ? 0xFE64 : 0xAC63, CustomIcon::msBoltIcon, iconSize, iconSize);
       x += iconSize + gap;
     }
 
@@ -2001,6 +1961,8 @@ static void resetActivityTelemetry() {
 #include "system_logs.h"
 #include "activity_recovery.h"
 
+static String benchRidePath;
+static bool benchStarting = false;
 static bool beginActivityFile() {
   recorderFault = false;
   activityPath = "";
@@ -2031,8 +1993,8 @@ static bool beginActivityFile() {
   strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H-%M-%S", &local);
   SD_MMC.mkdir("/activities");
   const char* sportPrefix = (sportMode == SPORT_WALK) ? "walk-" : ((sportMode == SPORT_RUN) ? "run-" : "ride-");
-  activityPath = String("/activities/") + sportPrefix + stamp + ".fit";
-  String base = String("/activities/") + sportPrefix + stamp;
+  String base = String(benchStarting ? "/bench-" : "/activities/") + sportPrefix + stamp;
+  activityPath = base + ".fit";
   for (unsigned i = 1; SD_MMC.exists(activityPath) ||
        SD_MMC.exists(companion(activityPath, ".gpx")) ||
        SD_MMC.exists(companion(activityPath, ".csv")) ||
@@ -2049,7 +2011,7 @@ static bool beginActivityFile() {
   fitBegin(); archiveBegin();
   checkpointStart();
   if (fitFailed || !gpxFile || !samplesFile) recordingError();
-  SystemLogs::instance().logActivityStart((uint8_t)sportMode);
+  if (!benchStarting) SystemLogs::instance().logActivityStart((uint8_t)sportMode);
   activityMessage = "Recording FIT to SD"; return true;
 }
 static float topPeaks[4] = {0, 0, 0, 0};
@@ -2218,6 +2180,7 @@ static void syncExternalSensorMetrics() {
 
 static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg, time_t sampleEpoch) {
   syncExternalSensorMetrics();
+  sampleSensorHistory();
   if (breakSeg && activityFile) {
     archiveBreakSegment();
   }
@@ -2289,7 +2252,7 @@ static void discardActivity() {
     SD_MMC.remove(companion(fitP, ".csv"));
     SD_MMC.remove(companion(fitP, ".summary.json"));
   }
-  if (rideStarted || fitP.length() > 0) {
+  if ((!benchRidePath.length() || fitP != benchRidePath) && (rideStarted || fitP.length() > 0)) {
     SystemLogs::instance().logActivityClose(discSport, false, discDist);
   }
   activityPath = "";
@@ -3108,9 +3071,9 @@ static void handleRoot() {
     "astMsg.textContent=await r.text();setTimeout(loadAssist,600);}catch(e){astMsg.textContent='Assist request failed.';}}"
     "async function syncClock(){try{let r=await fetch('/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({epoch:Math.floor(Date.now()/1000)})});clockMsg.textContent=await r.text()}catch(e){clockMsg.textContent='Sync failed.'}}syncClock();"
     "async function bleAction(a,i=-1){let r=await fetch('/ble',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:a,index:i})});bleMsg.textContent=await r.text()}"
-    "async function bleRefresh(){try{let d=await(await fetch('/ble')).json();bleList.replaceChildren();"
+    "async function bleRefresh(){try{let d=await(await fetch('/ble')).json();bleList.replaceChildren();if(d.result)bleMsg.textContent=d.result;"
     "bleTag.textContent=d.ready?(d.busy?'Scanning':'Ready'):'Offline';bleTag.className='status-tag '+(d.ready?'tag-ok':'tag-warn');"
-    "for(let x of (d.found||[])){let b=document.createElement('button');b.className='btn btn-full btn-ghost';b.style.marginBottom='6px';b.innerHTML=IC_CHK+' Connect '+x.name;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}"
+    "for(let x of (d.found||[])){let b=document.createElement('button');b.className='btn btn-full btn-ghost';b.style.marginBottom='6px';b.textContent='Connect '+x.name;b.onclick=()=>bleAction('connect',x.index);bleList.append(b)}"
     "for(let x of (d.saved||[])){if(!x.address)continue;let row=document.createElement('div');row.className='actions';row.style.marginBottom='6px';row.style.alignItems='center';"
     "let lbl=document.createElement('span');lbl.className='mut';lbl.style.flex='1';lbl.textContent=x.name+' ('+(x.connected?'Connected':x.status)+')';"
     "let b=document.createElement('button');b.className='btn btn-ghost';b.style.flex='0 0 auto';b.innerHTML=IC_DEL+' Forget';b.onclick=()=>bleAction('forget',x.slot);row.append(lbl,b);bleList.append(row)}}catch(e){}}"
@@ -3934,7 +3897,9 @@ void setup() {
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
   enduranceMode = prefs.getBool("endurance", false);
-  antEnabled = false; // Opt in per boot so a watchdog reset cannot restart ANT+ in a loop.
+  bleEnabled    = prefs.getBool("bleEn", true);
+  bool savedAntEn = prefs.getBool("antEn", true);
+  antEnabled    = false; // Restored below unless last boot hit INT_WDT
   if (dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
     Serial.printf("Restored pressure baseline %.1f Pa (calibrated=%d, manual=%d)\n",
                   dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated);
@@ -3945,6 +3910,7 @@ void setup() {
   StravaSyncService::instance().begin();
   {
     esp_reset_reason_t rr = esp_reset_reason();
+    antEnabled = (rr == ESP_RST_INT_WDT) ? false : savedAntEn;
     String antTrace = antGetResetTraceSummary(rr == ESP_RST_INT_WDT);
     SystemLogs::instance().begin();
     SystemLogs::instance().logBoot(rr, antTrace);
@@ -4209,9 +4175,68 @@ static void handleSerialTransfer() {
                   (int)w.valid, w.locationName, w.curTemp, w.curFeelsLike, w.curWeatherCode, w.dailyCount);
     return;
   }
+  if (line == "CMD:BENCH_RIDE") {
+    if (rideStarted || activityFile || !sdOk || pendingFitSync.length() || shutdownDialog) {
+      Serial.println("ERR:BENCH_BUSY"); return;
+    }
+    benchStarting = true;
+    toggleRide();
+    benchStarting = false;
+    if (rideStarted && activityPath.startsWith("/bench-")) {
+      benchRidePath = activityPath;
+      Serial.printf("BENCH_START:%s\n", benchRidePath.c_str());
+    } else Serial.println("ERR:BENCH_START");
+    return;
+  }
+  if (line == "CMD:BENCH_DISCARD") {
+    if (!rideStarted || !benchRidePath.startsWith("/bench-") || activityPath != benchRidePath) {
+      Serial.println("ERR:NOT_BENCH"); return;
+    }
+    bool wasLocked = screenLocked;
+    quickOpen = welcomeOpen = screenLocked = false;
+    currentScreen = SCR_CONTROLS;
+    activityEndConfirm = activityShortDiscardConfirm = true;
+    quickTap(120,256);
+    screenLocked = wasLocked;
+    bool clean = !rideStarted && !SD_MMC.exists(benchRidePath) &&
+      !SD_MMC.exists(companion(benchRidePath,".gpx")) &&
+      !SD_MMC.exists(companion(benchRidePath,".csv")) &&
+      !SD_MMC.exists(companion(benchRidePath,".journal"));
+    Serial.printf("BENCH_DISCARDED:%d\n", int(clean));
+    if (clean) benchRidePath = "";
+    return;
+  }
+  if (line == "CMD:WIFI_TEST") {
+    AsyncNavRouting::instance().requestTestInternet();
+    return;
+  }
+  if (line == "CMD:BLE_SCAN") {
+    Serial.printf("HRDBG scan=%d\n",bleRequest(1));return;
+  }
+  if (line == "CMD:BLE_WATCH" || line=="CMD:BLE_CAST") {
+    int idx=-1,count=0;
+    if(bleMutex){
+      xSemaphoreTake(bleMutex,portMAX_DELAY);
+      for(int j=0;j<bleFoundCount;j++)if((bleFound[j].profiles&1)&&bleApp(bleFound[j])==(line=="CMD:BLE_WATCH"?1:2)){idx=j;count++;}
+      xSemaphoreGive(bleMutex);
+    }
+    Serial.printf("HRDBG matches=%d queued=%d\n",count,count==1 && bleRequest(2,idx));return;
+  }
+  if (line == "CMD:BLE_INFO") {
+    if(!bleMutex)return;
+    xSemaphoreTake(bleMutex,portMAX_DELAY);
+    Serial.printf("HRDBG bleEn=%d antEn=%d antReady=%d busy=%d status=%s found=%d\n",
+                  (int)bleEnabled,(int)antEnabled,(int)antReady,bleBusy,bleResult,bleFoundCount);
+    for(int k=0;k<4;k++)if(sensCatBind[k].proto!=PROTO_NONE)Serial.printf("HRDBG bind[%d]=proto:%d name:%s antId:%u\n",k,(int)sensCatBind[k].proto,sensCatBind[k].name,(unsigned)sensCatBind[k].antDevNum);
+    for(int j=0;j<bleFoundCount;j++)Serial.printf("HRDBG app=%d profile=%d\n",bleApp(bleFound[j]),bleFound[j].profiles);
+    for(auto& s:bleSlots)if(s.peer.address[0])Serial.printf("HRDBG saved=%d link=%d pkts=%lu bpm=%d %s\n",bleApp(s.peer),s.connected,(unsigned long)s.hrPkts,s.connected&&bleFresh(s.hrMs)?s.hr:0,s.status);
+    xSemaphoreGive(bleMutex);return;
+  }
   if (line == "CMD:SYS_INFO") {
+    Serial.printf("WIFI_LINK:%d TEST:%d RSSI:%d\n", WiFi.status()==WL_CONNECTED,
+      int(AsyncNavRouting::instance().getHandshakeState()), (int)WiFi.RSSI());
     Serial.printf("LOOP_MAX_MS:%lu OVER_200MS:%lu CHECKPOINT:%lu SD_ERROR:%d DIM:%d MIN_INTERNAL:%u LARGEST_INTERNAL:%u STACK_FREE:%u\n",
-      (unsigned long)maxLoopGapMs, (unsigned long)slowLoopCount, (unsigned long)checkpointSeq, int(recorderFault),
+      (unsigned long)maxLoopGapMs, (unsigned long)slowLoopCount, (unsigned long)checkpointSeq, int(recorderFault || journalFault),
       int(rideDimmed), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
       (unsigned)uxTaskGetStackHighWaterMark(nullptr));
@@ -4662,9 +4687,9 @@ void loop() {
   if (portalPage && !screenLocked && !screenBlanked) openPortal();
   if (portalUntil && !portalActive()) portalUntil = 0;
   bool wifiUiOpen = (quickOpen && quickDetail == 1) || (welcomeOpen && !screenBlanked &&
-      (homePage == HOME_WEATHER || homePage == HOME_GPS_ASSIST || homePage == HOME_MAP_SEARCH));
+      (homePage == HOME_WEATHER || homePage == HOME_GPS_ASSIST || homePage == HOME_STRAVSYNC || homePage == HOME_MAP_SEARCH));
   static uint32_t networkUseMs = 0;
-  if (wifiUiOpen) networkUseMs = millis();
+  if (wifiUiOpen || WiFi.status() == WL_CONNECTED) networkUseMs = millis();
   if (pendingFitSync.length()) {
     if (rideStarted || millis() - syncRequestedMs > 60000UL) {
       SystemLogs::instance().logWarning("Sync deferred - retry in Strava");
@@ -4679,7 +4704,7 @@ void loop() {
       AssistNowService::instance().isDownloading();
   bool idleTimeout = millis() - networkUseMs > 60000UL;
   bool quiet = !transfer && !portalActive() && !wifiUiOpen &&
-               (gpsWaiting || rideStarted || idleTimeout || screenBlanked);
+               (idleTimeout || ((gpsWaiting || rideStarted || screenBlanked) && !networkUseMs));
   AsyncNavRouting::instance().setWorkoutQuietRadio(quiet);
 
   // Keep CPU at steady 240 MHz so I2C touch / LEDC backlight / UI wake transitions never glitch
@@ -4692,6 +4717,9 @@ void loop() {
   }
   delay(loopDelayMs);
   bleReadings();
+  if (sensScanCat > 0 && (!welcomeOpen || quickOpen || homePage != HOME_SENSORS || sensorsGuideSubpage != sensScanCat || screenBlanked || screenLocked)) {
+    sensorsStopAutoScan();
+  }
   pollPowerUi();
   {
     float estMa = 80.0f;
@@ -5087,9 +5115,10 @@ void loop() {
     ride.speedKmh = imu.stepSpeedKmh;
   }
   syncExternalSensorMetrics();
+  sampleSensorHistory();
 
   // Auto-Pause & Auto-Resume Detection (3-tier filter with speed hysteresis, temporal & spatial confirmation)
-  if (rideStarted && !ridePaused && autoPauseEnabled) {
+  if (rideStarted && !ridePaused && autoPauseEnabled && (!benchRidePath.length() || activityPath != benchRidePath)) {
     float pauseSpeedThreshold = (sportMode == SPORT_WALK) ? 0.3f : ((sportMode == SPORT_RUN) ? 0.4f : 1.0f);
     float resumeSpeedThreshold = (sportMode == SPORT_WALK) ? 0.5f : ((sportMode == SPORT_RUN) ? 0.7f : 1.4f);
     const float highSpeedThreshold = (sportMode == SPORT_WALK) ? 2.5f : ((sportMode == SPORT_RUN) ? 4.0f : 6.0f);
@@ -5371,6 +5400,7 @@ void loop() {
   if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;preciseLat=0.0;preciseLon=0.0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
 
   syncExternalSensorMetrics();
+  sampleSensorHistory();
   ride.vo2est = cfg.maximumHR>cfg.restingHR && cfg.restingHR>=30 ? 15.3f*cfg.maximumHR/cfg.restingHR : 0; // HR-ratio population estimate, not a live measurement.
 
   if (activityRecording()) ride.elapsedSec = (millis() - rideStartMs) / 1000;
@@ -5380,9 +5410,10 @@ void loop() {
       updateMaxSpeed(ride.speedKmh);
       // Sample sensor fields now, independently of the slower GPX lookahead filter.
       bool positionOk = ride.gpsFixed && s_gpsSettledNow && gps.location.age() < 1500;
+      uint32_t previousPoints = activityPoints;
       fitPoint(positionOk ? preciseLat : NAN, positionOk ? preciseLon : NAN);
-      archiveWriteCsvSample();
-      if (activityFile && !checkpointSeq) checkpointSample();
+      if (activityPoints != previousPoints || !activityFile) archiveWriteCsvSample();
+      if (activityFile && !checkpointSeq && !journalFault) checkpointSample();
 
       if(bleHRReady&&bleHR>0&&cfg.massConfirmed&&cfg.ageYears>=18&&cfg.ageYears<=80&&cfg.calorieSex&&dt<=2000){
         float kj=cfg.calorieSex==1 ? -55.0969f+0.6309f*bleHR+0.1988f*cfg.riderMassKg+0.2017f*cfg.ageYears : -20.4022f+0.4472f*bleHR-0.1263f*cfg.riderMassKg+0.074f*cfg.ageYears;
@@ -5467,7 +5498,7 @@ void loop() {
   if (!sessionPaused) pauseBegan = 0;
   else if (!pauseBegan) pauseBegan = millis();
   bool dim = rideStarted && !screenBlanked && !quickOpen && !shutdownDialog &&
-             !activityEndConfirm && !s_manualResumePromptOpen && !recorderFault && activityFile &&
+             !activityEndConfirm && !s_manualResumePromptOpen && !recorderFault && !journalFault && activityFile &&
              !AsyncNavRouting::instance().isTurnAlertActive() &&
              ((pauseBegan && millis()-pauseBegan > 30000UL) || (enduranceMode && currentScreen != SCR_MAP)) &&
              (millis() - lastTouchActivityMs > 30000UL) && (millis() - rideStartMs > 30000UL);
@@ -5568,10 +5599,10 @@ void loop() {
       uiRevision,
       ride.elapsedSec,
       ride.stepCount,
-      ride.speedKmh, ride.distanceKm, ride.altM, nav.destLat, nav.destLon,
+      bleSpeedReady ? bleSpeed : ride.speedKmh, ride.distanceKm, ride.altM, nav.destLat, nav.destLon,
       (int32_t)llround(preciseLat * 1e6), (int32_t)llround(preciseLon * 1e6),
       (int32_t)llround(mapViewerLat * 1e6), (int32_t)llround(mapViewerLon * 1e6),
-      ride.cadenceRpm, ride.powerW, cHeading, routeLen, trackLen,
+      bleCadReady ? bleCad : ride.cadenceRpm, blePowerReady ? blePower : ride.powerW, cHeading, routeLen, trackLen,
       arcStep, promptSec, activeScroll,
       (uint16_t)(bleHRReady ? bleHR : 0),
       (uint16_t)(AsyncNavRouting::instance().getDistanceToNextTurnM() / 5.0f),
@@ -5618,9 +5649,9 @@ void loop() {
     }
     drawGlobalNav();
     drawAppRefresh();
-    if (rideStarted && (recorderFault || !activityFile)) {
+    if (rideStarted && (recorderFault || journalFault || !activityFile)) {
       display.fillRect(0, 0, 240, 25, 0xB800);
-      centeredLabel(0, 6, 240, !activityFile ? "NOT RECORDING" : "SD CHECKPOINT ERROR", 1, 0xFFFF);
+      centeredLabel(0, 6, 240, !activityFile ? "NOT RECORDING" : recorderFault ? "SD STREAM ERROR" : "SD CHECKPOINT ERROR", 1, 0xFFFF);
     }
     display.refresh();
   }

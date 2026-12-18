@@ -315,17 +315,22 @@ public:
   }
 
   void requestConnectHotspot() {
+    m_manualOff = false;
+    m_keepOnline = true;
     m_wantQuietRadio = false;
     m_manualDisconnectUntilMs = 0;
     m_workerCmd = CMD_WORKER_CONNECT_WIFI;
   }
 
   void requestDisconnectHotspot() {
-    m_manualDisconnectUntilMs = millis() + 60000;
+    m_keepOnline = false;
+    m_manualOff = true;
     m_workerCmd = CMD_WORKER_DISCONNECT_WIFI;
   }
 
   void requestScanWifi() {
+    if (m_netState == NET_CONNECTING || m_netState == NET_SCANNING) return;
+    pauseAutoConnect(15000);
     m_wantQuietRadio = false;
     m_netState = NET_SCANNING;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Scanning...");
@@ -334,7 +339,8 @@ public:
   }
 
   void setWorkoutQuietRadio(bool quiet) {
-    m_wantQuietRadio = quiet;
+    // An explicit Connect survives screen blanking, recording and temporary loss.
+    m_wantQuietRadio = quiet && !m_keepOnline && WiFi.status() != WL_CONNECTED;
   }
 
   void requestTestInternet() {
@@ -395,7 +401,7 @@ public:
         p.remove("pass");
         p.end();
       }
-      WiFi.disconnect(true, true);
+      requestDisconnectHotspot();
       m_netState = NET_DISCONNECTED;
       snprintf(m_statusMsg, sizeof(m_statusMsg), "Disconnected");
     }
@@ -417,13 +423,14 @@ public:
     }
   }
 
+  // Keep DHCP active when switching between LANs. Only change DNS on lookup failure.
   void ensurePublicDns() {
-    if (WiFi.localIP() == IPAddress(0, 0, 0, 0)) return;
-    IPAddress origDns = WiFi.dnsIP(0);
-    IPAddress secDns = (origDns != IPAddress(0, 0, 0, 0) && origDns != IPAddress(8, 8, 8, 8))
-                       ? origDns : IPAddress(1, 1, 1, 1);
-    WiFi.config(WiFi.localIP(), WiFi.gatewayIP(), WiFi.subnetMask(), IPAddress(8, 8, 8, 8), secDns);
-    vTaskDelay(pdMS_TO_TICKS(100));
+    auto sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta || WiFi.status() != WL_CONNECTED) return;
+    esp_netif_dns_info_t dns{};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = uint32_t(IPAddress(8,8,8,8));
+    esp_netif_set_dns_info(sta, ESP_NETIF_DNS_MAIN, &dns);
   }
 
   // ── Route Discovery (Asynchronous over Wi-Fi Hotspot) ─────────────────────
@@ -1031,9 +1038,8 @@ private:
     if (portalActive() && !(WiFi.getMode() & WIFI_MODE_AP)) restoreSoftApMode();
     if (!portalActive() && (WiFi.getMode() & WIFI_MODE_AP)) WiFi.mode(WIFI_STA);
     // Process queued worker command
-    WorkerCommand cmd = m_workerCmd;
+    WorkerCommand cmd = m_workerCmd.exchange(CMD_WORKER_NONE);
     if (cmd != CMD_WORKER_NONE) {
-      m_workerCmd = CMD_WORKER_NONE;
       if (m_radioQuietActive && cmd != CMD_WORKER_DISCONNECT_WIFI) {
         restoreSoftApMode();
       }
@@ -1059,7 +1065,7 @@ private:
     }
 
     // Core 0 serialized Wi-Fi power transitions (eliminates SoftAP beacon & 15s scan draw during offline rides/GPS cold-start)
-    bool allowQuiet = m_wantQuietRadio && !portalActive() &&
+    bool allowQuiet = m_wantQuietRadio && !m_keepOnline && WiFi.status() != WL_CONNECTED && !portalActive() &&
                       (m_netState != NET_CONNECTING) &&
                       (m_netState != NET_SCANNING) &&
                       (!m_isFetchingRoute);
@@ -1076,10 +1082,8 @@ private:
 
     // Monitor connection progress
     if (m_netState == NET_CONNECTING) {
-      wifiAntPause = true;
-      if (WiFi.status() == WL_CONNECTED) {
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == m_hotspotSsid) {
         wifiAntPause = false;
-        ensurePublicDns();
         m_netState = NET_CONNECTED;
         snprintf(m_statusMsg, sizeof(m_statusMsg), "Hotspot OK: %s", WiFi.localIP().toString().c_str());
         Serial.printf("AsyncNavRouting: Wi-Fi connected to '%s'! IP: %s DNS0: %s DNS1: %s\n",
@@ -1093,6 +1097,7 @@ private:
         }
       } else if (millis() - m_connectStartMs > 15000) {
         wifiAntPause = false;
+        WiFi.disconnect(false, false);
         m_netState = NET_FAILED;
         snprintf(m_statusMsg, sizeof(m_statusMsg), "Connect timeout");
         m_lastAutoScanMs = millis();
@@ -1118,7 +1123,7 @@ private:
 
     // Auto-connect only to saved secured networks (suppressed in quiet workout/GPS cold-start mode)
     uint32_t now = millis();
-    bool canAutoConnect = (!m_wantQuietRadio) &&
+    bool canAutoConnect = !m_manualOff && (!m_wantQuietRadio) &&
                           (!m_radioQuietActive) &&
                           (WiFi.getMode() != WIFI_OFF) &&
                           (WiFi.status() != WL_CONNECTED) &&
@@ -1127,13 +1132,15 @@ private:
                           (!m_isFetchingRoute) &&
                           (now >= m_manualDisconnectUntilMs);
 
-    if (canAutoConnect) {
+    if (canAutoConnect && m_savedCredsCount > 0) {
       bool timeToScan = (m_lastAutoScanMs == 0 && now >= 4000) ||
-                        (m_lastAutoScanMs > 0 && (now - m_lastAutoScanMs >= 45000));
+                        (m_lastAutoScanMs > 0 && (now - m_lastAutoScanMs >= (m_keepOnline ? 20000UL : 45000UL)));
       if (timeToScan) {
         m_lastAutoScanMs = now;
         Serial.println("AsyncNavRouting: Auto-connect: scanning for saved networks...");
         doScanWifi();
+        if (m_netState == NET_FAILED || m_manualOff || m_workerCmd != CMD_WORKER_NONE ||
+            WiFi.status() == WL_CONNECTED || m_wantQuietRadio) return;
 
         char candSsid[33] = {0};
         char candPass[65] = {0};
@@ -1189,6 +1196,12 @@ private:
   }
 
   bool pauseAntForWifi() {
+    // Keep locked sensor channels running under the controller's radio scheduler.
+    // Only suspend an idle wildcard search. BLE links remain connected.
+    if (antReady && (antHRMs || antSpeedMs || antCadMs || antPowerMs)) {
+      wifiAntPause = false;
+      return true;
+    }
     wifiAntPause = true;
     uint32_t start = millis();
     while (antRadioActive) {
@@ -1206,6 +1219,7 @@ private:
 
   void doConnectHotspot() {
     if (!pauseAntForWifi()) return;
+    resetHandshake();
     m_netState = NET_CONNECTING;
     m_connectStartMs = millis();
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Connecting to %s...", m_hotspotSsid);
@@ -1213,10 +1227,14 @@ private:
 
     // Keep the AP available only for an explicitly opened portal.
     WiFi.mode(portalActive() ? WIFI_AP_STA : WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    if (WiFi.status() == WL_CONNECTED && WiFi.SSID() != m_hotspotSsid)
+      WiFi.disconnect(false, false);
     WiFi.begin(m_hotspotSsid, (strlen(m_hotspotPass) > 0) ? m_hotspotPass : nullptr);
   }
 
   void doDisconnectHotspot() {
+    resetHandshake();
     WiFi.disconnect(false, true);
     WiFi.mode(portalActive() ? WIFI_AP_STA : WIFI_STA);
     m_netState = NET_DISCONNECTED;
@@ -1241,21 +1259,32 @@ private:
       vTaskDelay(pdMS_TO_TICKS(50));
     }
 
-    int n = WiFi.scanNetworks(false, true);
-    if (n < 0) {
-      WiFi.disconnect(false, false);
-      vTaskDelay(pdMS_TO_TICKS(100));
-      n = WiFi.scanNetworks(false, true);
-    }
-
-    m_scannedCount = (n > 0) ? min(n, (int)MAX_SCANNED_WIFI) : 0;
-    for (int i = 0; i < m_scannedCount; i++) {
-      strncpy(m_scannedNetworks[i].ssid, WiFi.SSID(i).c_str(), sizeof(m_scannedNetworks[i].ssid) - 1);
-      m_scannedNetworks[i].ssid[sizeof(m_scannedNetworks[i].ssid) - 1] = '\0';
-      m_scannedNetworks[i].rssi = (int8_t)WiFi.RSSI(i);
-      m_scannedNetworks[i].isSecure = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+    int n = WiFi.scanNetworks(false, true, false, 120);
+    // Never drop an authenticated connection just because a refresh failed.
+    if (n >= 0) {
+      m_scannedCount = 0;
+      for (int i=0; i<n && m_scannedCount<MAX_SCANNED_WIFI; ++i) {
+        String ssid = WiFi.SSID(i);
+        if (!ssid.length()) continue;
+        bool duplicate = false;
+        for (int j=0; j<m_scannedCount; ++j) if (ssid == m_scannedNetworks[j].ssid) duplicate = true;
+        if (duplicate) continue;
+        auto& row = m_scannedNetworks[m_scannedCount];
+        snprintf(row.ssid, sizeof(row.ssid), "%s", ssid.c_str());
+        row.rssi = (int8_t)WiFi.RSSI(i);
+        row.isSecure = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+        ++m_scannedCount;
+      }
     }
     WiFi.scanDelete();
+    m_lastAutoScanMs = millis();
+    if (n < 0) {
+      wifiAntPause = false;
+      m_netState = WiFi.status()==WL_CONNECTED ? NET_CONNECTED : NET_FAILED;
+      snprintf(m_statusMsg,sizeof(m_statusMsg),"Scan failed, retry");
+      ++uiRevision;
+      return;
+    }
     m_netState = (WiFi.status() == WL_CONNECTED) ? NET_CONNECTED : NET_DISCONNECTED;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Scanned %d networks", m_scannedCount);
     Serial.printf("AsyncNavRouting: Found %d networks\n", m_scannedCount);
@@ -1561,7 +1590,7 @@ private:
   // Member variables
   TaskHandle_t m_taskHandle;
   volatile NetConnState m_netState;
-  volatile WorkerCommand m_workerCmd;
+  std::atomic<WorkerCommand> m_workerCmd;
   volatile bool m_pendingRouteFetch;
   volatile bool m_isFetchingRoute;
   volatile bool m_routeReady;
@@ -1597,7 +1626,8 @@ private:
   int m_savedCredsCount;
 
   uint32_t m_lastAutoScanMs;
-  uint32_t m_manualDisconnectUntilMs;
+  std::atomic<bool> m_keepOnline{false}, m_manualOff{false};
+  std::atomic<uint32_t> m_manualDisconnectUntilMs;
   volatile bool m_wantQuietRadio;
   bool m_radioQuietActive;
 

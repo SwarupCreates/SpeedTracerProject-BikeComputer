@@ -43,11 +43,13 @@ SpeedTracer is running on real outdoor hardware in daily field testing (validate
   * Built-in **GPS Assist** app with on-screen keyboard to provision your own u-blox Thingstream ZTP token / chipcode (no hardcoded tokens), auto-sync 1/3/7/14-day `/assistnow.ubx` predictive orbits, download quota tracking, and an on-device `"See How To"` setup guide.
   * Adaptive GPS polling intervals (`200ms` active ride/map/nav, `1000ms` paused, `2000ms` idle UI, `5000ms` screen blanked), UBX `double`-precision coordinates with `hAcc` / `sAcc` / `pDOP` quality gates, post-dropout coherence settling, triangle detour rejection, and automatic `<trkseg>` breaks across indoor dead zones.
 * **Dual-Core Wireless Sensors (Core 0 Radios)**:
-  * **ANT+ TDMA (`esp32-ant`)**: Native continuous 5-channel wildcard slave receiver (`HRM`, `Power`, `Speed/Cadence`, `Speed`, `Cadence`) on Core 0.
-  * **BLE (`NimBLE-Arduino`)**: Up to 3 concurrent BLE peripherals (`0x180D` HRM, `0x1816` CSC, `0x1818` Power) plus Apple Current Time Service (`0x1805`). Active BLE scans/pairings pause ANT+ cleanly during BLE `WAIT` and automatically resume ANT+ coexistence afterward.
-  * **Sensors & HeartRate Apps**: On-device BLE pairing inside the `HeartRate` (live ECG pulse waveform + debug stats) and `Sensors` (`HRM`, `SPEED`, `CADENCE`, `POWER`) screens, with status-bar center icons and real-time multi-sensor fusion into FIT/CSV.
+  * **ANT+ TDMA (`esp32-ant`)**: Native Core 0 ANT+ receiver with strict per-category NVS bindings (`HRM`, `Speed`, `Cadence`, `Power` on dedicated channels `0..3`) plus a CRC-verified multi-device discovery channel (`ANT_SCAN_CH`), keeping Speed+Cadence combo channels isolated to bound categories.
+  * **BLE (`NimBLE-Arduino`)**: Up to 4 concurrent BLE sensor slots (`0x180D` HRM including Apple Watch **HeartBLE**/**HeartCast**, `0x1816` CSC, `0x1818` Power) + Apple Current Time Service (`0x1805`). Active BLE scans/connects cleanly pause ANT+ and resume ANT+ coexistence immediately afterward, with `~2s` boot auto-reconnect and background BLE RPA recovery for rotating Apple Watch addresses.
+  * **Unified Sensors App, Live Arrays & Quick Settings**:
+    * Promoted `Sensors` (`CustomIcon::msDiagnosticsIcon`) in `All Apps` featuring alternating 6s BLE / 6s ANT+ auto-discovery, 48s real-time telemetry graphs, **HR Zone (Z1–Z5)** color-coded HRM cards, and `DISCONNECT` unpair controls.
+    * Full-width **4-Sensor Array Cards** in both the **Homepage hero** (with live BPM/KMH/RPM/W values or `--` disabled states) and the **top Quick Settings shortcut pill**, paired with system-level **Bluetooth** and **ANT+** ON/OFF toggles displaying connected sensor counts.
 * **Weather, Compass / Level & Utility Apps**:
-  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Compass`, `Weather`, `Sensors`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`, `StravaSync`, `HeartRate`).
+  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Sensors`, `Compass`, `Weather`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`, `StravaSync`, `HeartRate`).
   * **Weather App**: Open-Meteo current conditions + 7-day forecast with locality geocoding, **Erik Flowers Weather Icons**, and offline SD cache (`/weather.json`).
   * **Compass & Level Mode**: Smooth spring-damped compass rose + live pitch/roll digital level bubble.
   * **Icon System**: Custom anti-aliased LVGL alpha masks built from **Erik Flowers Weather Icons** (`icons/weather/`) and **Google Material Symbols Rounded** (`icons/material/`).
@@ -115,12 +117,12 @@ SpeedTracerProject/
 │   │   ├── rtc_clock.h           # PCF85063A RTC UTC sync & SNTP manager
 │   │   ├── activity_fit.h        # Garmin FIT 1.0 binary activity writer
 │   │   ├── activity_archive.h    # GPX 1.1, CSV & summary archive writers
-│   │   └── custom_icon_masks.h   # 174 anti-aliased Weather Icons & Material Symbols masks
+│   │   └── custom_icon_masks.h   # 175 anti-aliased Weather Icons & Material Symbols masks
 │   ├── bin/                      # Standalone esptool flash scripts & offsets
 │   └── platformio.ini            # PlatformIO build & library dependencies
 ├── icons/
 │   ├── weather/                  # 32 Erik Flowers Weather Icons SVGs
-│   ├── material/                 # 75 Google Material Symbols Rounded SVGs
+│   ├── material/                 # 76 Google Material Symbols Rounded SVGs
 │   └── *.svg                     # Custom SpeedTracer root SVGs
 ├── maps/                         # Basemap prep & vector .pak assets
 ├── enclosure/                    # 3D-printable enclosure CAD/STL/3MF models

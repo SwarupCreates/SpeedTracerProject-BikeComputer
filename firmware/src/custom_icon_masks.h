@@ -1,11 +1,12 @@
 #pragma once
 #include <stdint.h>
-enum class CustomIcon { bikeIcon, bluetoothConnectedIcon, bluetoothDisconnectedIcon, caloriesIcon, configureIcon, elevationIcon, heartRateIcon, powerIcon, routeMapIcon, runIcon, satelliteIcon, systemIcon, themeSwitcherIcon, wifiConnectedIcon, wifiDisconnectedIcon, GoBackIcon, HomeIcon, allAppsIcon, brightnessIcon, downArrowIcon, folderIcon, goNextIcon, refreshIcon, sdCardIcon, bikeIconLarge, goNextIconLarge, runIconLarge, historyIcon, satelliteIconLarge, caloryGoalAchievedIcon, directionIcon, fontIcon, hotSpotIcon, languageIcon, locationPinIcon, lockIcon, uploadIcon, warningIcon, lockIconLarge, compassIcon, mapAppIcon, speedometerIcon, stravaIcon, mapAppIconLarge, compassIconLarge, activitiesIconLarge, routeMapIconLarge, systemIconLarge, configureIconLarge, folderIconLarge, switchIcon, batteryFullIcon, battery75Icon, battery50Icon, battery25Icon, batteryChargeIcon, batteryAlertIcon, gradientIcon, gradientIconLarge, antIcon, antIconLarge, weatherIcon, weatherIconLarge, walkIcon, walkIconLarge, wiDaySunnyIcon, wiDaySunnyOvercastIcon, wiDayCloudyIcon, wiCloudyIcon, wiCloudIcon, wiFogIcon, wiSprinkleIcon, wiRainMixIcon, wiRainIcon, wiShowersIcon, wiSnowIcon, wiDaySnowIcon, wiSleetIcon, wiHailIcon, wiThunderstormIcon, wiStormShowersIcon, wiLightningIcon, wiNightClearIcon, wiNightAltCloudyIcon, wiDayCloudyWindyIcon, wiRaindropIcon, wiRaindropsIcon, wiHumidityIcon, wiBarometerIcon, wiStrongWindIcon, wiWindDegIcon, wiThermometerIcon, wiHotIcon, wiSunriseIcon, wiSunsetIcon, wiDustIcon, wiNaIcon, msAppsIcon, msHomeIcon, msArrowBackIcon, msArrowForwardIcon, msArrowDownIcon, msArrowUpIcon, msCloseIcon, msCheckIcon, msSearchIcon, msMoreHorizIcon, msBikeIcon, msRunIcon, msWalkIcon, msStepsIcon, msFootprintIcon, msPlayIcon, msPauseIcon, msStopIcon, msFlagIcon, msTimerIcon, msSpeedIcon, msCaloriesIcon, msHeartIcon, msBoltIcon, msElevationIcon, msTrendingUpIcon, msSwapHorizIcon, msBarChartIcon, msMapIcon, msRouteIcon, msExploreIcon, msNavigationIcon, msMyLocationIcon, msLocationOnIcon, msSatelliteAltIcon, msZoomInIcon, msZoomOutIcon, msStraightenIcon, msSensorsIcon, msWifiIcon, msWifiOffIcon, msHotspotIcon, msBluetoothIcon, msBluetoothOffIcon, msSyncIcon, msCloudUploadIcon, msCloudDownloadIcon, msSettingsIcon, msTuneIcon, msBrightnessIcon, msDarkModeIcon, msLightModeIcon, msContrastIcon, msTextFieldsIcon, msLanguageIcon, msLockIcon, msLockOpenIcon, msKeyIcon, msFolderIcon, msDescriptionIcon, msSdCardIcon, msDeleteIcon, msRefreshIcon, msRestartIcon, msPowerIcon, msWarningIcon, msInfoIcon, msHistoryIcon, msScheduleIcon, msVerifiedIcon, msVolumeUpIcon, msThermometerIcon, msNorthIcon, msCapsLockIcon, msBackspaceIcon, wifiConnectedIconLarge, wifiDisconnectedIconLarge };
+enum class CustomIcon { bikeIcon, bluetoothConnectedIcon, bluetoothDisconnectedIcon, caloriesIcon, configureIcon, elevationIcon, heartRateIcon, powerIcon, routeMapIcon, runIcon, satelliteIcon, systemIcon, themeSwitcherIcon, wifiConnectedIcon, wifiDisconnectedIcon, GoBackIcon, HomeIcon, allAppsIcon, brightnessIcon, downArrowIcon, folderIcon, goNextIcon, refreshIcon, sdCardIcon, bikeIconLarge, goNextIconLarge, runIconLarge, historyIcon, satelliteIconLarge, caloryGoalAchievedIcon, directionIcon, fontIcon, hotSpotIcon, languageIcon, locationPinIcon, lockIcon, uploadIcon, warningIcon, lockIconLarge, compassIcon, mapAppIcon, speedometerIcon, stravaIcon, mapAppIconLarge, compassIconLarge, activitiesIconLarge, routeMapIconLarge, systemIconLarge, configureIconLarge, folderIconLarge, switchIcon, batteryFullIcon, battery75Icon, battery50Icon, battery25Icon, batteryChargeIcon, batteryAlertIcon, gradientIcon, gradientIconLarge, antIcon, antIconLarge, weatherIcon, weatherIconLarge, walkIcon, walkIconLarge, wiDaySunnyIcon, wiDaySunnyOvercastIcon, wiDayCloudyIcon, wiCloudyIcon, wiCloudIcon, wiFogIcon, wiSprinkleIcon, wiRainMixIcon, wiRainIcon, wiShowersIcon, wiSnowIcon, wiDaySnowIcon, wiSleetIcon, wiHailIcon, wiThunderstormIcon, wiStormShowersIcon, wiLightningIcon, wiNightClearIcon, wiNightAltCloudyIcon, wiDayCloudyWindyIcon, wiRaindropIcon, wiRaindropsIcon, wiHumidityIcon, wiBarometerIcon, wiStrongWindIcon, wiWindDegIcon, wiThermometerIcon, wiHotIcon, wiSunriseIcon, wiSunsetIcon, wiDustIcon, wiNaIcon, msAppsIcon, msHomeIcon, msArrowBackIcon, msArrowForwardIcon, msArrowDownIcon, msArrowUpIcon, msCloseIcon, msCheckIcon, msSearchIcon, msMoreHorizIcon, msBikeIcon, msRunIcon, msWalkIcon, msStepsIcon, msFootprintIcon, msPlayIcon, msPauseIcon, msStopIcon, msFlagIcon, msTimerIcon, msSpeedIcon, msCaloriesIcon, msHeartIcon, msBoltIcon, msElevationIcon, msTrendingUpIcon, msSwapHorizIcon, msBarChartIcon, msMapIcon, msRouteIcon, msExploreIcon, msNavigationIcon, msMyLocationIcon, msLocationOnIcon, msSatelliteAltIcon, msZoomInIcon, msZoomOutIcon, msStraightenIcon, msSensorsIcon, msDiagnosticsIcon, msWifiIcon, msWifiOffIcon, msHotspotIcon, msBluetoothIcon, msBluetoothOffIcon, msSyncIcon, msCloudUploadIcon, msCloudDownloadIcon, msSettingsIcon, msTuneIcon, msBrightnessIcon, msDarkModeIcon, msLightModeIcon, msContrastIcon, msTextFieldsIcon, msLanguageIcon, msLockIcon, msLockOpenIcon, msKeyIcon, msFolderIcon, msDescriptionIcon, msSdCardIcon, msDeleteIcon, msRefreshIcon, msRestartIcon, msPowerIcon, msWarningIcon, msInfoIcon, msHistoryIcon, msScheduleIcon, msVerifiedIcon, msVolumeUpIcon, msThermometerIcon, msNorthIcon, msCapsLockIcon, msBackspaceIcon, wifiConnectedIconLarge, wifiDisconnectedIconLarge };
 static const uint8_t bikeIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,100,163,16,0,0,0,0,0,0,0,0,0,0,0,0,0,239,255,88,0,0,0,0,0,0,0,0,0,0,0,84,100,92,143,12,0,0,0,0,0,0,0,0,0,0,112,255,255,143,0,0,0,0,0,0,0,0,0,0,0,112,255,255,120,195,163,24,0,0,0,0,0,0,0,0,12,255,255,112,0,12,155,243,112,0,0,0,0,0,0,0,0,139,255,143,0,0,0,8,16,0,0,0,0,36,163,191,151,32,96,247,88,0,32,151,191,163,36,0,32,235,116,64,124,227,20,131,128,20,227,124,64,116,235,32,139,131,0,0,0,155,120,128,128,120,155,0,0,0,131,139,159,96,0,0,0,104,151,128,128,151,104,0,0,0,96,159,108,183,0,0,4,195,92,64,64,92,195,4,0,0,183,108,8,191,199,139,207,171,4,0,0,4,171,207,139,199,191,8,0,4,76,124,72,0,0,0,0,0,0,72,124,76,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static const uint8_t bluetoothConnectedIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,215,24,0,0,0,0,0,0,0,0,0,4,44,0,0,128,215,215,24,0,0,0,0,0,0,0,0,44,231,60,0,128,128,112,215,24,0,0,0,0,0,0,0,0,60,231,60,128,128,60,235,56,0,0,0,0,0,0,0,0,0,60,231,183,183,231,60,0,0,0,0,0,0,0,40,187,28,0,60,243,243,60,0,28,187,40,0,0,0,0,40,187,28,0,60,243,243,60,0,28,187,40,0,0,0,0,0,0,0,60,231,183,183,231,60,0,0,0,0,0,0,0,0,0,60,231,60,128,128,60,235,56,0,0,0,0,0,0,0,44,231,60,0,128,128,112,215,24,0,0,0,0,0,0,0,4,44,0,0,128,215,215,24,0,0,0,0,0,0,0,0,0,0,0,0,128,215,24,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 static const uint8_t bluetoothDisconnectedIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,48,24,0,0,0,0,0,0,0,0,68,167,4,0,0,0,128,215,24,0,0,0,0,0,0,0,12,195,171,4,0,0,128,215,215,24,0,0,0,0,0,0,0,12,195,171,4,0,128,128,112,215,24,0,0,0,0,0,0,0,12,195,171,4,104,128,60,235,56,0,0,0,0,0,0,0,0,12,195,171,4,76,231,60,0,0,0,0,0,0,0,0,0,0,12,195,171,4,36,0,0,0,0,0,0,0,0,0,0,0,0,72,255,171,4,0,0,0,0,0,0,0,0,0,0,0,60,231,183,251,171,4,0,0,0,0,0,0,0,0,0,60,231,60,128,139,195,171,4,0,0,0,0,0,0,0,44,231,60,0,128,128,120,251,171,4,0,0,0,0,0,0,4,44,0,0,128,215,215,36,195,171,4,0,0,0,0,0,0,0,0,0,128,215,24,0,12,195,171,4,0,0,0,0,0,0,0,0,48,24,0,0,0,12,171,32,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
 
 static const uint8_t configureIconMask[256] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,40,80,80,40,0,0,0,0,0,0,0,0,0,0,68,207,255,255,255,255,207,68,0,0,0,0,0,0,0,112,255,255,255,255,255,255,255,255,112,0,0,0,0,0,68,255,255,247,167,187,255,255,255,255,255,68,0,0,0,0,207,255,251,255,112,0,120,255,255,255,255,207,0,0,0,40,255,255,163,143,231,16,4,255,255,255,255,255,40,0,0,80,255,255,175,0,24,0,8,251,255,255,255,255,80,0,0,80,255,255,251,96,0,4,0,84,251,255,255,255,80,0,0,40,255,255,255,255,243,243,60,0,84,251,255,255,40,0,0,0,207,255,255,255,255,255,243,80,4,199,255,207,0,0,0,0,68,255,255,255,255,255,255,251,199,255,255,68,0,0,0,0,0,112,255,255,255,255,255,255,255,255,112,0,0,0,0,0,0,0,68,207,255,255,255,255,207,68,0,0,0,0,0,0,0,0,0,0,40,80,80,40,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+// Upgraded elevationIcon -> Material Symbols Rounded (24x24)
 // Upgraded elevationIcon -> Material Symbols Rounded (24x24)
 // Upgraded elevationIcon -> Material Symbols Rounded (24x24)
 // Upgraded elevationIcon -> Material Symbols Rounded (24x24)
@@ -61,6 +62,7 @@ static const uint8_t HomeIconMask[256] = {0,0,0,0,48,155,215,255,255,215,155,48,
 // Upgraded allAppsIcon -> Material Symbols Rounded (24x24)
 // Upgraded allAppsIcon -> Material Symbols Rounded (24x24)
 // Upgraded allAppsIcon -> Material Symbols Rounded (24x24)
+// Upgraded allAppsIcon -> Material Symbols Rounded (24x24)
 static const uint8_t allAppsIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0, 40,194,233,152,  0,  0,  0,
@@ -99,6 +101,7 @@ static const uint8_t allAppsIconMask[576] = {
     0,  0,  0,152,233,194, 40,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
+// Upgraded brightnessIcon -> Material Symbols Rounded (24x24)
 // Upgraded brightnessIcon -> Material Symbols Rounded (24x24)
 // Upgraded brightnessIcon -> Material Symbols Rounded (24x24)
 // Upgraded brightnessIcon -> Material Symbols Rounded (24x24)
@@ -163,6 +166,7 @@ static const uint8_t goNextIconMask[256] = {
 // Upgraded refreshIcon -> Material Symbols Rounded (24x24)
 // Upgraded refreshIcon -> Material Symbols Rounded (24x24)
 // Upgraded refreshIcon -> Material Symbols Rounded (24x24)
+// Upgraded refreshIcon -> Material Symbols Rounded (24x24)
 static const uint8_t refreshIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 19,
@@ -201,6 +205,7 @@ static const uint8_t refreshIconMask[576] = {
    17,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
+// Upgraded sdCardIcon -> Material Symbols Rounded (24x24)
 // Upgraded sdCardIcon -> Material Symbols Rounded (24x24)
 // Upgraded sdCardIcon -> Material Symbols Rounded (24x24)
 // Upgraded sdCardIcon -> Material Symbols Rounded (24x24)
@@ -413,6 +418,7 @@ static const uint8_t runIconLargeMask[1296] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
 // Upgraded historyIcon -> Material Symbols Rounded (24x24)
 // Upgraded historyIcon -> Material Symbols Rounded (24x24)
 // Upgraded historyIcon -> Material Symbols Rounded (24x24)
+// Upgraded historyIcon -> Material Symbols Rounded (24x24)
 static const uint8_t historyIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 51,  9,  0,  0,  0, 25,
@@ -528,6 +534,7 @@ static const uint8_t directionIconMask[256] = {
 // Upgraded fontIcon -> Material Symbols Rounded (24x24)
 // Upgraded fontIcon -> Material Symbols Rounded (24x24)
 // Upgraded fontIcon -> Material Symbols Rounded (24x24)
+// Upgraded fontIcon -> Material Symbols Rounded (24x24)
 static const uint8_t fontIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -567,6 +574,7 @@ static const uint8_t fontIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
 
+// Upgraded hotSpotIcon -> Material Symbols Rounded (24x24)
 // Upgraded hotSpotIcon -> Material Symbols Rounded (24x24)
 // Upgraded hotSpotIcon -> Material Symbols Rounded (24x24)
 // Upgraded hotSpotIcon -> Material Symbols Rounded (24x24)
@@ -612,6 +620,7 @@ static const uint8_t hotSpotIconMask[576] = {
 // Upgraded languageIcon -> Material Symbols Rounded (24x24)
 // Upgraded languageIcon -> Material Symbols Rounded (24x24)
 // Upgraded languageIcon -> Material Symbols Rounded (24x24)
+// Upgraded languageIcon -> Material Symbols Rounded (24x24)
 static const uint8_t languageIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 26,
@@ -651,6 +660,7 @@ static const uint8_t languageIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
 
+// Upgraded locationPinIcon -> Material Symbols Rounded (24x24)
 // Upgraded locationPinIcon -> Material Symbols Rounded (24x24)
 // Upgraded locationPinIcon -> Material Symbols Rounded (24x24)
 // Upgraded locationPinIcon -> Material Symbols Rounded (24x24)
@@ -700,6 +710,7 @@ static const uint8_t lockIconMask[256] = {
 // Upgraded uploadIcon -> Material Symbols Rounded (24x24)
 // Upgraded uploadIcon -> Material Symbols Rounded (24x24)
 // Upgraded uploadIcon -> Material Symbols Rounded (24x24)
+// Upgraded uploadIcon -> Material Symbols Rounded (24x24)
 static const uint8_t uploadIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -739,6 +750,7 @@ static const uint8_t uploadIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
 
+// Upgraded warningIcon -> Material Symbols Rounded (32x32)
 // Upgraded warningIcon -> Material Symbols Rounded (32x32)
 // Upgraded warningIcon -> Material Symbols Rounded (32x32)
 // Upgraded warningIcon -> Material Symbols Rounded (32x32)
@@ -5482,6 +5494,74 @@ static const uint8_t msSensorsIconMask[1024] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
 };
 
+// Material Symbols Rounded diagnosis_48px.svg (32x32)
+static const uint8_t msDiagnosticsIconMask[1024] = {
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0, 51,208,247,249,249,249,249,249,249,249,249,249,
+  249,249,249,249,249,249,249,249,247,208, 51,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,208,255,254,255,255,255,255,255,255,255,255,255,
+  255,255,255,255,255,255,255,255,254,255,208,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,238,253, 91, 38, 41, 39, 39, 40, 43, 42, 40, 39,
+   40, 43, 43, 40, 39, 39, 41, 38, 91,253,238,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,233,255, 55,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 55,255,233,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 64,  0,  0,  0,  0, 25, 97, 94, 24,  0,
+   25, 97, 98, 25,  0,  0,  0,  0, 64,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0, 46,229,255,255,226,101,
+  226,255,255,229, 46,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  6,  0,181,255,248,252,255,255,
+  255,251,248,255,181,  0,  6,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,209,253,253,255,254,252,
+  254,255,253,253,208,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  6,  0,161,255,250,255,255,255,
+  255,255,250,255,159,  0,  6,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0, 43,248,255,253,255,255,
+  255,253,255,246, 40,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0, 80,250,255,252,255,
+  252,255,249, 76,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0, 68,239,255,249,
+  255,238, 65,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0, 47,221,255,
+  221, 46,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0,  0, 26,115,
+   25,  0,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0, 20,183,211,210,211,211,211,
+  211,211,210,211,184, 20,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0, 38,255,255,255,255,255,255,
+  255,255,255,255,255, 38,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0, 40, 63, 62, 63, 63, 63,
+   63, 63, 62, 63, 39,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0, 11,137,170,169,170,170,170,
+  170,170,169,170,138, 11,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 62,  0,  0, 43,255,255,255,255,255,255,
+  255,255,255,255,255, 43,  0,  0, 62,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,234,255, 64,  0,  0,  0, 76,106,105,106,106,106,
+  106,106,105,106, 75,  0,  0,  0, 64,255,234,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,233,255, 55,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0, 55,255,233,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,238,253, 91, 38, 41, 39, 42, 43, 43, 43, 43, 43,
+   43, 43, 43, 43, 42, 39, 41, 38, 91,253,238,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,208,255,254,255,255,255,255,255,255,255,255,255,
+  255,255,255,255,255,255,255,255,254,255,208,  0,  0,  0,  0,  0,
+    0,  0,  0,  0, 51,208,247,249,249,250,250,250,250,250,250,250,
+  250,250,250,250,250,250,249,249,247,208, 51,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
+};
+
 // Material Symbols Rounded wifi_48px.svg (24x24)
 static const uint8_t msWifiIconMask[576] = {
     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -7142,6 +7222,6 @@ static const uint8_t wifiDisconnectedIconLargeMask[784] = {
 
 // === END GENERATED WEATHER & MATERIAL ICONS ===
 
-static const uint8_t *const customMasks[] = {bikeIconMask,bluetoothConnectedIconMask,bluetoothDisconnectedIconMask,caloriesIconMask,configureIconMask,elevationIconMask,heartRateIconMask,powerIconMask,routeMapIconMask,runIconMask,satelliteIconMask,systemIconMask,themeSwitcherIconMask,wifiConnectedIconMask,wifiDisconnectedIconMask,GoBackIconMask,HomeIconMask,allAppsIconMask,brightnessIconMask,downArrowIconMask,folderIconMask,goNextIconMask,refreshIconMask,sdCardIconMask,bikeIconLargeMask,goNextIconLargeMask,runIconLargeMask,historyIconMask,satelliteIconLargeMask,caloryGoalAchievedIconMask,directionIconMask,fontIconMask,hotSpotIconMask,languageIconMask,locationPinIconMask,lockIconMask,uploadIconMask,warningIconMask,lockIconLargeMask,compassIconMask,mapAppIconMask,speedometerIconMask,stravaIconMask,mapAppIconLargeMask,compassIconLargeMask,activitiesIconLargeMask,routeMapIconLargeMask,systemIconLargeMask,configureIconLargeMask,folderIconLargeMask,switchIconMask,batteryFullIconMask,battery75IconMask,battery50IconMask,battery25IconMask,batteryChargeIconMask,batteryAlertIconMask,gradientIconMask,gradientIconLargeMask,antIconMask,antIconLargeMask,weatherIconMask,weatherIconLargeMask,walkIconMask,walkIconLargeMask,wiDaySunnyIconMask,wiDaySunnyOvercastIconMask,wiDayCloudyIconMask,wiCloudyIconMask,wiCloudIconMask,wiFogIconMask,wiSprinkleIconMask,wiRainMixIconMask,wiRainIconMask,wiShowersIconMask,wiSnowIconMask,wiDaySnowIconMask,wiSleetIconMask,wiHailIconMask,wiThunderstormIconMask,wiStormShowersIconMask,wiLightningIconMask,wiNightClearIconMask,wiNightAltCloudyIconMask,wiDayCloudyWindyIconMask,wiRaindropIconMask,wiRaindropsIconMask,wiHumidityIconMask,wiBarometerIconMask,wiStrongWindIconMask,wiWindDegIconMask,wiThermometerIconMask,wiHotIconMask,wiSunriseIconMask,wiSunsetIconMask,wiDustIconMask,wiNaIconMask,msAppsIconMask,msHomeIconMask,msArrowBackIconMask,msArrowForwardIconMask,msArrowDownIconMask,msArrowUpIconMask,msCloseIconMask,msCheckIconMask,msSearchIconMask,msMoreHorizIconMask,msBikeIconMask,msRunIconMask,msWalkIconMask,msStepsIconMask,msFootprintIconMask,msPlayIconMask,msPauseIconMask,msStopIconMask,msFlagIconMask,msTimerIconMask,msSpeedIconMask,msCaloriesIconMask,msHeartIconMask,msBoltIconMask,msElevationIconMask,msTrendingUpIconMask,msSwapHorizIconMask,msBarChartIconMask,msMapIconMask,msRouteIconMask,msExploreIconMask,msNavigationIconMask,msMyLocationIconMask,msLocationOnIconMask,msSatelliteAltIconMask,msZoomInIconMask,msZoomOutIconMask,msStraightenIconMask,msSensorsIconMask,msWifiIconMask,msWifiOffIconMask,msHotspotIconMask,msBluetoothIconMask,msBluetoothOffIconMask,msSyncIconMask,msCloudUploadIconMask,msCloudDownloadIconMask,msSettingsIconMask,msTuneIconMask,msBrightnessIconMask,msDarkModeIconMask,msLightModeIconMask,msContrastIconMask,msTextFieldsIconMask,msLanguageIconMask,msLockIconMask,msLockOpenIconMask,msKeyIconMask,msFolderIconMask,msDescriptionIconMask,msSdCardIconMask,msDeleteIconMask,msRefreshIconMask,msRestartIconMask,msPowerIconMask,msWarningIconMask,msInfoIconMask,msHistoryIconMask,msScheduleIconMask,msVerifiedIconMask,msVolumeUpIconMask,msThermometerIconMask,msNorthIconMask,msCapsLockIconMask,msBackspaceIconMask,wifiConnectedIconLargeMask,wifiDisconnectedIconLargeMask};
-static const uint8_t customWidths[] = {16,16,16,24,16,24,24,32,16,16,16,16,16,16,16,17,16,24,24,24,16,16,24,24,36,36,36,24,32,16,16,24,24,24,24,16,24,32,24,16,16,30,21,40,40,40,40,40,40,40,30,24,24,24,24,24,24,16,24,16,24,16,40,16,36,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,32,24,24,24,32,24,24,24,24,24,24,24,24,32,32,24,24,24,24,24,24,24,24,24,32,24,24,24,24,24,24,32,24,24,24,24,24,24,24,24,24,28,28};
-static const uint8_t customHeights[] = {16,16,16,24,16,24,24,32,16,16,16,16,16,16,16,17,16,24,24,8,16,16,24,24,36,36,36,24,32,16,16,24,24,24,24,16,24,32,24,16,16,30,31,40,40,40,40,40,40,40,30,12,12,12,12,12,12,16,24,16,24,16,40,16,36,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,32,24,24,24,32,24,24,24,24,24,24,24,24,32,32,24,24,24,24,24,24,24,24,24,32,24,24,24,24,24,24,32,24,24,24,24,24,24,24,24,24,28,28};
+static const uint8_t *const customMasks[] = {bikeIconMask,bluetoothConnectedIconMask,bluetoothDisconnectedIconMask,caloriesIconMask,configureIconMask,elevationIconMask,heartRateIconMask,powerIconMask,routeMapIconMask,runIconMask,satelliteIconMask,systemIconMask,themeSwitcherIconMask,wifiConnectedIconMask,wifiDisconnectedIconMask,GoBackIconMask,HomeIconMask,allAppsIconMask,brightnessIconMask,downArrowIconMask,folderIconMask,goNextIconMask,refreshIconMask,sdCardIconMask,bikeIconLargeMask,goNextIconLargeMask,runIconLargeMask,historyIconMask,satelliteIconLargeMask,caloryGoalAchievedIconMask,directionIconMask,fontIconMask,hotSpotIconMask,languageIconMask,locationPinIconMask,lockIconMask,uploadIconMask,warningIconMask,lockIconLargeMask,compassIconMask,mapAppIconMask,speedometerIconMask,stravaIconMask,mapAppIconLargeMask,compassIconLargeMask,activitiesIconLargeMask,routeMapIconLargeMask,systemIconLargeMask,configureIconLargeMask,folderIconLargeMask,switchIconMask,batteryFullIconMask,battery75IconMask,battery50IconMask,battery25IconMask,batteryChargeIconMask,batteryAlertIconMask,gradientIconMask,gradientIconLargeMask,antIconMask,antIconLargeMask,weatherIconMask,weatherIconLargeMask,walkIconMask,walkIconLargeMask,wiDaySunnyIconMask,wiDaySunnyOvercastIconMask,wiDayCloudyIconMask,wiCloudyIconMask,wiCloudIconMask,wiFogIconMask,wiSprinkleIconMask,wiRainMixIconMask,wiRainIconMask,wiShowersIconMask,wiSnowIconMask,wiDaySnowIconMask,wiSleetIconMask,wiHailIconMask,wiThunderstormIconMask,wiStormShowersIconMask,wiLightningIconMask,wiNightClearIconMask,wiNightAltCloudyIconMask,wiDayCloudyWindyIconMask,wiRaindropIconMask,wiRaindropsIconMask,wiHumidityIconMask,wiBarometerIconMask,wiStrongWindIconMask,wiWindDegIconMask,wiThermometerIconMask,wiHotIconMask,wiSunriseIconMask,wiSunsetIconMask,wiDustIconMask,wiNaIconMask,msAppsIconMask,msHomeIconMask,msArrowBackIconMask,msArrowForwardIconMask,msArrowDownIconMask,msArrowUpIconMask,msCloseIconMask,msCheckIconMask,msSearchIconMask,msMoreHorizIconMask,msBikeIconMask,msRunIconMask,msWalkIconMask,msStepsIconMask,msFootprintIconMask,msPlayIconMask,msPauseIconMask,msStopIconMask,msFlagIconMask,msTimerIconMask,msSpeedIconMask,msCaloriesIconMask,msHeartIconMask,msBoltIconMask,msElevationIconMask,msTrendingUpIconMask,msSwapHorizIconMask,msBarChartIconMask,msMapIconMask,msRouteIconMask,msExploreIconMask,msNavigationIconMask,msMyLocationIconMask,msLocationOnIconMask,msSatelliteAltIconMask,msZoomInIconMask,msZoomOutIconMask,msStraightenIconMask,msSensorsIconMask,msDiagnosticsIconMask,msWifiIconMask,msWifiOffIconMask,msHotspotIconMask,msBluetoothIconMask,msBluetoothOffIconMask,msSyncIconMask,msCloudUploadIconMask,msCloudDownloadIconMask,msSettingsIconMask,msTuneIconMask,msBrightnessIconMask,msDarkModeIconMask,msLightModeIconMask,msContrastIconMask,msTextFieldsIconMask,msLanguageIconMask,msLockIconMask,msLockOpenIconMask,msKeyIconMask,msFolderIconMask,msDescriptionIconMask,msSdCardIconMask,msDeleteIconMask,msRefreshIconMask,msRestartIconMask,msPowerIconMask,msWarningIconMask,msInfoIconMask,msHistoryIconMask,msScheduleIconMask,msVerifiedIconMask,msVolumeUpIconMask,msThermometerIconMask,msNorthIconMask,msCapsLockIconMask,msBackspaceIconMask,wifiConnectedIconLargeMask,wifiDisconnectedIconLargeMask};
+static const uint8_t customWidths[] = {16,16,16,24,16,24,24,32,16,16,16,16,16,16,16,17,16,24,24,24,16,16,24,24,36,36,36,24,32,16,16,24,24,24,24,16,24,32,24,16,16,30,21,40,40,40,40,40,40,40,30,24,24,24,24,24,24,16,24,16,24,16,40,16,36,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,32,24,24,24,32,32,24,24,24,24,24,24,24,24,32,32,24,24,24,24,24,24,24,24,24,32,24,24,24,24,24,24,32,24,24,24,24,24,24,24,24,24,28,28};
+static const uint8_t customHeights[] = {16,16,16,24,16,24,24,32,16,16,16,16,16,16,16,17,16,24,24,8,16,16,24,24,36,36,36,24,32,16,16,24,24,24,24,16,24,32,24,16,16,30,31,40,40,40,40,40,40,40,30,12,12,12,12,12,12,16,24,16,24,16,40,16,36,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,24,24,24,24,24,24,24,24,24,24,24,24,32,32,32,24,24,24,32,24,24,24,32,32,24,24,24,24,24,24,24,24,32,32,24,24,24,24,24,24,24,24,24,32,24,24,24,24,24,24,32,24,24,24,24,24,24,24,24,24,28,28};

@@ -1,3 +1,4 @@
+#include "explore_nearby_mask.h"
 #pragma once
 #include "smooth_digits48.h"
 #include "ant_sensors.h"
@@ -1749,7 +1750,7 @@ static bool globalHasNext(){
   if(quickOpen || shutdownDialog || countdownStart || countdownGoStart)return false;
   if(homePage==HOME_SENSORS) {
     if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
-        sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+        addProtocolCat!=sensorsGuideSubpage && sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
         sensorsDetailPage == 0) {
       return true;
     }
@@ -1796,7 +1797,7 @@ static void globalNext(){
   }
   if(homePage == HOME_SENSORS) {
     if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
-        sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+        addProtocolCat!=sensorsGuideSubpage && sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
         sensorsDetailPage == 0) {
       sensorsDetailPage = 1;
       sensorSliderOffset = 0;
@@ -2038,7 +2039,7 @@ static void globalBack(){
     }
     else if(homePage == HOME_SENSORS) {
       if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
-          sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+          addProtocolCat!=sensorsGuideSubpage && sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
           sensorsDetailPage == 1) {
         sensorsDetailPage = 0;
         sensorSliderOffset = 0;
@@ -2943,9 +2944,31 @@ extern float s_fusedHeading;
 extern double preciseLat;
 extern double preciseLon;
 
-static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int cardCenterX, int cardCenterY, double centerLat, double centerLon, float scale, float rotHeading = 0.0f) {
+static bool viewerDragging = false;
+static float viewerDragHeading = 0;
+
+// During a drag draw one solid stroke per road, clipping along its dominant axis.
+static void drawDragRoad(float x, float y, float x1, float y1, int width, uint16_t color,
+                         int left, int top, int right, int bottom, uint16_t* fb) {
+  if (!fb) return;
+  bool steep = fabsf(y1-y) > fabsf(x1-x);
+  float a = steep ? y : x, b = steep ? x : y;
+  float end = steep ? y1 : x1;
+  float slope = end == a ? 0 : ((steep ? x1 : y1) - b) / (end - a);
+  int first = max(steep ? top : left, (int)lroundf(fminf(a,end)));
+  int last = min(steep ? bottom : right, (int)lroundf(fmaxf(a,end)));
+  float pos = b + (first-a)*slope;
+  for (int u=first; u<=last; ++u, pos+=slope) {
+    int start = (int)lroundf(pos) - width/2;
+    int lo = max(start, steep ? left : top);
+    int hi = min(start+width-1, steep ? right : bottom);
+    for (int v=lo; v<=hi; ++v) fb[steep ? u*DISP_W+v : v*DISP_W+u] = color;
+  }
+}
+
+static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int cardCenterX, int cardCenterY, double centerLat, double centerLon, float scale, float rotHeading = 0.0f, bool dragging = false) {
   // Align PSRAM 16-slot LRU sliding window smoothly (center + up to 2 outer tiles per frame)
-  g_mapCache.updatePosition(centerLat, centerLon, 2);
+  if (!dragging) g_mapCache.updatePosition(centerLat, centerLon, 2);
 
   int centerTX, centerTY;
   float cfx, cfy;
@@ -3041,7 +3064,8 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
       if (ft == FEAT_PARK || isClosed) {
         uint16_t fCol = (ft == FEAT_PARK) ? parkFill : waterFill;
         uint16_t bCol = (ft == FEAT_PARK) ? parkBorder : waterBorder;
-        mapFillPolygonAA(s_viewerPolyX, s_viewerPolyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb);
+        mapFillPolygonAA(s_viewerPolyX, s_viewerPolyY, cnt, fCol, clipX1, clipY1, clipX2, clipY2, fb, dragging);
+        if (dragging) continue;
         for (uint8_t k = 1; k < cnt; k++) {
           mapRenderLineAA(s_viewerPolyX[k - 1], s_viewerPolyY[k - 1], s_viewerPolyX[k], s_viewerPolyY[k], bCol, 1, clipX1, clipY1, clipX2, clipY2, fb);
         }
@@ -3107,7 +3131,9 @@ static void renderMapTiles(int clipX1, int clipY1, int clipX2, int clipY2, int c
                         fminf(sx0, sx1) > (float)(clipX2 + wCasing) ||
                         fmaxf(sy0, sy1) < (float)(clipY1 - wCasing) ||
                         fminf(sy0, sy1) > (float)(clipY2 + wCasing));
-        if (segVis) {
+        if (segVis && dragging) {
+          drawDragRoad(sx0, sy0, sx1, sy1, wFill, roadFill, clipX1, clipY1, clipX2, clipY2, fb);
+        } else if (segVis) {
           mapRenderLineAA(sx0, sy0, sx1, sy1, roadCasing, wCasing, clipX1, clipY1, clipX2, clipY2, fb);
           if (s_sharedRoadFills && roadFillCount < s_sharedRoadFillsCap) {
             s_sharedRoadFills[roadFillCount++] = {sx0, sy0, sx1, sy1, (uint8_t)wFill};
@@ -3491,6 +3517,31 @@ static void drawMapOptionsScreen() {
   drawGlobalNav();
 }
 
+template<typename Project>
+static void drawSavedPlaceMarkers(int clipX1, int clipY1, int clipX2, int clipY2,
+                                  bool hasDest, double destLat, double destLon, Project project) {
+  if (!s_savedPlacesLoaded && sdOk) loadSavedPlacesList();
+  uint16_t* fb = display.getBuffer();
+  if (!fb) return;
+  const uint16_t markerColor = darkTheme ? 0xFD20 : 0xC240;
+  for (int i = 0; i < s_savedPlacesCount; i++) {
+    double pLat = s_savedPlaces[i].lat;
+    double pLon = s_savedPlaces[i].lon;
+    if (!isfinite(pLat) || !isfinite(pLon) || (pLat == 0.0 && pLon == 0.0)) continue;
+    if (hasDest && fabs(pLat - destLat) < 0.0001 && fabs(pLon - destLon) < 0.0001) continue;
+    float mx, my;
+    project(pLat, pLon, mx, my);
+    if (mx < clipX1 - 12 || mx > clipX2 + 12 || my < clipY1 - 12 || my > clipY2 + 12) continue;
+    int left=lroundf(mx)-12, top=lroundf(my)-12;
+    for(int y=0;y<24;y++)for(int x=0;x<24;x++){
+      int px=left+x, py=top+y;
+      if(px<clipX1||px>clipX2||py<clipY1||py>clipY2)continue;
+      auto& dest=fb[py*DISP_W+px];
+      dest=blendText(markerColor,dest,exploreNearbyAlpha[y*24+x]);
+    }
+  }
+}
+
 static void drawMapViewerApp() {
   if (mapSavedView == 1) {
     drawSavedPlacesListScreen();
@@ -3562,12 +3613,12 @@ static void drawMapViewerApp() {
   }
 
   bool hasViewportCenter = (centerLat != 0.0 || centerLon != 0.0);
-  float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
+  float rotHeading = viewerDragging ? viewerDragHeading : (activityMapNorthUp ? 0.0f : s_fusedHeading);
   float markerHeading = activityMapNorthUp ? s_fusedHeading : 0.0f;
   float compassH = activityMapNorthUp ? 0.0f : fmodf(360.0f - s_fusedHeading + 360.0f, 360.0f);
 
   if (hasViewportCenter && mapViewerZoom > 1) {
-    renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading);
+    renderMapTiles(clipX1, clipY1, clipX2, clipY2, cardCenterX, cardCenterY, centerLat, centerLon, scale, rotHeading, viewerDragging);
   } else if (!hasViewportCenter) {
     centeredLabel(0, 140, DISP_W, "NO GPS FIX", 2, uiFg());
     centeredLabel(0, 166, DISP_W, "Wait for fix or search coords", 1, uiMuted());
@@ -3591,40 +3642,27 @@ static void drawMapViewerApp() {
     for (int i = 1; i < routeLen; i++) {
       float sx1, sy1;
       projectViewerPointF(route[i].lat, route[i].lon, sx1, sy1, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
-      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex);
+      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex) || i == nav.routeIndex+1;
       if (!keepNode) {
         float ddx = sx1 - sx0, ddy = sy1 - sy0;
         if ((ddx * ddx + ddy * ddy) < 4.0f) continue;
       }
       uint16_t segCol = (tbtActive && nav.routeIndex > 0 && i <= nav.routeIndex) ? 0xFA40 : 0x05BF;
       mapRenderLineAA(sx0, sy0, sx1, sy1, segCol, 4, clipX1, clipY1, clipX2, clipY2, fb);
+      if(i==nav.routeIndex+1){
+        float t=AsyncNavRouting::instance().segmentFraction();
+        if(t>0)mapRenderLineAA(sx0,sy0,sx0+t*(sx1-sx0),sy0+t*(sy1-sy0),0xFA40,4,clipX1,clipY1,clipX2,clipY2,fb);
+      }
       sx0 = sx1;
       sy0 = sy1;
     }
   }
 
-  // 2. Saved Places Markers (small clipped circles on map surface)
   if (hasViewportCenter) {
-    if (!s_savedPlacesLoaded && sdOk) {
-      loadSavedPlacesList();
-    }
-    if (s_savedPlacesCount > 0) {
-      uint16_t* fb = display.getBuffer();
-      uint16_t markerRim = darkTheme ? 0x1082 : 0x528A;
-      for (int i = 0; i < s_savedPlacesCount; i++) {
-        double pLat = s_savedPlaces[i].lat;
-        double pLon = s_savedPlaces[i].lon;
-        if (!isfinite(pLat) || !isfinite(pLon) || (pLat == 0.0 && pLon == 0.0)) continue;
-        if (mapHasDest && fabs(pLat - mapDestLat) < 0.0001 && fabs(pLon - mapDestLon) < 0.0001) continue;
-        float mx, my;
-        projectViewerPointF(pLat, pLon, mx, my, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
-        if (mx < clipX1 - 7.0f || mx > clipX2 + 7.0f || my < clipY1 - 7.0f || my > clipY2 + 7.0f) continue;
-        mapFillCircleAA(fb, mx, my, 5.6f, markerRim, clipX1, clipY1, clipX2, clipY2);
-        mapFillCircleAA(fb, mx, my, 4.6f, 0xFFFF, clipX1, clipY1, clipX2, clipY2);
-        mapFillCircleAA(fb, mx, my, 3.4f, 0xFD20, clipX1, clipY1, clipX2, clipY2);
-        mapFillCircleAA(fb, mx, my, 1.1f, 0xFFFF, clipX1, clipY1, clipX2, clipY2);
-      }
-    }
+    drawSavedPlaceMarkers(clipX1, clipY1, clipX2, clipY2, mapHasDest, mapDestLat, mapDestLon,
+      [&](double lat, double lon, float& x, float& y) {
+        projectViewerPointF(lat, lon, x, y, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+      });
   }
 
   // 2b. Destination Pin (Frame 402333: Red pin with blue center dot)
@@ -3717,10 +3755,11 @@ static void drawMapViewerApp() {
     
     const TurnInstruction* curTurn = AsyncNavRouting::instance().getCurrentTurn();
     String tbtStr = "Continue";
-    if (curTurn) {
+    if(AsyncNavRouting::instance().offCourse()) tbtStr="Off route";
+    else if (curTurn) {
       float dM = AsyncNavRouting::instance().getDistanceToNextTurnM();
       String distText;
-      if (dM < 30.0f) distText = "NOW";
+      if (dM < 7.0f) distText = "NOW";
       else if (dM >= 1000.0f) distText = String(dM / 1000.0f, 1) + "km";
       else distText = String((int)roundf(dM)) + "m";
 
@@ -3733,7 +3772,7 @@ static void drawMapViewerApp() {
         case MANEUVER_SHARP_LEFT:   tbtStr = "Sharp left " + distText; break;
         case MANEUVER_UTURN:        tbtStr = "U-Turn " + distText; break;
         case MANEUVER_ROUNDABOUT:   tbtStr = "Roundabout " + distText; break;
-        case MANEUVER_ARRIVE:       tbtStr = (dM < 30.0f) ? "Arrived!" : ("Arrive in " + distText); break;
+        case MANEUVER_ARRIVE:       tbtStr = (dM < 7.0f) ? "Arriving" : ("Arrive in " + distText); break;
         case MANEUVER_DEPART:       tbtStr = "Depart " + distText; break;
         default:                    tbtStr = "Continue " + distText; break;
       }
@@ -4025,17 +4064,15 @@ static int collectUnifiedPeers(int subpage, UnifiedSensorRow* out, int maxOut) {
 
 static int sensorsDiscoveryMaxScroll() {
   if (sensorsGuideSubpage < 1 || sensorsGuideSubpage > 4) return 0;
-  if (sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE) return 0;
+  if (addProtocolCat!=sensorsGuideSubpage && sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE) return 0;
   int n = collectUnifiedPeers(sensorsGuideSubpage, nullptr, 16);
   return max(0, n * 62 - 204);
 }
 
 static void drawSensorDiscoveryHeader(int cat, const char* title, CustomIcon ico,
-                                      uint16_t idleBg, uint16_t borderCol, uint16_t accentCol) {
+                                      uint16_t accentCol) {
   int cap1 = textFont(1).cap;
   int cap2 = textFont(2).cap;
-  display.fillRoundRect(8, 32, 224, 46, 23, idleBg);
-  display.drawRoundRect(8, 32, 224, 46, 23, borderCol);
   drawCustomIcon(display, 18, 32 + (46 - 22) / 2, accentCol, ico, 22, 22);
   label(44, 32 + (46 - cap2) / 2, title, 2, uiFg());
 
@@ -4047,79 +4084,111 @@ static void drawSensorDiscoveryHeader(int cat, const char* title, CustomIcon ico
     pBg = darkTheme ? 0x2104 : 0xE71C;
     pFg = uiMuted();
   }
-  display.fillRoundRect(144, 37, 82, 36, 18, pBg);
-  display.drawRoundRect(144, 37, 82, 36, 18, darkTheme ? borderCol : pFg);
-  drawCustomIcon(display, 150, 47, pFg,
-                 isBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
+  constexpr int pillX = 147, pillW = 76;
+  display.fillRoundRect(pillX, 39, pillW, 32, 16, pBg);
   const char* pLbl = isBle ? "BLE" : "ANT+";
-  label(169, 37 + (36 - cap1) / 2, pLbl, 1, pFg);
-  if (radioOn && ((millis() / 350UL) % 2 == 0)) {
-    int dotX = min(211, 169 + textWidth(pLbl, 1) + 6);
-    display.fillCircle(dotX, 55, 3, pFg);
+  const int tw = textWidth(pLbl, 1);
+  // Reserve the dot even while dark so the group stays centered throughout the blink.
+  const int groupW = 16 + 4 + tw + (radioOn ? 5 + 7 : 0);
+  const int left = pillX + (pillW - groupW) / 2;
+  drawCustomIcon(display, left, 47, pFg,
+                 isBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
+  label(left + 20, 39 + (32 - cap1) / 2, pLbl, 1, pFg);
+  if (radioOn && ((millis() / 350UL) % 2 == 0))
+    display.fillCircle(left + groupW - 4, 55, 3, pFg);
+}
+
+#include "favorite_mask.h"
+#include "crank_motion.h"
+
+static void drawSensorHeroCrank(uint16_t* fb, float cx, float cy, uint16_t col, float angleDeg) {
+  uint16_t bg=uiBg();
+  auto stroke=[&](float x,float y,float u,float v,uint16_t color,int w){
+    mapRenderLineAA(x,y,u,v,color,w,2,30,154,146,fb);
+  };
+  float a=angleDeg*PI/180, dx=47*cosf(a), dy=47*sinf(a);
+  auto arm=[&](float x,float y){
+    stroke(cx,cy,x,y,col,10);
+    stroke(cx,cy,x,y,bg,4);
+    stroke(x-13,y,x+13,y,col,11);
+    stroke(x-13,y,x+13,y,bg,5);
+  };
+  arm(cx-dx,cy-dy);
+  stroke(22,cy-30,cx,cy-30,col,3);
+  stroke(22,cy+47,cx+8,cy+29,col,3);
+  mapFillCircleAA(fb,cx,cy,30,bg,2,30,154,146);
+  mapStrokeArcAA(fb,cx,cy,30,3,0,360,col);
+  arm(cx+dx,cy+dy);
+  mapFillCircleAA(fb,cx,cy,7,bg,2,30,154,146);
+  mapStrokeArcAA(fb,cx,cy,7,3,0,360,col);
+}
+
+// Resample only the animated heart mask.
+static void sensorMask4(uint16_t* fb,int x,int y,int w,int h,const uint8_t* bits,
+                        int sw,int sh,uint16_t color) {
+  if(!fb || w<=0 || h<=0 || !sw || !sh)return;
+  auto alpha=[&](int i){return (bits[i/2]>>((i&1)?0:4))&15;};
+  for(int j=0;j<h;j++){
+    if(y+j<30 || y+j>=150)continue;
+    int v=j*(sh-1)*256/max(1,h-1), row=(v>>8)*sw, fy=v&255;
+    int next=min(row+sw,(sh-1)*sw);
+    for(int k=0;k<w;k++){
+      if(unsigned(x+k)>=DISP_W)continue;
+      int u=k*(sw-1)*256/max(1,w-1), l=u>>8, r=min(l+1,sw-1), fx=u&255;
+      int top=alpha(row+l)*(256-fx)+alpha(row+r)*fx;
+      int bot=alpha(next+l)*(256-fx)+alpha(next+r)*fx;
+      int coverage=(top*(256-fy)+bot*fy+32768)>>16;
+      if(coverage){
+        auto& dst=fb[(y+j)*DISP_W+x+k];
+        dst=blendText(color,dst,coverage);
+      }
+    }
   }
 }
 
-static void drawSensorHeroCrank(uint16_t* fb, float cx, float cy, uint16_t col, float angleDeg) {
-  if (!fb) return;
-  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
-  const uint16_t bg = uiBg();
-  // Chain lines (top horizontal + angled lower run)
-  mapRenderLineAA(14.0f, cy - 28.0f, cx, cy - 28.0f, col, 2, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(14.0f, cy + 40.0f, cx + 8.0f, cy + 27.0f, col, 2, cX1, cY1, cX2, cY2, fb);
-  // Chainring outer circle
-  mapStrokeArcAA(fb, cx, cy, 28.0f, 3.0f, 0.0f, 360.0f, col);
+#include "sensor_digits.h"
 
-  const float armLen = 38.0f;
-  float ang = angleDeg * (PI / 180.0f);
-  float backAng = ang + PI;
-
-  // Rear crank arm + counter-rotating flat horizontal pedal
-  float bx = cx + armLen * cosf(backAng);
-  float by = cy + armLen * sinf(backAng);
-  float bSx = cx + 6.0f * cosf(backAng);
-  float bSy = cy + 6.0f * sinf(backAng);
-  mapRenderLineAA(bSx, bSy, bx, by, col, 6, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(bSx, bSy, bx, by, bg, 2, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(bx - 9.0f, by, bx + 9.0f, by, col, 9, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(bx - 9.0f, by, bx + 9.0f, by, bg, 5, cX1, cY1, cX2, cY2, fb);
-
-  // Center crank hub boss
-  mapFillCircleAA(fb, cx, cy, 7.5f, bg, cX1, cY1, cX2, cY2);
-  mapStrokeArcAA(fb, cx, cy, 7.5f, 2.8f, 0.0f, 360.0f, col);
-
-  // Front crank arm + counter-rotating flat horizontal pedal
-  float fx = cx + armLen * cosf(ang);
-  float fy = cy + armLen * sinf(ang);
-  float fSx = cx + 6.0f * cosf(ang);
-  float fSy = cy + 6.0f * sinf(ang);
-  mapRenderLineAA(fSx, fSy, fx, fy, col, 7, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(fSx, fSy, fx, fy, bg, 3, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(fx - 9.0f, fy, fx + 9.0f, fy, col, 9, cX1, cY1, cX2, cY2, fb);
-  mapRenderLineAA(fx - 9.0f, fy, fx + 9.0f, fy, bg, 5, cX1, cY1, cX2, cY2, fb);
+// Draw at 1:1 pixel resolution. Select a compact strike for wide readings.
+static void sensorReading(uint16_t* fb,const String& value,int cx,int cy,int width,uint16_t col){
+  if(!fb || !value.length() || value.length()>3)return;
+  unsigned face=unsigned(activeFontId)<6?unsigned(activeFontId):0;
+  for(int compact=0;compact<2;compact++){
+    auto& digits=sensorDigits[face*2+compact];
+    int pos[3],pen=0,right=0;
+    auto glyph=[&](char c)->const SmoothGlyph& {
+      return digits[(c>='0' && c<='9')?c-'0':10];
+    };
+    for(unsigned i=0;i<value.length();i++){
+      const auto& g=glyph(value[i]);
+      pos[i]=(pen+8)/16+g.x;
+      right=pos[i]+g.w;
+      pen+=g.advance;
+    }
+    if(right-pos[0]>width && !compact)continue;
+    int origin=cx-(right+pos[0])/2;
+    int baseline=cy+(compact?17:21);
+    for(unsigned i=0;i<value.length();i++){
+      const auto& g=glyph(value[i]);
+      for(int y=0;y<g.h;y++)for(int x=0;x<g.w;x++){
+        int k=y*g.w+x;
+        int alpha=(sensorBits[g.offset+k/2]>>((k&1)?0:4))&15;
+        int px=origin+pos[i]+x,py=baseline-g.h-g.y+y;
+        if(alpha && unsigned(px)<DISP_W && unsigned(py)<DISP_H){
+          auto& dst=fb[py*DISP_W+px];
+          dst=blendText(col,dst,alpha);
+        }
+      }
+    }
+    break;
+  }
 }
 
-static void drawSensorHeroHeart(uint16_t* fb, float cx, float cy, uint16_t coreCol, float beatAmt) {
-  if (!fb) return;
-  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
-  static constexpr int N = 40;
-  float px[N], py[N];
-  auto renderHeart = [&](float radius, uint16_t color) {
-    for (int i = 0; i < N; i++) {
-      float t = ((float)i / (float)N) * (2.0f * PI);
-      float st = sinf(t);
-      float hx = 16.0f * st * st * st;
-      float hy = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) - 2.0f * cosf(3.0f * t) - cosf(4.0f * t));
-      px[i] = cx + (hx / 16.0f) * radius;
-      py[i] = cy + ((hy + 2.2f) / 15.0f) * radius;
-    }
-    mapFillPolygonAA(px, py, N, color, cX1, cY1, cX2, cY2, fb);
-  };
-  const uint16_t bg = uiBg();
-  uint16_t outerHalo = blendText(coreCol, bg, 2);
-  uint16_t midHalo   = blendText(coreCol, bg, 4);
-  renderHeart(29.0f * (1.36f + 0.14f * beatAmt), outerHalo);
-  renderHeart(29.0f * (1.18f + 0.10f * beatAmt), midHalo);
-  renderHeart(29.0f * (0.98f + 0.08f * beatAmt), coreCol);
+static void drawSensorHeroHeart(uint16_t* fb,float cx,float cy,uint16_t red,float pulse){
+  for(int layer=2;layer>=0;--layer){
+    int size=lroundf(80+17*layer+pulse*(7-layer));
+    uint16_t color=layer ? blendText(red,uiBg(),layer==2?1:2) : red;
+    sensorMask4(fb,int(cx)-size/2,int(cy)-size/2,size,size,favoriteAlpha,120,120,color);
+  }
 }
 
 static void drawSensorHeroWheel(uint16_t* fb, float cx, float cy, uint16_t col, float angleDeg) {
@@ -4196,7 +4265,7 @@ static void drawSensorsApp() {
     }
     uint16_t accentCol = darkTheme ? m.darkFg : m.lightFg;
 
-    if (bindCopy.proto != PROTO_NONE) {
+    if (bindCopy.proto != PROTO_NONE && addProtocolCat != sensorsGuideSubpage) {
       if (sensScanCat == sensorsGuideSubpage) sensorsStopAutoScan();
       bool isBle = (bindCopy.proto == PROTO_BLE);
       bool live = catLive[idx];
@@ -4211,15 +4280,16 @@ static void drawSensorsApp() {
         uint16_t* fb = display.getBuffer();
 
         // Update continuous cadence & wheel rotation angles smoothly across frames
-        static float s_cadAngleDeg = -45.0f;
+        static CrankMotion crank;
         static uint32_t s_cadPrevMs = 0;
         static float s_spdAngleDeg = 0.0f;
         static uint32_t s_spdPrevMs = 0;
-        if (s_cadPrevMs == 0 || (now - s_cadPrevMs > 250UL)) s_cadPrevMs = now;
-        float cadDt = (float)(now - s_cadPrevMs) * 0.001f;
-        s_cadPrevMs = now;
-        if (idx == 2 && live && bleCad > 0) {
-          s_cadAngleDeg = fmodf(s_cadAngleDeg + (float)bleCad * 6.0f * cadDt, 360.0f);
+        if (idx==2) {
+          uint32_t elapsed=now-s_cadPrevMs;
+          if (!s_cadPrevMs || elapsed>1000) crank.rpm=0;
+          else crank.advance(live ? float(bleCad) : 0.f, elapsed*.001f);
+          s_cadPrevMs=now;
+          accentCol=darkTheme?0xFB00:0xC240;
         }
         if (s_spdPrevMs == 0 || (now - s_spdPrevMs > 250UL)) s_spdPrevMs = now;
         float spdDt = (float)(now - s_spdPrevMs) * 0.001f;
@@ -4244,11 +4314,11 @@ static void drawSensorsApp() {
               beatAmt = 0.25f * (0.5f + 0.5f * sinf((float)now * 0.003f));
               heartRed = blendText(heartRed, uiBg(), 8);
             }
-            drawSensorHeroHeart(fb, hCx, hCy, heartRed, beatAmt);
+            drawSensorHeroHeart(fb, 67, 85, heartRed, beatAmt);
           } else if (idx == 1) {
             drawSensorHeroWheel(fb, hCx, hCy, live ? accentCol : uiMuted(), s_spdAngleDeg);
           } else if (idx == 2) {
-            drawSensorHeroCrank(fb, hCx, hCy, live ? accentCol : uiMuted(), s_cadAngleDeg);
+            drawSensorHeroCrank(fb, 77, 85, live ? accentCol : uiMuted(), crank.angle);
           } else {
             float pAmt = live ? (0.4f + 0.6f * (0.5f + 0.5f * sinf((float)now * 0.007f))) : 0.0f;
             drawSensorHeroPower(fb, hCx, hCy, live ? accentCol : uiMuted(), pAmt);
@@ -4261,18 +4331,18 @@ static void drawSensorsApp() {
         String bigVal = catVal[idx];
         int valFont = (textWidth(bigVal, 4) <= 108) ? 4 : 3;
         int valCap = textFont(valFont).cap;
-        centeredLabel(122, 46 + max(0, (44 - valCap) / 2), 112, bigVal, valFont, valTextCol);
+        bool largeHero=fb && (idx==0 || idx==2);
+        if(largeHero) sensorReading(fb,bigVal,idx==0?168:183,idx==0?82:86,idx==0?105:84,valTextCol);
+        else centeredLabel(122, 46 + max(0, (44 - valCap) / 2), 112, bigVal, valFont, valTextCol);
         String heroSub = (idx == 0) ? (live ? ("ZONE " + String(hrZone)) : "ZONE --")
                                     : (idx == 3 ? String("WATTS") : String(m.unit));
-        centeredLabel(122, 102, 112, heroSub, 1, live ? accentCol : uiMuted());
+        if(largeHero) centeredLabel(idx==0?112:127,idx==0?114:120,112,heroSub,0,live?accentCol:uiMuted());
+        else centeredLabel(122, 102, 112, heroSub, 1, live ? accentCol : uiMuted());
 
         // Bottom Shaded Telemetry Graph
-        const int gx = 16, gy = 172, gw = 208, gh = 82, baseY = gy + gh;
-        uint16_t gridCol = darkTheme ? 0x2104 : 0xDEFB;
-        display.drawFastHLine(gx, gy, gw, gridCol);
-        display.drawFastHLine(gx, gy + gh / 3, gw, gridCol);
-        display.drawFastHLine(gx, gy + (2 * gh) / 3, gw, gridCol);
-        display.drawFastHLine(gx, baseY, gw, gridCol);
+        const int gx=20, gy=156, gw=200, gh=115, baseY=gy+gh;
+        uint16_t gridCol=blendText(uiFg(),uiBg(),1);
+        for(int j=0;j<=5;j++)display.drawFastHLine(gx,gy+j*23,gw,gridCol);
 
         const SensorHistoryBuf& hb = sensHist[idx];
         if (hb.count >= 2) {
@@ -4294,7 +4364,7 @@ static void drawSensorsApp() {
             maxV += pad;
           }
 
-          uint16_t fillCol = blendText(accentCol, uiBg(), darkTheme ? 3 : 2);
+          uint16_t fillCol = blendText(accentCol, uiBg(), 2);
           int denom = max(1, (int)hb.count - 1);
           int prevX = gx, prevY = baseY;
           for (int i = 0; i < hb.count; i++) {
@@ -4310,7 +4380,7 @@ static void drawSensorsApp() {
                   if (fy < baseY) {
                     int yTop = max(gy, fy);
                     for (int yFill = yTop; yFill <= baseY; yFill++) {
-                      fb[yFill * DISP_W + fx] = fillCol;
+                      fb[yFill * DISP_W + fx] = (yFill-gy)%23 ? fillCol : blendText(uiFg(),fillCol,1);
                     }
                   }
                 }
@@ -4333,12 +4403,12 @@ static void drawSensorsApp() {
 
           String maxStr = (idx == 1) ? String(dispMax, 1) : String((int)lroundf(dispMax));
           String avgStr = ((idx == 1) ? String(hb.average(), 1) : String((int)lroundf(hb.average()))) + " AVG";
-          label(16, 148, maxStr, 2, uiFg());
-          label(16, 261, avgStr, 2, uiFg());
+          label(20, 154, maxStr, 2, uiFg());
+          label(20, 257, avgStr, 2, uiFg());
         } else {
-          label(16, 148, "--", 2, uiMuted());
+          label(20, 154, "--", 2, uiMuted());
           centeredLabel(16, 206, 208, live ? "Sampling live data..." : "Awaiting signal...", 1, secTextCol);
-          label(16, 261, "-- AVG", 2, uiMuted());
+          label(20, 257, "-- AVG", 2, uiMuted());
         }
         drawGlobalNav();
         return;
@@ -4346,19 +4416,21 @@ static void drawSensorsApp() {
 
       // ── Page 1: Sensor Hardware Details, Battery & Swipe-to-Disconnect ────────
       BoundSensorUiDetails det = getBoundSensorUiDetails(idx);
+      isBle = det.isBle;
 
       // 1. Top Sensor Summary Pill (8, 34, 224, 58, R=24)
       display.fillRoundRect(8, 34, 224, 58, 24, idleBg);
       display.drawRoundRect(8, 34, 224, 58, 24, borderCol);
       drawCustomIcon(display, 18, 34 + (58 - 26) / 2, live ? accentCol : uiMuted(), m.ico, 26, 26);
-      String rawName = String(bindCopy.name[0] ? bindCopy.name : m.title);
+      String rawName = isBle ? String(bindCopy.name[0] ? bindCopy.name : m.title) : String("ANT+ #") + String(bindCopy.antDevNum);
       String devTitle = fitEllipsisText(rawName, 2, 118);
       label(50, 34 + (58 - cap2) / 2, devTitle, 2, uiFg());
 
       uint16_t pBg = isBle ? (darkTheme ? 0x0905 : 0xDF9F) : (darkTheme ? 0x28A1 : 0xFF7B);
       uint16_t pFg = isBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0);
-      display.fillRoundRect(172, 49, 50, 28, 14, pBg);
-      centeredLabel(172, 49 + (28 - cap0) / 2, 50, isBle ? "BLE" : "ANT+", 0, pFg);
+      display.fillRoundRect(166, 49, 56, 28, 14, pBg);
+      drawCustomIcon(display, 204, 57, pFg, CustomIcon::goNextIcon, 12, 12);
+      centeredLabel(167, 49 + (28 - cap0) / 2, 38, isBle ? "BLE" : "ANT+", 0, pFg);
 
       // 2. Device Diagnostics & Battery Card (8, 100, 224, 120, R=20)
       display.fillRoundRect(8, 100, 224, 120, 20, idleBg);
@@ -4410,7 +4482,7 @@ static void drawSensorsApp() {
       // 3. Swipe-to-Disconnect Slider (8, 228, 224, 52, R=26)
       display.fillRoundRect(8, 228, 224, 52, 26, idleBg);
       display.drawRoundRect(8, 228, 224, 52, 26, borderCol);
-      const char* discTxt = "Swipe to Disconnect";
+      const char* discTxt = bindCopy.antDevNum && bindCopy.addr[0] ? "Forget both" : "Swipe to Disconnect";
       int discW = textWidth(discTxt, 0);
       int trackTextX = 94 + max(0, (132 - discW) / 2);
       label(trackTextX, 228 + (52 - cap0) / 2, discTxt, 0, secTextCol);
@@ -4454,7 +4526,7 @@ static void drawSensorsApp() {
     uint8_t wantProto = getSensorCategoryPref(sensorsGuideSubpage);
     bool isBlePref = (wantProto == PROTO_BLE);
     bool prefRadioOn = isBlePref ? bleEnabled : antEnabled;
-    drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, idleBg, borderCol, accentCol);
+    drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, accentCol);
 
     UnifiedSensorRow rows[16];
     int rowCount = collectUnifiedPeers(sensorsGuideSubpage, rows, 16);
@@ -4484,18 +4556,13 @@ static void drawSensorsApp() {
       }
       if (sensorsScroll > 0) {
         display.fillRect(0, 26, DISP_W, 56, uiBg());
-        drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, idleBg, borderCol, accentCol);
+        drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, accentCol);
       }
     } else {
-      display.fillRoundRect(8, 86, 224, 192, 24, idleBg);
-      display.drawRoundRect(8, 86, 224, 192, 24, borderCol);
-      drawCustomIcon(display, 100, 122, prefRadioOn ? accentCol : uiMuted(), m.ico, 40, 40);
+      drawCustomIcon(display, 96, 140, prefRadioOn ? accentCol : uiMuted(), m.ico, 48, 48);
       const char* emptyTitle = !prefRadioOn ? (isBlePref ? "BLE is Off" : "ANT+ is Off")
                                             : (isBlePref ? "Searching BLE..." : "Searching ANT+...");
-      centeredLabel(16, 178, 208, emptyTitle, 2, prefRadioOn ? uiFg() : uiMuted());
-      const char* emptyHint = !prefRadioOn ? (isBlePref ? "Tap ANT+ above or turn BLE on" : "Tap BLE above or turn ANT+ on")
-                                           : (isBlePref ? "Tap ANT+ above to switch mode" : "Tap BLE above to switch mode");
-      centeredLabel(16, 206, 208, emptyHint, 0, uiMuted());
+      centeredLabel(16, 202, 208, emptyTitle, 2, prefRadioOn ? uiFg() : uiMuted());
     }
 
     display.fillRect(0, 290, DISP_W, 30, uiBg());
@@ -4514,6 +4581,7 @@ static void drawSensorsApp() {
     bool active = catLive[i];
     bool bound = (sensCatBind[i].proto != PROTO_NONE);
     uint8_t catProto = bound ? sensCatBind[i].proto : getSensorCategoryPref(i + 1);
+    if (bound && catLive[i] && sensCatBind[i].addr[0] && !(freshAntMask() & (1<<i))) catProto=PROTO_BLE;
     bool isBle = (catProto == PROTO_BLE);
     uint16_t iconFg = active ? ((i == 0) ? hrZoneFgColor(bleHR) : (darkTheme ? m.darkFg : m.lightFg)) : uiFg();
     uint16_t tileSubCol = darkTheme ? 0xB596 : 0x4208;
@@ -6162,7 +6230,7 @@ bool drawLifecycleScreen() {
              (int)mapViewerZoom, (int)lroundf(s_fusedHeading), (int)mapAutoFollow,
              (int)AsyncNavRouting::instance().isNavigating(),
              (int)AsyncNavRouting::instance().getCurrentTurnIndex(),
-             (unsigned)(AsyncNavRouting::instance().getDistanceToNextTurnM() / 5.0f),
+             (unsigned)(AsyncNavRouting::instance().getDistanceToNextTurnM()),
              (unsigned)(g_mapCache.hasPendingTiles ? (millis() / 32) : 0),
              (int)darkTheme, (int)mapOptionsOpen, (int)mapSavePlaceKbOpen, (int)mapSelfLocOpen,
              (int)mapSavedView, mapSavedScroll,
@@ -6173,7 +6241,7 @@ bool drawLifecycleScreen() {
   }
   else if((welcomeOpen || quickOpen) && homePage == HOME_SENSORS) {
     int sIdx = constrain(sensorsGuideSubpage - 1, 0, 3);
-    int bProto = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) ? (int)sensCatBind[sIdx].proto : 0;
+    int bProto = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) && addProtocolCat!=sensorsGuideSubpage ? (int)sensCatBind[sIdx].proto : 0;
     int hCnt = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) ? (int)sensHist[sIdx].count : 0;
     int uCnt = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && !bProto) ? collectUnifiedPeers(sensorsGuideSubpage, nullptr, 16) : 0;
     int prefMask = (int)getSensorCategoryPref(1) | ((int)getSensorCategoryPref(2) << 2) |
@@ -7275,7 +7343,16 @@ static void quickTap(int x, int y) {
           curProto = sensCatBind[catIdx].proto;
           xSemaphoreGive(bleMutex);
         }
-        if (curProto != PROTO_NONE) {
+        if (curProto != PROTO_NONE && addProtocolCat != sensorsGuideSubpage) {
+          if (sensorsDetailPage == 1 && x >= 166 && x <= 232 && y >= 34 && y <= 92) {
+            addProtocolCat = sensorsGuideSubpage;
+            setSensorCategoryPref(sensorsGuideSubpage, getBoundSensorUiDetails(catIdx).isBle ? PROTO_ANT : PROTO_BLE);
+            sensorsDetailPage = 0;
+            sensorsScroll = 0;
+            sensorsStartAutoScan(sensorsGuideSubpage);
+            uiRevision++;
+            return;
+          }
           // Bound view Page 1 top capsule returns to Page 0; Page 0 uses bottom nav (< back to grid, > details/disconnect)
           if (sensorsDetailPage == 1 && x >= 8 && x <= 232 && y >= 34 && y <= 92) {
             sensorSliderOffset = 0;
@@ -7910,6 +7987,10 @@ static void pollQuickTouch() {
   static bool rootGesture=false, sliderGesture=false, moved=false;
   static int startX=0,startY=0,startScroll=0,endX=0,endY=0;
   auto release = [&]() {
+    if (viewerDragging) {
+      viewerDragging = false;
+      uiRevision++; // Restore full detail and resume tile loading even without GPS changes.
+    }
     if (screenLocked) {
       if (rootGesture && lockScreenMode == LOCK_HERO) {
         // Swipe up: moved upward by >= 25 px
@@ -8201,9 +8282,29 @@ static void pollQuickTouch() {
   y=DISP_H-1-y;
   lastContact = millis();
   lastTouchActivityMs = millis();
+  auto panViewer = [&]() {
+    mapAutoFollow = false;
+    viewerDragging = true;
+    float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
+    float rotHeading = viewerDragHeading;
+    float rad = radians(rotHeading);
+    float cosA = cosf(rad);
+    float sinA = sinf(rad);
+    float dXs = (float)(x - startX);
+    float dYs = (float)(y - startY);
+    float dX_unrot = dXs * cosA - dYs * sinA;
+    float dY_unrot = dXs * sinA + dYs * cosA;
+    double co = cos(radians(startPanLat));
+    double dXm = dX_unrot / max(0.0001f, scale);
+    double dYm = dY_unrot / max(0.0001f, scale);
+    mapViewerLon = startPanLon - (dXm / max(0.0001, co * 111320.0));
+    mapViewerLat = startPanLat + (dYm / 111320.0);
+    uiRevision++;
+  };
   if(rootGesture){
     endX=x;endY=y;
-    if(abs(y-startY)>5 || abs(x-startX)>5){
+    int threshold = mapPanGesture && homePage == HOME_MAPS ? 2 : 5;
+    if(abs(y-startY)>threshold || abs(x-startX)>threshold){
       moved=true;
       touchScrolling=true;
     }
@@ -8262,23 +8363,7 @@ static void pollQuickTouch() {
           int offset = constrain(startScroll + startY - y, 0, maxSavedPlacesScroll());
           if (offset != mapSavedScroll) { mapSavedScroll = offset; uiRevision++; }
         } else if (mapPanGesture && !mapOptionsOpen && !mapSavePlaceKbOpen && mapSavedView == 0 && !AsyncNavRouting::instance().isNavigating()) {
-          mapAutoFollow = false;
-          float scale = (mapViewerZoom == 1) ? 0.15f : (mapViewerZoom == 2) ? 0.27f : (mapViewerZoom == 3) ? 0.48f : 0.85f;
-          float rotHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
-          float rad = radians(rotHeading);
-          float cosA = cosf(rad);
-          float sinA = sinf(rad);
-          float dXs = (float)(x - startX);
-          float dYs = (float)(y - startY);
-          float dX_unrot = dXs * cosA - dYs * sinA;
-          float dY_unrot = dXs * sinA + dYs * cosA;
-          double co = cos(radians(startPanLat));
-          double dXm = dX_unrot / max(0.0001f, scale);
-          double dYm = dY_unrot / max(0.0001f, scale);
-          mapViewerLon = startPanLon - (dXm / max(0.0001, co * 111320.0));
-          mapViewerLat = startPanLat + (dYm / 111320.0);
-          g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 2);
-          uiRevision++;
+          panViewer();
         }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_APPS){
         uint32_t now = millis();
@@ -8385,10 +8470,17 @@ static void pollQuickTouch() {
   if (!held && x < 240 && y < 320) {
     // Require two nearby reports before activating a control. A noisy or
     // stale first sample must not navigate to another screen.
-    if(candidateX<0 || abs(x-candidateX)>12 || abs(y-candidateY)>12){
+    // Allow faster movement only inside the map canvas, away from controls.
+    bool canvas = welcomeOpen && !quickOpen && !screenLocked && homePage == HOME_MAPS &&
+                  !mapOptionsOpen && !mapSavePlaceKbOpen && !mapSelfLocOpen && mapSavedView == 0 &&
+                  !AsyncNavRouting::instance().isNavigating() && x < 195 && candidateX < 195 &&
+                  y > 72 && y < 245 && candidateY > 72 && candidateY < 245;
+    int tolerance = canvas ? 48 : 12;
+    if(candidateX<0 || abs(x-candidateX)>tolerance || abs(y-candidateY)>tolerance){
       candidateX=x;candidateY=y;candidateMs=millis();return;
     }
-    if(millis()-candidateMs<10)return;
+    if(!canvas && millis()-candidateMs<10)return;
+    int anchorX = canvas ? candidateX : x, anchorY = canvas ? candidateY : y;
     held = true;candidateX=-1;
     if (fabsf(scrollVelocity) > 0.8f) {
       scrollVelocity = 0.0f; // Finger catch halts running glide
@@ -8427,7 +8519,7 @@ static void pollQuickTouch() {
         startPanLon = previewPanLon;
       }
     } else if(welcomeOpen && !quickOpen && homePage == HOME_MAPS && y >= 28 && y < 290){
-      rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=mapSavedScroll;
+      rootGesture=true;moved=false;startX=anchorX;endX=x;startY=anchorY;endY=y;startScroll=mapSavedScroll;
       sliderGesture=false;
       bool hasGps = (ride.gpsFixed && isfinite(ride.lat) && isfinite(ride.lon) && (ride.lat != 0.0 || ride.lon != 0.0));
       bool hasCenter = (isfinite(mapViewerLat) && isfinite(mapViewerLon) && (mapViewerLat != 0.0 || mapViewerLon != 0.0));
@@ -8436,8 +8528,13 @@ static void pollQuickTouch() {
       bool inButtons = mapOptionsOpen || mapSavePlaceKbOpen || (mapSavedView != 0) || mapSelfLocOpen || (x >= 195 && y <= 145) || (x <= 45 && y >= 245) || (x >= 195 && y >= 245) || inBottomButton || (x <= 152 && y >= 32 && y <= 72 && (mapHasDest || mapPannedAway));
       mapPanGesture = !inButtons && hasCenter && !AsyncNavRouting::instance().isNavigating();
       if (mapPanGesture) {
+        viewerDragHeading = activityMapNorthUp ? 0.0f : s_fusedHeading;
         startPanLat = mapViewerLat;
         startPanLon = mapViewerLon;
+        if (canvas && (abs(x-startX)>2 || abs(y-startY)>2)) {
+          moved = touchScrolling = true;
+          panViewer();
+        }
       }
     } else if(welcomeOpen && !quickOpen && homePage == HOME_APPS && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=appsScroll;
@@ -8453,7 +8550,7 @@ static void pollQuickTouch() {
       startScroll = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_SENSORS && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
-              sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+              addProtocolCat!=sensorsGuideSubpage && sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
               sensorsDetailPage == 1 &&
               y >= 224 && y < 284 && x >= 4 && x <= 8 + sensorSliderOffset + 92) {
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;

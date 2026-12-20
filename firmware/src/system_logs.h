@@ -18,7 +18,8 @@ enum SysLogKind : uint8_t {
   LOG_ACT_START,
   LOG_ACT_CLOSE,
   LOG_SHUTDOWN,
-  LOG_ALERT
+  LOG_ALERT,
+  LOG_SENSOR
 };
 
 struct SysLogEntry {
@@ -160,6 +161,21 @@ public:
       snprintf(buf, sizeof(buf), "Activity discarded (%s)", sportName(sportMode));
     }
     appendEvent(LOG_ACT_CLOSE, buf);
+  }
+
+  // Record each source once per category per boot, avoiding writes on radio flaps.
+  void logSensorAcquisition(uint8_t ant, uint8_t ble) {
+    static uint8_t seen = 0;
+    static const char* names[] = {"HR", "Speed", "Cadence", "Power"};
+    uint8_t sources = ant | ((ble & ~ant) << 4);
+    for (int i=0;i<8;i++) {
+      uint8_t bit = 1U << i;
+      if (!(sources & bit) || (seen & bit)) continue;
+      seen |= bit;
+      char msg[48];
+      snprintf(msg,sizeof(msg),"%s %s at %lu ms from boot", i<4?"ANT+":"BLE",names[i%4],(unsigned long)millis());
+      appendEvent(LOG_SENSOR,msg);
+    }
   }
 
   void logWarning(const char* message) { appendEvent(LOG_ALERT, message); }

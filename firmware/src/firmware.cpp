@@ -553,7 +553,7 @@ static void mapRenderLineAA(float x0, float y0, float x1, float y1, uint16_t col
 
 // Shared 4x4 subpixel MSAA polygon rasterizer (16 coverage levels via blendText).
 static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint16_t color,
-                             int clipX1, int clipY1, int clipX2, int clipY2, uint16_t* fb) {
+                             int clipX1, int clipY1, int clipX2, int clipY2, uint16_t* fb, bool preview = false) {
   if (n < 3 || !fb) return;
   float minXf = polyX[0], maxXf = polyX[0];
   float minYf = polyY[0], maxYf = polyY[0];
@@ -579,8 +579,8 @@ static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint
   for (int py = yStart; py <= yEnd; py++) {
     memset(cov + xStart, 0, spanBytes);
     bool anyCov = false;
-    for (int sub = 0; sub < 4; sub++) {
-      float sy = py + 0.125f + sub * 0.25f;
+    for (int sub = 0; sub < (preview ? 1 : 4); sub++) {
+      float sy = py + (preview ? 0.5f : 0.125f + sub * 0.25f);
       int intCount = 0;
       for (int i = 0; i < n; i++) {
         int j = (i + 1 == n) ? 0 : (i + 1);
@@ -599,6 +599,12 @@ static void mapFillPolygonAA(const float* polyX, const float* polyY, int n, uint
         xInt[b + 1] = tmp;
       }
       for (int k = 0; k + 1 < intCount; k += 2) {
+        if (preview) {
+          int first = max(xStart, (int)ceilf(xInt[k] - 0.5f));
+          int last = min(xEnd, (int)floorf(xInt[k+1] - 0.5f));
+          for (int px = first; px <= last; ++px) fb[py * DISP_W + px] = color;
+          continue;
+        }
         int qA = max(qClipMin, (int)ceilf(4.0f * xInt[k] - 0.5f - 1e-4f));
         int qB = min(qClipMax, (int)floorf(4.0f * xInt[k + 1] - 0.5f + 1e-4f));
         if (qA <= qB) {
@@ -2700,23 +2706,20 @@ static void drawMapScreen() {
     for (int i = 1; i < routeLen; i++) {
       float sx1, sy1;
       projectLatLonF(route[i].lat, route[i].lon, sx1, sy1);
-      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex);
+      bool keepNode = (i == routeLen - 1) || (i == nav.routeIndex) || i == nav.routeIndex+1;
       if (!keepNode) {
         float ddx = sx1 - sx0, ddy = sy1 - sy0;
         if ((ddx * ddx + ddy * ddy) < 4.0f) continue;
       }
       uint16_t segCol = (i <= nav.routeIndex) ? 0xFA40 : 0x05BF;
       mapRenderLineAA(sx0, sy0, sx1, sy1, segCol, 3, clipX1, clipY1, clipX2, clipY2, fb);
+      if(i==nav.routeIndex+1){
+        float t=AsyncNavRouting::instance().segmentFraction();
+        if(t>0)mapRenderLineAA(sx0,sy0,sx0+t*(sx1-sx0),sy0+t*(sy1-sy0),0xFA40,3,clipX1,clipY1,clipX2,clipY2,fb);
+      }
       sx0 = sx1;
       sy0 = sy1;
     }
-    float sxF, syF, exF, eyF;
-    projectLatLonF(route[0].lat, route[0].lon, sxF, syF);
-    projectLatLonF(route[routeLen - 1].lat, route[routeLen - 1].lon, exF, eyF);
-    int sx = (int)lroundf(sxF), sy = (int)lroundf(syF);
-    int ex = (int)lroundf(exF), ey = (int)lroundf(eyF);
-    if (sx >= clipX1 - 10 && sx <= clipX2 + 10 && sy >= clipY1 - 10 && sy <= clipY2 + 10) drawStartNodeIcon(display, sx - 10, sy - 10);
-    if (ex >= clipX1 - 10 && ex <= clipX2 + 10 && ey >= clipY1 - 10 && ey <= clipY2 + 10) drawFinishNodeIcon(display, ex - 10, ey - 10);
   } else {
     // If NOT navigating: livestream recorded breadcrumbs behind rider in Strava Orange (#FC5200)
     if (trackLen > 0 && track) {
@@ -2737,6 +2740,21 @@ static void drawMapScreen() {
         mapRenderLineAA(tx0, ty0, cx1, cy1, stravaOrange, 3, clipX1, clipY1, clipX2, clipY2, fb);
       }
     }
+  }
+
+  // Keep saved places above the trail and below the route endpoints and rider.
+  const bool hasFinish = routeLen > 1;
+  drawSavedPlaceMarkers(clipX1, clipY1, clipX2, clipY2, hasFinish,
+                        hasFinish ? route[routeLen - 1].lat : 0.0,
+                        hasFinish ? route[routeLen - 1].lon : 0.0, projectLatLonF);
+  if (hasFinish) {
+    float sxF, syF, exF, eyF;
+    projectLatLonF(route[0].lat, route[0].lon, sxF, syF);
+    projectLatLonF(route[routeLen - 1].lat, route[routeLen - 1].lon, exF, eyF);
+    int sx = (int)lroundf(sxF), sy = (int)lroundf(syF);
+    int ex = (int)lroundf(exF), ey = (int)lroundf(eyF);
+    if (sx >= clipX1 - 10 && sx <= clipX2 + 10 && sy >= clipY1 - 10 && sy <= clipY2 + 10) drawStartNodeIcon(display, sx - 10, sy - 10);
+    if (ex >= clipX1 - 10 && ex <= clipX2 + 10 && ey >= clipY1 - 10 && ey <= clipY2 + 10) drawFinishNodeIcon(display, ex - 10, ey - 10);
   }
 
   // Center Navigation Marker (Frame 8 & SVG: 36x36 Blue Circle with Crisp White Heading Chevron)
@@ -4316,6 +4334,7 @@ static void handleSerialTransfer() {
     xSemaphoreGive(bleMutex);return;
   }
   if (line == "CMD:ANT_DBG") {
+    Serial.printf("ANTPRIO fast=%d fresh=%u wifiPause=%d foot=%d\n",(int)antAcquiring.load(),freshAntMask(),(int)wifiAntPause.load(),isFootSport());
     Serial.printf("ANTDBG %s scan=%d adv=%d antChOpen=%d\n",
                   antGetDebugSummary().c_str(),
                   (int)(NimBLEDevice::getScan()?NimBLEDevice::getScan()->isScanning():0),
@@ -4787,11 +4806,7 @@ void loop() {
 
   // Core 1 Sync with Core 0 Network Routing pipeline
   AsyncNavRouting::instance().updateCore1Sync();
-  static uint32_t s_lastTbtTick = 0;
-  if (millis() - s_lastTbtTick >= (rideStarted ? 500UL : 1000UL)) {
-    s_lastTbtTick = millis();
-    AsyncNavRouting::instance().updateTBT(ride.lat, ride.lon, ride.gpsFixed);
-  }
+  AsyncNavRouting::instance().expireTurnAlert();
   static uint32_t s_lastTimeReq = 0;
   if (time(nullptr) < 1704067200 && millis() - s_lastTimeReq >= 2000UL) {
     s_lastTimeReq = millis();
@@ -4838,6 +4853,8 @@ void loop() {
   }
   delay(loopDelayMs);
   bleReadings();
+  SystemLogs::instance().logSensorAcquisition(freshAntMask(),
+    bleSlotHrReady | (bleSlotSpeedReady<<1) | (bleSlotCadReady<<2) | (bleSlotPowerReady<<3));
   if (sensScanCat > 0 && (!welcomeOpen || quickOpen || homePage != HOME_SENSORS || sensorsGuideSubpage != sensScanCat || screenBlanked || screenLocked)) {
     sensorsStopAutoScan();
   }
@@ -4865,7 +4882,7 @@ void loop() {
   if(gps.passedChecksum()!=lastNmeaCount){lastNmeaCount=gps.passedChecksum();validGpsMs=millis();}
   bool sessionPaused = rideStarted && (ridePaused || autoPaused);
   // Only the activity pipeline and acquisition screen need 5 Hz.
-  bool gpsHighRateNeeded = gpsWaiting || gpsRadarInspector || (rideStarted && !sessionPaused);
+  bool gpsHighRateNeeded = AsyncNavRouting::instance().isNavigating() || gpsWaiting || gpsRadarInspector || (rideStarted && !sessionPaused);
   bool handheld = AsyncNavRouting::instance().isNavigating() ||
       (welcomeOpen && !screenBlanked && (homePage == HOME_MAPS || homePage == HOME_MAP_SEARCH));
   uint16_t gpsRateMs = gpsHighRateNeeded ? 200 : ((sessionPaused || handheld) ? 1000 :
@@ -5046,37 +5063,6 @@ void loop() {
               }
             }
 
-            // Advance route waypoint strictly based on progress along segment (prevent premature elapsed trail at start)
-            if (routeLen > 1 && nav.routeIndex < routeLen - 1) {
-              float p0Lat = route[nav.routeIndex].lat;
-              float p0Lon = route[nav.routeIndex].lon;
-              float p1Lat = route[nav.routeIndex + 1].lat;
-              float p1Lon = route[nav.routeIndex + 1].lon;
-
-              float cosLat = cosf(radians(p0Lat));
-              float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
-              float dy = (p1Lat - p0Lat) * 111320.0f;
-              float segLenSq = dx * dx + dy * dy;
-
-              if (segLenSq > 1.0f) {
-                float ux = (nLon - p0Lon) * (111320.0f * cosLat);
-                float uy = (nLat - p0Lat) * 111320.0f;
-                float t = (ux * dx + uy * dy) / segLenSq;
-                float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
-
-                // Advance to next waypoint only if user has traversed >= 85% of segment and is within 35m corridor
-                if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
-                  nav.routeIndex++;
-                }
-              } else {
-                nav.routeIndex++;
-              }
-
-              int next = min(nav.routeIndex + 1, routeLen - 1);
-              nav.remainDistKm = haversineKm(nLat, nLon, route[next].lat, route[next].lon);
-              for (int k = next; k < routeLen - 1; k++) nav.remainDistKm += haversineKm(route[k].lat, route[k].lon, route[k+1].lat, route[k+1].lon);
-              nav.bearingDeg = bearingTo(nLat, nLon, route[next].lat, route[next].lon);
-            }
           } else if (dtMs > 3000) {
             // Keep time anchor fresh so dtSec does not explode while stationary
             lastDistCommitMs = nowMs;
@@ -5093,7 +5079,16 @@ void loop() {
     ride.gpsFixed = gps.location.isValid() && (gps.location.age() < gpsFreshMs) && goodFixQuality;
 
     // Update nav
-    if (gpsSettled && nav.hasDestination) {
+    if (gpsSettled && ride.gpsFixed && AsyncNavRouting::instance().isNavigating()) {
+      // TinyGPS can still flag a pending NMEA update while UBX supplies the position.
+      static uint32_t lastNavFixMs=0;
+      uint32_t stamp=geprcGps.lastValidPvtMs && nowMs-geprcGps.lastValidPvtMs<gpsFreshMs
+                     ? geprcGps.lastValidPvtMs : nowMs-gps.location.age();
+      if(stamp!=lastNavFixMs){
+        lastNavFixMs=stamp;
+        AsyncNavRouting::instance().updateTBT(rawLatD,rawLonD);
+      }
+    } else if (gpsSettled && nav.hasDestination) {
       nav.remainDistKm = haversineKm(nLat, nLon, nav.destLat, nav.destLon);
       nav.bearingDeg   = bearingTo(nLat, nLon, nav.destLat, nav.destLon);
     }
@@ -5574,7 +5569,7 @@ void loop() {
       ride.gradePercent = 0.0f;
     }
   }
-  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;preciseLat=0.0;preciseLon=0.0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
+  if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;preciseLat=0.0;preciseLon=0.0;if(!AsyncNavRouting::instance().isNavigating())nav.remainDistKm=0;lastLat=0;lastLon=0;}
 
   static uint32_t lastVpTickMs = 0;
   uint32_t vpNowMs = millis();

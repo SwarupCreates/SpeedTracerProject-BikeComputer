@@ -7,6 +7,7 @@
 #include <sys/time.h>
 #include <atomic>
 #include "ant_sensors.h"
+#include "ant_priority.h"
 
 // Standard Bluetooth SIG Heart Rate, CSC and Cycling Power measurement profiles.
 // Plus Apple Current Time Service (CTS, 0x1805) for automatic clock synchronization.
@@ -56,6 +57,25 @@ static volatile bool bleFastReconnectRequested=false;
 static std::atomic<bool> wifiAntPause{false};
 static std::atomic<bool> antRadioActive{false};
 static bool antDesiredOn=true;
+static std::atomic<bool> antAcquiring{false};
+static std::atomic<int> addProtocolCat{0};
+static uint8_t freshAntMask(){
+ const uint32_t now = millis();
+ const uint32_t stamp[] = {antHRMs, antSpeedMs, antCadMs, antPowerMs};
+ uint8_t mask = 0;
+ if (antEnabled) for (int i=0;i<4;i++)
+  if (stamp[i] && now-stamp[i]<7500UL && (i!=0 || antHR>0)) mask |= 1<<i;
+ return mask;
+}
+// A dual binding stores the ANT identity plus the BLE address and name.
+static bool needsBleSlot(int slot, uint8_t fresh){
+ for(int k=0;k<4;k++){
+  const auto& b=sensCatBind[k];
+  if (!b.addr[0] || strcmp(b.addr,bleSlots[slot].peer.address)) continue;
+  if (AntPriority::needsBle(k,b.antDevNum!=0,fresh,rideStarted,isFootSport())) return true;
+ }
+ return false;
+}
 static int bleCommand=0,bleArg=0,bleCmdCat=0; // 1 scan, 2 connect discovered index, 3 forget slot
 static float bleCircum=2.096f;
 static volatile int sensScanCat=0; // 0=off, 1..4=active Sensors category page
@@ -418,7 +438,7 @@ static bool bleConnect(int i,bool interactive=false,int targetCat=0,uint32_t con
  }
  if(wantHr && hrSub){
   bleProgress(s,"Await BPM",interactive);
-  for(int k=0;k<150 && cl->isConnected();k++){
+  for(int k=0;k<(interactive || connectTimeoutMs>3500UL ? 150 : 35) && cl->isConnected();k++){
    xSemaphoreTake(bleMutex,portMAX_DELAY);
    bool got=s.hrPkts>0;
    xSemaphoreGive(bleMutex);
@@ -443,7 +463,7 @@ static bool bleAddressStillBound(const char* addr, int excludeCat) {
  if (!addr || !addr[0]) return false;
  for (int i=0;i<4;i++) {
   if (i==excludeCat) continue;
-  if (sensCatBind[i].proto==PROTO_BLE && !strcmp(sensCatBind[i].addr, addr)) return true;
+  if (!strcmp(sensCatBind[i].addr, addr)) return true;
  }
  return false;
 }
@@ -514,7 +534,13 @@ static void recordDiscoveredBle(const NimBLEScanResults& results) {
  pruneStaleBleFound();
 }
 
-static void startAntCoexistScan(){
+static bool antSearchRequested(){
+ const int cat = sensScanCat;
+ return cat >= 1 && cat <= 4 && antEnabled && !wifiAntPause &&
+        (sensCatBind[cat-1].proto == PROTO_NONE || addProtocolCat==cat) && getSensorCategoryPref(cat) == PROTO_ANT;
+}
+
+static void startAntCoexistScan(bool discovery = false){
  if(!antReady || wifiAntPause || !antEnabled)return;
  auto scan=NimBLEDevice::getScan();
  if(!scan || scan->isScanning())return;
@@ -522,8 +548,10 @@ static void startAntCoexistScan(){
  scan->setActiveScan(false);
  scan->setDuplicateFilter(false);
  scan->setMaxResults(0);
- scan->setInterval(48); // 30 ms interval
- scan->setWindow(40);   // 25 ms window (full-rate ANT+ per ant_espphy bench tuning)
+ // NimBLE takes milliseconds. Shorten discovery windows around BLE connection
+ // events while preserving the existing background receive schedule.
+ scan->setInterval(discovery ? 30 : 48);
+ scan->setWindow(discovery ? 25 : 40);
  scan->start(0,false,false);
 }
 
@@ -549,6 +577,7 @@ static void sensorsStartAutoScan(int cat) {
 }
 
 static void sensorsStopAutoScan() {
+ addProtocolCat = 0;
  sensScanCat = 0;
  sensScanPhase = SCAN_IDLE;
  antSetDiscoveryFilter(0);
@@ -624,29 +653,16 @@ static void bindAntCategory(int cat, uint16_t devNum, uint8_t devType, uint8_t t
  sensorsStopAutoScan();
  if (!antEnabled) setAntSystemEnabled(true);
  int idx = cat - 1;
- char oldAddr[24] = {0};
  if (bleMutex) {
   xSemaphoreTake(bleMutex, portMAX_DELAY);
-  if (sensCatBind[idx].proto == PROTO_BLE) snprintf(oldAddr, sizeof(oldAddr), "%s", sensCatBind[idx].addr);
-  sensCatBind[idx] = {};
   sensCatBind[idx].proto = PROTO_ANT;
   sensCatPref[idx] = PROTO_ANT;
   sensCatBind[idx].antDevNum = devNum;
   sensCatBind[idx].antDevType = devType & 0x7F;
   sensCatBind[idx].antTransType = transType;
-  snprintf(sensCatBind[idx].name, sizeof(sensCatBind[idx].name), "ANT+ #%u", (unsigned)devNum);
-  if (oldAddr[0] && !bleAddressStillBound(oldAddr, idx)) {
-   for (auto& s : bleSlots) {
-    if (!strcmp(s.peer.address, oldAddr)) {
-     auto cl = s.client;
-     s = BleSlot();
-     s.client = cl;
-     if (cl && cl->isConnected()) cl->disconnect();
-    }
-   }
-  }
+  if (!sensCatBind[idx].addr[0])
+   snprintf(sensCatBind[idx].name, sizeof(sensCatBind[idx].name), "ANT+ #%u", (unsigned)devNum);
   xSemaphoreGive(bleMutex);
-  if (oldAddr[0]) bleSave();
   saveSensBindings();
  }
  antBindSensor(cat, devNum, devType, transType);
@@ -657,11 +673,9 @@ static void unpairSensorCategory(int cat) {
  if (cat < 1 || cat > 4) return;
  int idx = cat - 1;
  char oldAddr[24] = {0};
- uint8_t oldProto = PROTO_NONE;
  if (bleMutex) {
   xSemaphoreTake(bleMutex, portMAX_DELAY);
-  oldProto = sensCatBind[idx].proto;
-  if (oldProto == PROTO_BLE) snprintf(oldAddr, sizeof(oldAddr), "%s", sensCatBind[idx].addr);
+  if (sensCatBind[idx].addr[0]) snprintf(oldAddr, sizeof(oldAddr), "%s", sensCatBind[idx].addr);
   sensCatBind[idx] = {};
   bleResult[0] = 0;
   if (oldAddr[0] && !bleAddressStillBound(oldAddr, idx)) {
@@ -692,6 +706,10 @@ static void unpairSensorCategory(int cat) {
 static void bleWorker(void*){
  uint32_t retry=millis();
  uint32_t lastCtsTryMs=0;
+ AntPriority priority;
+ bool fastScan=false;
+ uint8_t previousFresh=0;
+ uint32_t lastRetryEnd=0;
  bool firstBootRetry=true;
  bool droppedFastRetry=false;
  bool prevBleEn=bleEnabled;
@@ -773,9 +791,8 @@ static void bleWorker(void*){
      if(targetCat>=1 && targetCat<=4){
       int idx=targetCat-1;
       char replacedAddr[24]={0};
-      if(sensCatBind[idx].proto==PROTO_BLE) snprintf(replacedAddr,sizeof(replacedAddr),"%s",sensCatBind[idx].addr);
-      sensCatBind[idx]={};
-      sensCatBind[idx].proto=PROTO_BLE;
+      if(sensCatBind[idx].addr[0]) snprintf(replacedAddr,sizeof(replacedAddr),"%s",sensCatBind[idx].addr);
+      sensCatBind[idx].proto=sensCatBind[idx].antDevNum ? PROTO_ANT : PROTO_BLE;
       sensCatPref[idx]=PROTO_BLE;
       snprintf(sensCatBind[idx].addr,sizeof(sensCatBind[idx].addr),"%s",bleSlots[slot].peer.address);
       sensCatBind[idx].addrType=bleSlots[slot].peer.type;
@@ -789,7 +806,7 @@ static void bleWorker(void*){
         }
        }
       }
-      antUnbindSensor(targetCat);
+      addProtocolCat=0;
       if(sensScanCat==targetCat) sensScanCat=0;
      }
      xSemaphoreGive(bleMutex);
@@ -809,7 +826,13 @@ static void bleWorker(void*){
    char rmAddr[24]={0};
    snprintf(rmAddr,sizeof(rmAddr),"%s",bleSlots[arg].peer.address);
    bleSlots[arg]=BleSlot();bleSlots[arg].client=c;
-   for(int k=0;k<4;k++)if(sensCatBind[k].proto==PROTO_BLE && !strcmp(sensCatBind[k].addr,rmAddr)) sensCatBind[k]={};
+   for(auto& b:sensCatBind) if(rmAddr[0] && !strcmp(b.addr,rmAddr)){
+    if(!b.antDevNum) b={};
+    else {
+     b.addr[0]=0; b.addrType=0; b.verifiedApp=false;
+     snprintf(b.name,sizeof(b.name),"ANT+ #%u",(unsigned)b.antDevNum);
+    }
+   }
    xSemaphoreGive(bleMutex);
    bleSave();
    saveSensBindings();
@@ -819,8 +842,24 @@ static void bleWorker(void*){
     if(antReady) { stopAnyBleScan(); antSensorsStop(); }
     antRadioActive = false;
   }
+  uint8_t boundMask=0;
+  xSemaphoreTake(bleMutex,portMAX_DELAY);
+  for(int k=0;k<4;k++) if(antEnabled && sensCatBind[k].antDevNum) boundMask |= 1<<k;
+  xSemaphoreGive(bleMutex);
+  const uint8_t fresh = freshAntMask();
+  bool fast = priority.update(millis(),boundMask,fresh,rideStarted,isFootSport());
+  // A lost ANT source should make its paired backup eligible on the next retry.
+  if (previousFresh & ~fresh & boundMask) bleFastReconnectRequested=true;
+  previousFresh=fresh;
+  antAcquiring = fast;
+  if (fastScan != fast && !sensScanCat) {
+   stopAnyBleScan();
+   fastScan=fast;
+   Serial.printf("ANT priority %s mask=%u fresh=%u elapsed=%lu ms\n",
+                 fast?"start":"end",boundMask,fresh,(unsigned long)(millis()-priority.start));
+  }
   // CTS Time Sync Handshake with connected phone (keep ANT+ paused only during the active GATT read)
-  if(curBleEn && ctsSyncPending && phoneConnected && phoneClient && (millis()-lastCtsTryMs >= 2000UL)){
+  if(!fast && !antSearchRequested() && curBleEn && ctsSyncPending && phoneConnected && phoneClient && (millis()-lastCtsTryMs >= 2000UL)){
     lastCtsTryMs=millis();
     stopAnyBleScan();
     if(antReady){antDesiredOn=true;antSensorsStop();}
@@ -854,19 +893,20 @@ static void bleWorker(void*){
 
   // Track unexpected link drops and run scan-first smart auto-reconnect for offline bound BLE sensors
   for(auto&s:bleSlots)if(s.connected&&(!s.client||!s.client->isConnected())){xSemaphoreTake(bleMutex,portMAX_DELAY);s.connected=false;snprintf(s.status,sizeof(s.status),"Reconnecting...");xSemaphoreGive(bleMutex);if(curBleEn)droppedFastRetry=true;}
-  bool hasBoundAnt=false;
-  for(int k=0;k<4;k++) if(antEnabled && sensCatBind[k].proto==PROTO_ANT && sensCatBind[k].antDevNum>0){hasBoundAnt=true;break;}
+  bool hasBoundAnt = priority.targets != 0;
   bool anyOfflineBle=false;
   if(curBleEn){
    xSemaphoreTake(bleMutex,portMAX_DELAY);
    for(int i=0;i<4;i++){
-    if(bleSlots[i].peer.address[0]&&!bleSlots[i].connected&&bleSlotIsBound(i)&&(!bleApp(bleSlots[i].peer)||bleSlots[i].verifiedApp)){
+    if(bleSlots[i].peer.address[0]&&!bleSlots[i].connected&&needsBleSlot(i,fresh)&&(!bleApp(bleSlots[i].peer)||bleSlots[i].verifiedApp)){
      anyOfflineBle=true;break;
     }
    }
    xSemaphoreGive(bleMutex);
   }
-  bool allowAutoRetryDuringScan = (sensScanCat == 0) || (getSensorCategoryPref(sensScanCat) != PROTO_ANT) || droppedFastRetry || bleFastReconnectRequested;
+  // Leave retry flags pending until the foreground ANT search finishes.
+  bool allowAutoRetryDuringScan = !sensScanCat && !fast &&
+    (!hasBoundAnt || !lastRetryEnd || millis()-lastRetryEnd>=5000UL);
   uint32_t retryCooldownMs = hasBoundAnt ? (rideStarted ? 15000UL : 12000UL) : (rideStarted ? 6000UL : 5000UL);
   if(curBleEn && anyOfflineBle && !cmd && !bleCommand && allowAutoRetryDuringScan &&
      ((firstBootRetry && millis() >= 1500UL) || droppedFastRetry || bleFastReconnectRequested || (millis()-retry >= retryCooldownMs))){
@@ -889,12 +929,12 @@ static void bleWorker(void*){
     scan->setMaxResults(36);
     scan->setInterval(100);
     scan->setWindow(90);
-    auto results=scan->getResults(2800);
+    auto results=scan->getResults(hasBoundAnt ? 1400 : 2800);
 
     bool updatedAny=false;
     for(int i=0;i<4;i++){
-     if(!bleEnabled || bleCommand) break;
-     if(!bleSlots[i].peer.address[0]||bleSlots[i].connected||!bleSlotIsBound(i)) continue;
+     if(!bleEnabled || bleCommand || antSearchRequested()) break;
+     if(!bleSlots[i].peer.address[0]||bleSlots[i].connected||!needsBleSlot(i,fresh)) continue;
      int wantApp=bleApp(bleSlots[i].peer);
      if(wantApp && !bleSlots[i].verifiedApp) continue;
 
@@ -921,7 +961,7 @@ static void bleWorker(void*){
      }
 
      int catGuess=0;
-     for(int k=0;k<4;k++) if(sensCatBind[k].proto==PROTO_BLE && !strcmp(sensCatBind[k].addr,bleSlots[i].peer.address)){catGuess=k+1;break;}
+     for(int k=0;k<4;k++) if(sensCatBind[k].addr[0] && !strcmp(sensCatBind[k].addr,bleSlots[i].peer.address)){catGuess=k+1;break;}
 
      if(foundMatch){
       char oldAddr[24]={0};
@@ -936,7 +976,7 @@ static void bleWorker(void*){
       bleSlots[i].peer=matchedPeer;
       if(wantApp) bleSlots[i].verifiedApp=true;
       for(int k=0;k<4;k++){
-       if(sensCatBind[k].proto==PROTO_BLE && (!strcmp(sensCatBind[k].addr,oldAddr) || (wantApp && k==0 && bleApp(bleSlots[i].peer)==wantApp))){
+       if(sensCatBind[k].addr[0] && (!strcmp(sensCatBind[k].addr,oldAddr) || (wantApp && k==0 && bleApp(bleSlots[i].peer)==wantApp))){
         if(!catGuess) catGuess=k+1;
         snprintf(sensCatBind[k].addr,sizeof(sensCatBind[k].addr),"%s",matchedPeer.address);
         sensCatBind[k].addrType=matchedPeer.type;
@@ -945,10 +985,12 @@ static void bleWorker(void*){
        }
       }
       xSemaphoreGive(bleMutex);
-      if(bleConnect(i,false,catGuess?catGuess:1,10000UL)){
+      if(bleConnect(i,false,catGuess?catGuess:1,hasBoundAnt ? 3500UL : 10000UL)){
        updatedAny=true;
       }
-     } else if(immediateReq && !wantApp){
+      // Resume listening before another connection attempt on a live ANT ride.
+      if (fresh && rideStarted) break;
+     } else if(!hasBoundAnt && immediateReq && !wantApp){
       // One direct connect attempt for fixed-MAC sensors whose slow adv interval missed the short scan
       if(bleConnect(i,false,catGuess,6000UL)){
        updatedAny=true;
@@ -961,13 +1003,13 @@ static void bleWorker(void*){
      saveSensBindings();
      uiRevision++;
     }
-    retry=millis();
+    lastRetryEnd=retry=millis();
    }
   }
 
   // Preference-locked Scanner for Sensors category view (ANT+ or BLE per saved category preference)
   int scanCat = sensScanCat;
-  bool boundAlready = (scanCat >= 1 && scanCat <= 4 && sensCatBind[scanCat - 1].proto != PROTO_NONE);
+  bool boundAlready = (scanCat >= 1 && scanCat <= 4 && addProtocolCat!=scanCat && sensCatBind[scanCat - 1].proto != PROTO_NONE);
   bool pendingCmd = false;
   xSemaphoreTake(bleMutex,portMAX_DELAY);pendingCmd=(bleCommand!=0);xSemaphoreGive(bleMutex);
 
@@ -994,7 +1036,7 @@ static void bleWorker(void*){
      scan->start(SENS_SCAN_WINDOW_MS, false, false);
      while (scan->isScanning()) {
       if (!bleEnabled || bleCommand != 0 || sensScanCat != scanCat ||
-          sensCatBind[scanCat - 1].proto != PROTO_NONE || getSensorCategoryPref(scanCat) != PROTO_BLE) {
+          (addProtocolCat!=scanCat && sensCatBind[scanCat - 1].proto != PROTO_NONE) || getSensorCategoryPref(scanCat) != PROTO_BLE) {
        scan->stop();
        break;
       }
@@ -1028,7 +1070,10 @@ static void bleWorker(void*){
       auto adv = NimBLEDevice::getAdvertising();
       if (adv && adv->isAdvertising()) adv->stop();
      }
+     static bool retriedSearch = false;
      if (sensScanPhase != SCAN_ANT) {
+      stopAnyBleScan(); // Replace the background scan without disconnecting GATT clients.
+      retriedSearch = false;
       sensScanPhase = SCAN_ANT;
       sensPhaseStartMs = millis();
       uiRevision++;
@@ -1037,8 +1082,16 @@ static void bleWorker(void*){
      antDesiredOn = true;
      if (!antReady) antSensorsBegin();
      if (antReady) {
+      // Re-phase once if the passive windows keep missing periodic ANT packets.
+      if (!retriedSearch && millis() - sensPhaseStartMs >= 5000UL) {
+       retriedSearch = true;
+       if (!antGetDiscovered(scanCat, nullptr, 1)) {
+        stopAnyBleScan();
+        antSetDiscoveryFilter(0);
+       }
+      }
       antSetDiscoveryFilter(scanCat);
-      startAntCoexistScan();
+      startAntCoexistScan(true);
      }
      antRadioActive = antReady;
     } else {
@@ -1058,12 +1111,13 @@ static void bleWorker(void*){
    }
    if (curBleEn && !phoneConnected) {
     auto adv = NimBLEDevice::getAdvertising();
-    if (adv && !adv->isAdvertising()) adv->start();
+    if (fast && adv && adv->isAdvertising()) adv->stop();
+    if (!fast && adv && !adv->isAdvertising()) adv->start();
    }
    antRadioActive = true;
    if(antEnabled && !pendingCmd && !wifiAntPause){
     if(antDesiredOn && !antReady) antSensorsBegin();
-    if(antReady) startAntCoexistScan();
+    if(antReady) startAntCoexistScan(fastScan);
    }else if(antReady){
     stopAnyBleScan();
     antSensorsStop();
@@ -1176,7 +1230,7 @@ static void bleBegin(){
  // Reconcile any bound PROTO_BLE category into bleSlots if missing from ble-sensors NVS
  bool syncedSlot=false;
  for(int i=0;i<4;i++){
-   if(sensCatBind[i].proto==PROTO_BLE && sensCatBind[i].addr[0]){
+   if(sensCatBind[i].addr[0]){
      bool foundSlot=false;
      int emptyIdx=-1;
      for(int s=0;s<4;s++){
@@ -1233,8 +1287,9 @@ static void bleBegin(){
    }
  }
 
+ for (auto& b : sensCatBind) if (antEnabled && b.antDevNum) antAcquiring=true;
  bleReady=xTaskCreate(bleWorker,"ble-sensors",8192,nullptr,1,nullptr)==pdPASS;
- if(!bleReady){NimBLEDevice::deinit(true);Serial.println("Bluetooth unavailable: worker allocation failed");}
+ if(!bleReady){antAcquiring=false;NimBLEDevice::deinit(true);Serial.println("Bluetooth unavailable: worker allocation failed");}
  else Serial.println("Bluetooth ready: controller, host, CTS server and sensor worker initialized");
 }
 
@@ -1309,6 +1364,10 @@ static BoundSensorUiDetails getBoundSensorUiDetails(int catIdx) {
  if (bleMutex) {
   xSemaphoreTake(bleMutex, portMAX_DELAY);
   bind = sensCatBind[catIdx];
+  if (bleEnabled && bind.addr[0] && !(freshAntMask() & (1<<catIdx))) {
+   for(const auto& slot:bleSlots)
+    if (slot.connected && !strcmp(slot.peer.address,bind.addr)) bind.proto=PROTO_BLE;
+  }
   if (bind.proto == PROTO_BLE) {
    d.isBle = true;
    snprintf(d.addr, sizeof(d.addr), "%s", bind.addr);
@@ -1336,20 +1395,20 @@ static BoundSensorUiDetails getBoundSensorUiDetails(int catIdx) {
   d.antDevType = bind.antDevType;
   uint32_t now = millis();
   if (catIdx == 0) {
-   d.connected = (antReady && antEnabled && antHRMs && (now - antHRMs < 7500));
+   d.connected = (antEnabled && antHRMs && (now - antHRMs < 7500));
    d.batPct = antHrmBatPct; d.batStatus = antHrmBatStatus; d.batVolts = antHrmBatV;
    d.rssi = antHrmRssi; d.pkts = antHrmPagesRx; d.antMfgId = antHrmMfgId;
    d.antHwVer = antHrmHwVer; d.antSwVer = antHrmSwVer; d.antModel = antHrmModel;
   } else if (catIdx == 1) {
-   d.connected = (antReady && antEnabled && antSpeedMs && (now - antSpeedMs < 7500));
+   d.connected = (antEnabled && antSpeedMs && (now - antSpeedMs < 7500));
    d.batPct = antSpdBatPct; d.batStatus = antSpdBatStatus; d.batVolts = antSpdBatV;
    d.rssi = antSpdRssi; d.pkts = antSpdPagesRx; d.validTurns = antWheelTurns;
   } else if (catIdx == 2) {
-   d.connected = (antReady && antEnabled && antCadMs && (now - antCadMs < 7500));
+   d.connected = (antEnabled && antCadMs && (now - antCadMs < 7500));
    d.batPct = antCadBatPct; d.batStatus = antCadBatStatus; d.batVolts = antCadBatV;
    d.rssi = antCadRssi; d.pkts = antCadPagesRx;
   } else {
-   d.connected = (antReady && antEnabled && antPowerMs && (now - antPowerMs < 7500));
+   d.connected = (antEnabled && antPowerMs && (now - antPowerMs < 7500));
    d.batPct = antPowerBatPct; d.batStatus = antPowerBatStatus; d.batVolts = antPowerBatV;
    d.rssi = antPowerRssi; d.pkts = antPowerPagesRx;
   }
@@ -1376,7 +1435,7 @@ static void sampleSensorHistory() {
 }
 
 static const BleSlot* findBoundBleSlotLocked(int catIdx, uint32_t graceDisconnectMs=0) {
- if (catIdx < 0 || catIdx >= 4 || sensCatBind[catIdx].proto != PROTO_BLE) return nullptr;
+ if (catIdx < 0 || catIdx >= 4 || !sensCatBind[catIdx].addr[0]) return nullptr;
  uint32_t now = millis();
  for (const auto& s : bleSlots) {
   if (strcmp(s.peer.address, sensCatBind[catIdx].addr)) continue;
@@ -1430,22 +1489,22 @@ static void bleReadings(){
   antWheelCircumMm=(uint32_t)lroundf(cfg.wheelCircumM*1000.0f);
  }
  antSensorsUpdate();
- if (sensCatBind[0].proto == PROTO_ANT && antEnabled && antReady && antHRMs && (millis() - antHRMs < 7500) && antHR > 0) {
+ if (sensCatBind[0].proto == PROTO_ANT && antEnabled && antHRMs && (millis() - antHRMs < 7500) && antHR > 0) {
   bleHR = antHR;
   bleHRReady = true;
   bleHrFromAnt = true;
   bleHrFromBle = false;
  }
- if (sensCatBind[1].proto == PROTO_ANT && antEnabled && antReady && antSpeedMs && (millis() - antSpeedMs < 7500)) {
+ if (sensCatBind[1].proto == PROTO_ANT && antEnabled && antSpeedMs && (millis() - antSpeedMs < 7500)) {
   wheelSource = 0x10000UL + antSpdDevId; wheelTurns = antWheelTurns;
   bleSpeed = antSpeed;
   bleSpeedReady = true;
  }
- if (sensCatBind[2].proto == PROTO_ANT && antEnabled && antReady && antCadMs && (millis() - antCadMs < 7500)) {
+ if (sensCatBind[2].proto == PROTO_ANT && antEnabled && antCadMs && (millis() - antCadMs < 7500)) {
   bleCad = antCad;
   bleCadReady = true;
  }
- if (sensCatBind[3].proto == PROTO_ANT && antEnabled && antReady && antPowerMs && (millis() - antPowerMs < 7500)) {
+ if (sensCatBind[3].proto == PROTO_ANT && antEnabled && antPowerMs && (millis() - antPowerMs < 7500)) {
   blePower = antPower;
   blePowerReady = true;
  }

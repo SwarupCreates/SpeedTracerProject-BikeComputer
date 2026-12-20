@@ -1,3 +1,4 @@
+#include "route_match.h"
 #pragma once
 
 #include <Arduino.h>
@@ -420,6 +421,8 @@ public:
   bool hasNoConnectableNetwork() const { return m_noConnectableNetFound; }
   void clearNoConnectableNetwork() { m_noConnectableNetFound = false; }
   void clearError() {
+    if(m_isFetchingRoute)return;
+    rerouting=false;
     m_routeErrorExpiryMs = 0;
     m_noConnectableNetFound = false;
     if (m_netState == NET_FAILED) {
@@ -440,6 +443,8 @@ public:
   // ── Route Discovery (Asynchronous over Wi-Fi Hotspot) ─────────────────────
 
   void requestRoute(float destLat, float destLon) {
+    if(m_isFetchingRoute)return;
+    rerouting=false;
     m_routeErrorExpiryMs = 0;
     m_noConnectableNetFound = false;
     if (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0f) {
@@ -492,6 +497,8 @@ public:
   void generateTbtFromRoute(const RoutePoint* pts, int len) {
     if (!pts || len < 2) return;
 
+    onlineRoute=false;
+    m_tbtState.navigating=false;
     // Reset TBT navigation state
     m_tbtState.turnCount = 0;
     m_tbtState.currentTurnIndex = 0;
@@ -624,6 +631,16 @@ public:
       generateTbtFromRoute(route, routeLen);
     }
     nav.routeIndex = 0;
+    if(routeLen<2 || routeLen>512)return;
+    match.reset(route,routeLen);
+    alerted=-1;
+    float low=0;
+    for(int j=0;j<m_tbtState.turnCount;j++){
+      auto& turn=m_tbtState.turns[j];
+      auto point=match.closest(route,turn.lat,turn.lon,low,1e9f);
+      turnAt[j]=turn.type==MANEUVER_ARRIVE?match.cumulative[routeLen-1]:fmaxf(low,point.meters);
+      low=turnAt[j];
+    }
     m_tbtState.navigating = true;
     m_tbtState.turnAlertActive = false;
     m_tbtState.arrivedAlert = false;
@@ -790,6 +807,14 @@ public:
 
   void updateCore1Sync() {
     if (m_routeReady) {
+      bool resume=rerouting;
+      rerouting=false;
+      if(resume && (!m_tbtState.navigating || !match.misses || m_stagedRouteLen<2 || m_stagedTurnCount<2)){
+        m_routeReady=false;
+        m_isFetchingRoute=false;
+        m_netState=NET_CONNECTED;
+        return;
+      }
       // Transfer route safely on Core 1
       routeLen = m_stagedRouteLen;
       for (int i = 0; i < routeLen; i++) {
@@ -825,6 +850,8 @@ public:
       m_routeReady = false;
       m_isFetchingRoute = false;
       m_netState = NET_ROUTE_SUCCESS;
+      onlineRoute=true;
+      if(resume)startNavigation();
 
       // Force screen refresh to paint the route line
       uiRevision++;
@@ -834,101 +861,63 @@ public:
     }
   }
 
-  // ── Active Turn-by-Turn Navigation Logic (Core 1 200ms ticker) ────────────
+  // Expire the HUD flash independently of GPS delivery.
 
-  void updateTBT(float curLat, float curLon, bool gpsFixed) {
-    uint32_t now = millis();
-    if (now - m_tbtState.lastCheckMs < 200) return;
-    m_tbtState.lastCheckMs = now;
-
+  void expireTurnAlert() {
+    uint32_t now=millis();
     // Timeout active turn alert after 2.5 seconds
     if (m_tbtState.turnAlertActive && (now - m_tbtState.alertStartMs > 2500)) {
       m_tbtState.turnAlertActive = false;
       uiRevision++;
     }
 
-    if (!m_tbtState.navigating || m_tbtState.turnCount == 0) return;
-    if (m_tbtState.currentTurnIndex >= m_tbtState.turnCount) return;
+  }
 
-    bool hasCurGps = (gpsFixed && isfinite(curLat) && isfinite(curLon) && curLat != 0.0f);
-    bool hasOrigin = (isfinite(m_originLat) && isfinite(m_originLon) && m_originLat != 0.0f);
-    if (!hasCurGps && routeLen == 0 && !hasOrigin) return;
-    float lat = hasCurGps ? curLat : (routeLen > 0 ? route[nav.routeIndex].lat : m_originLat);
-    float lon = hasCurGps ? curLon : (routeLen > 0 ? route[nav.routeIndex].lon : m_originLon);
-
-    const TurnInstruction& curTurn = m_tbtState.turns[m_tbtState.currentTurnIndex];
-    float distKm = haversineKm(lat, lon, curTurn.lat, curTurn.lon);
-    float distM = distKm * 1000.0f;
-    m_tbtState.distToNextTurnM = distM;
-
-    // Advance nav.routeIndex smoothly along the route (supports multiple closely-spaced nodes at high speed)
-    if (routeLen > 1 && nav.routeIndex < routeLen - 1) {
-      int advanced = 0;
-      while (advanced < 8 && nav.routeIndex < routeLen - 1) {
-        float p0Lat = route[nav.routeIndex].lat;
-        float p0Lon = route[nav.routeIndex].lon;
-        float p1Lat = route[nav.routeIndex + 1].lat;
-        float p1Lon = route[nav.routeIndex + 1].lon;
-
-        float cosLat = cosf(radians(p0Lat));
-        float dx = (p1Lon - p0Lon) * (111320.0f * cosLat);
-        float dy = (p1Lat - p0Lat) * 111320.0f;
-        float segLenSq = dx * dx + dy * dy;
-
-        if (segLenSq > 1.0f) {
-          float ux = (lon - p0Lon) * (111320.0f * cosLat);
-          float uy = (lat - p0Lat) * 111320.0f;
-          float t = (ux * dx + uy * dy) / segLenSq;
-          float perpSq = (ux * ux + uy * uy) - (t * t * segLenSq);
-          if (t >= 0.85f && perpSq <= 35.0f * 35.0f) {
-            nav.routeIndex++;
-            advanced++;
-            continue;
-          }
-          break;
-        } else {
-          nav.routeIndex++;
-          advanced++;
-        }
+  void updateTBT(double curLat,double curLon){
+    uint32_t now=millis();
+    if(!m_tbtState.navigating || m_tbtState.currentTurnIndex>=m_tbtState.turnCount)return;
+    if(routeLen<2 || routeLen!=match.count || !isfinite(curLat) || !isfinite(curLon))return;
+    float acc=geprcGps.lastPvt && now-geprcGps.lastPvt<2500 ? geprcGps.hAccM : 10.f;
+    if(!isfinite(acc)||acc>22)return;
+    float speed=fmaxf(0,ride.speedKmh/3.6f);
+    if(!match.update(route,curLat,curLon,acc,speed,now)){
+      if(match.diverted(now) && m_workerCmd==CMD_WORKER_NONE && onlineRoute && !m_isFetchingRoute && !m_manualOff &&
+         (!rerouteMs || now-rerouteMs>=30000) && WiFi.status()==WL_CONNECTED &&
+         haversineKm(curLat,curLon,nav.destLat,nav.destLon)>.015f){
+        rerouteMs=now;
+        requestRoute(nav.destLat,nav.destLon);
+        rerouting=m_isFetchingRoute;
       }
-
-      // Calculate true remaining road distance from current snapped route node to destination
-      float remM = haversineKm(lat, lon, route[nav.routeIndex].lat, route[nav.routeIndex].lon) * 1000.0f;
-      for (int i = nav.routeIndex; i < routeLen - 1; i++) {
-        remM += haversineKm(route[i].lat, route[i].lon, route[i+1].lat, route[i+1].lon) * 1000.0f;
-      }
-      nav.remainDistKm = remM / 1000.0f;
+      return;
     }
-
-    // Trigger turn completion when proximity < 30 meters
-    if (m_tbtState.currentTurnIndex == 0 && curTurn.type == MANEUVER_DEPART) {
-      // Advance past depart instruction once user has moved >= 20m from start
-      float dFromStart = haversineKm(lat, lon, curTurn.lat, curTurn.lon) * 1000.0f;
-      if (dFromStart >= 20.0f && m_tbtState.currentTurnIndex + 1 < m_tbtState.turnCount) {
-        m_tbtState.currentTurnIndex++;
-      }
-    } else if (distM < 30.0f) {
-      Serial.printf("AsyncNavRouting: Reached checkpoint %d/%d (%s) at %.1fm\n",
-                    m_tbtState.currentTurnIndex + 1, m_tbtState.turnCount, curTurn.streetName, distM);
-
-      // Trigger active alert: buzzer pulse and screen flash
-      m_tbtState.turnAlertActive = true;
-      m_tbtState.alertStartMs = now;
+    const auto& pos=match.progress;
+    nav.routeIndex=pos.segment;
+    nav.remainDistKm=(match.cumulative[routeLen-1]-pos.meters)*.001f;
+    nav.bearingDeg=bearingTo(curLat,curLon,route[pos.segment+1].lat,route[pos.segment+1].lon);
+    auto& idx=m_tbtState.currentTurnIndex;
+    int previous=idx;
+    while(idx+1<m_tbtState.turnCount && pos.meters>=turnAt[idx]+2)++idx;
+    float ahead=fmaxf(0,turnAt[idx]-pos.meters);
+    m_tbtState.distToNextTurnM=ahead;
+    if(previous!=idx) {m_tbtState.turnAlertActive=false; ++uiRevision;}
+    if(ahead<=fminf(70,fmaxf(15,speed*5)) && alerted!=idx){
+      alerted=idx;
+      m_tbtState.turnAlertActive=true;
+      m_tbtState.alertStartMs=now;
       tripBuzzer();
-
-      if (m_tbtState.currentTurnIndex + 1 < m_tbtState.turnCount) {
-        m_tbtState.currentTurnIndex++;
-      } else {
-        // Destination arrived!
-        m_tbtState.navigating = false;
-        m_tbtState.arrivedAlert = true;
-        nav.hasDestination = false;
-        Serial.println("AsyncNavRouting: Arrived at destination!");
-      }
-
-      uiRevision++;
+      ++uiRevision;
+    }
+    if(m_tbtState.turns[idx].type==MANEUVER_ARRIVE && ahead<=12 &&
+       haversineKm(curLat,curLon,nav.destLat,nav.destLon)<=.020f){
+      m_tbtState.navigating=false;
+      m_tbtState.arrivedAlert=true;
+      nav.hasDestination=false;
+      ++uiRevision;
     }
   }
+
+  float segmentFraction() const {return m_tbtState.navigating?match.progress.fraction:0;}
+  bool offCourse() const {return match.diverted(millis());}
 
   bool isNavigating() const { return m_tbtState.navigating; }
   bool isTurnAlertActive() const { return m_tbtState.turnAlertActive; }
@@ -974,7 +963,7 @@ public:
     // Format distance string
     String distStr;
     float dM = m_tbtState.distToNextTurnM;
-    if (dM < 30.0f) {
+    if (dM < 7.0f) {
       distStr = "NOW";
     } else if (dM >= 1000.0f) {
       distStr = String(dM / 1000.0f, 1) + "km";
@@ -1228,7 +1217,7 @@ private:
   bool pauseAntForWifi() {
     // Keep locked sensor channels running under the controller's radio scheduler.
     // Only suspend an idle wildcard search. BLE links remain connected.
-    if (antReady && (antHRMs || antSpeedMs || antCadMs || antPowerMs)) {
+    if (antAcquiring || antSearchRequested() || freshAntMask()) {
       wifiAntPause = false;
       return true;
     }
@@ -1578,11 +1567,11 @@ private:
           // High-speed static polyline decoding into staging array
           m_stagedRouteLen = decodePolyline(polyStr.c_str(), polyStr.length(), m_stagedRoute, 512, false);
           if (m_stagedRouteLen < 2) {
-            m_stagedRoute[0].lat = m_originLat;
-            m_stagedRoute[0].lon = m_originLon;
-            m_stagedRoute[1].lat = m_destLat;
-            m_stagedRoute[1].lon = m_destLon;
-            m_stagedRouteLen = 2;
+            m_netState=NET_FAILED;
+            m_routeErrorExpiryMs=millis()+4000;
+            snprintf(m_routeStatusMsg,sizeof(m_routeStatusMsg),"Invalid route");
+            m_isFetchingRoute=false;
+            return;
           }
 
           // Extract upcoming turn maneuvers
@@ -1590,6 +1579,7 @@ private:
           if (!err && doc["code"] == "Ok") {
             JsonArray steps = doc["routes"][0]["legs"][0]["steps"].as<JsonArray>();
             for (JsonObject st : steps) {
+              if (m_stagedTurnCount >= MAX_TURNS-1 && strcmp(st["maneuver"]["type"] | "", "arrive")) continue;
               if (m_stagedTurnCount >= MAX_TURNS) break;
               TurnInstruction& t = m_stagedTurns[m_stagedTurnCount];
               t.distanceMeters = st["distance"] | 0.0f;
@@ -1739,6 +1729,11 @@ private:
   uint8_t m_stagedTurnCount;
 
   TbtNavigationState m_tbtState;
+  RouteMatch match;
+  float turnAt[MAX_TURNS]{};
+  bool onlineRoute=false, rerouting=false;
+  uint32_t rerouteMs=0;
+  int alerted=-1;
 
   uint32_t m_connectStartMs;
   uint32_t m_routeNetSearchStartMs;

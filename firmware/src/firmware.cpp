@@ -4336,6 +4336,32 @@ static void handleSerialTransfer() {
                   (unsigned long)(lastTouchActivityMs ? (millis() - lastTouchActivityMs) : 0));
     return;
   }
+  if (line == "CMD:ALT_STATUS" || line == "ALT_STATUS") {
+    int64_t ep = 0;
+    bool epOk = isWallClockValid(ep);
+    uint32_t nowMs = millis();
+    uint32_t ageS = s_altRef.ageSeconds(ep, epOk, nowMs);
+    float gpsAltOut = (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 3000)
+                        ? (float)gps.altitude.meters() : NAN;
+    bool pvtFresh = geprcGps.lastPvt && (nowMs - geprcGps.lastPvt < 3000UL);
+    float vAccOut = (pvtFresh && isfinite(geprcGps.vAccM) && geprcGps.vAccM < 500.0f) ? geprcGps.vAccM : NAN;
+    Serial.printf("ALT_STATUS pressure=%.1f baseline=%.1f source=%s age_s=%ld stale=%d frozen=%d gps_alt=%.2f vAcc=%.2f sats=%u ride_alt=%.2f\n",
+                  lastPressurePa,
+                  s_altRef.seaLevelPa(),
+                  speedtracer::baselineSourceName(s_altRef.source()),
+                  (ageS == UINT32_MAX) ? -1L : (long)ageS,
+                  (int)s_altRef.isStale(ep, epOk, nowMs),
+                  (int)s_altRef.isFrozen(),
+                  gpsAltOut,
+                  vAccOut,
+                  startSatellites(),
+                  ride.altM);
+    return;
+  }
+  if (line == "CMD:SEA_LEVEL_PA" || line == "SEA_LEVEL_PA") {
+    Serial.printf("SEA_LEVEL_PA:%.1f\n", dynamicSeaLevelPa);
+    return;
+  }
   if (line == "CMD:IMU") {
     float ax, ay, az, gx, gy, gz;
     int16_t rax, ray, raz, rgx, rgy, rgz;

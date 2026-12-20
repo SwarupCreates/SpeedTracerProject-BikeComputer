@@ -39,7 +39,7 @@ static void archiveBegin() {
   gpxFile = SD_MMC.open(companion(activityPath, ".gpx"), FILE_WRITE);
   if (gpxFile) gpxFile.print("<?xml version=\"1.0\"?><gpx version=\"1.1\" creator=\"CycloComp\" xmlns=\"http://www.topografix.com/GPX/1/1\"><trk><trkseg>\n");
   samplesFile = SD_MMC.open(companion(activityPath, ".csv"), FILE_WRITE);
-  if (samplesFile) samplesFile.println("seconds,heart_rate_bpm,speed_kmh,power_w,cadence,steps,stride_m,altitude_m,grade_pct");
+  if (samplesFile) samplesFile.println("seconds,heart_rate_bpm,speed_kmh,power_w,cadence,steps,stride_m,altitude_m,grade_pct,pressure_pa,baseline_pa,baseline_src,gps_alt_m,gps_vacc_m");
 }
 
 static void archiveWriteCsvSample() {
@@ -63,6 +63,24 @@ static void archiveWriteCsvSample() {
   if (altitudeAvailable()) samplesFile.print(ride.altM, 2);
   samplesFile.print(',');
   if (gradeAvailableForRecord()) samplesFile.print(ride.gradePercent, 1);
+  samplesFile.print(',');
+  if (isBaroAvailable && isfinite(lastPressurePa) && lastPressurePa >= 30000.0f && lastPressurePa <= 125000.0f) {
+    samplesFile.print(lastPressurePa, 2);
+  }
+  samplesFile.print(',');
+  if (s_altRef.hasDisplayBaseline()) {
+    samplesFile.print(s_altRef.seaLevelPa(), 2);
+  }
+  samplesFile.print(',');
+  samplesFile.print(speedtracer::baselineSourceName(s_altRef.source()));
+  samplesFile.print(',');
+  if (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 3000) {
+    samplesFile.print((float)gps.altitude.meters(), 2);
+  }
+  samplesFile.print(',');
+  if (geprcGps.lastPvt && (millis() - geprcGps.lastPvt < 3000UL) && isfinite(geprcGps.vAccM) && geprcGps.vAccM < 500.0f) {
+    samplesFile.print(geprcGps.vAccM, 2);
+  }
   samplesFile.println();
 }
 

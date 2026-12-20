@@ -353,7 +353,7 @@ static bool loadArchiveCsv(String csvPath){
   }
 
   const int CHUNK_SIZE=2048;
-  PsramScratch bufGuard(CHUNK_SIZE+128);
+  PsramScratch bufGuard(CHUNK_SIZE+256);
   char* buf=bufGuard.p;
   if(!buf){ f.close(); return false; }
   struct CsvBuckets {
@@ -466,7 +466,7 @@ static bool loadArchiveCsv(String csvPath){
 
     if(pos<totalInBuf && n>0){
       carry=totalInBuf-pos;
-      if(carry>120)carry=120;
+      if(carry>180)carry=180;
       memmove(buf,buf+totalInBuf-carry,carry);
     }else{
       carry=0;

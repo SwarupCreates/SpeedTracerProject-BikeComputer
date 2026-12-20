@@ -53,7 +53,7 @@ print("CSV lines:", len(csv_lines), "head:", csv_lines[:3], "tail:", csv_lines[-
 rows = []
 for ln in csv_lines[1:]:
     parts = ln.split(",")
-    if len(parts) == 4:
+    if len(parts) >= 4:
         try:
             rows.append((int(parts[0]), int(parts[1]), float(parts[2]), int(parts[3])))
         except Exception:

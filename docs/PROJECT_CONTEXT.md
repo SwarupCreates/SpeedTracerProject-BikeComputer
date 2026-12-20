@@ -79,7 +79,8 @@ Careful core isolation keeps real-time radios smooth and prevents SPI/SD/I2C bus
 | `ble_sensors.h` | 344 | `NimBLE` multi-slot HRM/CSC/Power client + Apple CTS time sync |
 | `ant_sensors.cpp` / `ant_sensors.h` | 154 / 29 | Core 0 ANT+ TDMA decoder for HRM, Speed/Cadence, Power |
 | `rtc_clock.h` | 178 | `RtcClock` PCF85063A (`0x51`) UTC read/write + SNTP & thread-safe sync queue |
-| `activity_fit.h` / `activity_archive.h` | 70 / 49 | Garmin FIT 1.0 binary writer + companion `.gpx`, `.csv`, and `.summary.json` writers; `altitudeAvailable()` / `speedAvailable()` gates (no fake 0s) |
+| `activity_fit.h` / `activity_archive.h` | 70 / 141 | Garmin FIT 1.0 binary writer + companion `.gpx`, `.csv` (including barometric `pressure_pa,baseline_pa,baseline_src,gps_alt_m,gps_vacc_m`), and `.summary.json` writers; `altitudeAvailable()` / `speedAvailable()` gates (no fake 0s) |
+| `altitude_reference.h` | 522 | Pure C++17 sea-level pressure reference model (`MANUAL`/`WEATHER`/`GPS_AVG`), weighted median GPS filter, NVS expiry/migration, and ride freeze |
 | `icons.h`, `custom_icon_masks.h`, `lvgl_icons.h` | 295 / 1365 / 197 | Status bar/battery/compass/puck AA vector drawers (`drawCompassCoin`, `drawMapHeadingMarker`) and alpha-masked bitmap icons |
 | `boot_logo.h`, `metropolis_fonts.h`, `system_fonts.h`, `smooth_*.h` | ~20,400 | Anti-aliased RGB565 brand artwork + multi-weight typography assets |
 
@@ -97,6 +98,10 @@ Careful core isolation keeps real-time radios smooth and prevents SPI/SD/I2C bus
 4. **3 Sport Modes + Auto-Pause / Manual-Resume Prompt (`firmware.cpp`, `qmi8658.h`):**
    - Modes cycle Ride -> Run -> Walk. Walk uses QMI8658 IMU for step count/SPM/stride/grade and GPS for pace/speed.
    - Manual pause throttles GPS checks and pops a 10-second `"You seem to have resumed your activity"` confirmation (`RESUME NOW` / `KEEP PAUSED`) if movement/displacement is detected.
+5. **Barometric Altitude Reference Model (`altitude_reference.h`, `firmware.cpp`, `activity_archive.h`):**
+   - **Priority order:** `MANUAL` (3 h expiry) > `WEATHER` (Open-Meteo `pressure_msl` when online, < 3 h age) > `GPS_AVG` (`sats >= 8`, UBX `vAcc <= 8 m` or `hdop < 1.0 && pdop < 1.5`, 60–90 s weighted median `>= 15` samples, `tau = 1200 s`, hard cap `3 Pa/min`) > stale/`NONE`. Restored NVS baselines (`seaLevelPa`, `seaSrc`, `seaEpoch`) > 2 h old or missing timestamp stay display-only until replaced; legacy `userAltCal=true` migrates as expired.
+   - **Freeze & elevation isolation:** Baseline freezes while `rideStarted && !ridePaused` (allowing one initial snap if stale/`NONE` before any ride altitude is recorded). Climb/descent hysteresis tracks pressure altitude against a fixed ride-start baseline (`s_rideElevSeaLevelPa`).
+   - **Optional wind compensation & diagnostics:** `Config::altDynK` (default `0.0`, off; fitted with `tools/fit_dynamic_pressure.py`) adjusts pressure as `measured + altDynK * v_ms^2`. Activity `.csv` appends `pressure_pa,baseline_pa,baseline_src,gps_alt_m,gps_vacc_m` (FIT and GPX layouts unchanged).
 
 ---
 
@@ -109,7 +114,8 @@ Careful core isolation keeps real-time radios smooth and prevents SPI/SD/I2C bus
 - **Latest Verified Build (`2026-12-13`):** Compiles cleanly with zero warnings (`RAM: 39.7%` = `130,212 / 327,680 B`, `Flash: 61.1%` = `2,042,397 / 3,342,336 B`), flashed to `COM4`.
 - **Post-Upload Script (`firmware/tools/sync_time_post_upload.py`):** Automatically waits 2.5s after upload and sends `CMD:SYNC_TIME <epoch>` on `COM4` so the RTC/system clock stays synced.
 - **Useful Serial Commands (`115200` baud over `COM4`, `DtrEnable=$false`, `RtsEnable=$false`):**
-  - `CMD:SYS_INFO`, `CMD:BAT`, `CMD:ASSIST_STATUS`, `CMD:ASSIST_SYNC`, `CMD:ASSIST_INJECT`, `CMD:RTC_CHECK`, `CMD:IMU`, `CMD:IMU_CALIBRATE`, `CMD:CAL_ALT <meters>`, `CMD:COMPASS_DEBUG`, `CMD:I2C_SCAN`, `CMD:GPS_ID`, `CMD:GPS_LOG`, `CMD:WEATHER`.
+  - `CMD:SYS_INFO`, `CMD:BAT`, `CMD:ASSIST_STATUS`, `CMD:ASSIST_SYNC`, `CMD:ASSIST_INJECT`, `CMD:RTC_CHECK`, `CMD:IMU`, `CMD:IMU_CALIBRATE`, `CMD:CAL_ALT <meters>`, `CMD:ALT_STATUS`, `CMD:SEA_LEVEL_PA`, `CMD:COMPASS_DEBUG`, `CMD:I2C_SCAN`, `CMD:GPS_ID`, `CMD:GPS_LOG`, `CMD:WEATHER`.
+- **Host Unit Tests (`tests/run_altitude_tests.ps1`):** Compiles and runs `tests/test_altitude_reference.cpp` with WinLibs `g++` (`-std=c++17 -O2 -Wall -Wextra -Werror`).
 
 ---
 

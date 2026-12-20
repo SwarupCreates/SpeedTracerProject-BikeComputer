@@ -3924,10 +3924,10 @@ static const char* antTypeTag(uint8_t devType) {
 static int collectUnifiedPeers(int subpage, UnifiedSensorRow* out, int maxOut) {
   if (subpage < 1 || subpage > 4 || maxOut <= 0) return 0;
   int count = 0;
+  uint8_t wantProto = getSensorCategoryPref(subpage);
   int mask = sensorsProfileMaskForSubpage(subpage);
   if (subpage == 3) mask |= 4; // Cycling Power meters also report crank cadence over BLE
-  // Prioritize ANT+ discovered devices before BLE devices
-  if (antEnabled) {
+  if (wantProto == PROTO_ANT && antEnabled) {
     AntDiscoveredPeer antPeers[12];
     int aCnt = antGetDiscovered(subpage, antPeers, 12);
     for (int i = 0; i < aCnt && count < maxOut; i++) {
@@ -3945,8 +3945,7 @@ static int collectUnifiedPeers(int subpage, UnifiedSensorRow* out, int maxOut) {
       }
       count++;
     }
-  }
-  if (bleEnabled && bleMutex) {
+  } else if (wantProto == PROTO_BLE && bleEnabled && bleMutex) {
     xSemaphoreTake(bleMutex, portMAX_DELAY);
     for (int i = 0; i < bleFoundCount && count < maxOut; i++) {
       if (!(bleFound[i].profiles & mask)) continue;
@@ -3971,6 +3970,33 @@ static int sensorsDiscoveryMaxScroll() {
   if (sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE) return 0;
   int n = collectUnifiedPeers(sensorsGuideSubpage, nullptr, 16);
   return max(0, n * 62 - 204);
+}
+
+static void drawSensorDiscoveryHeader(int cat, const char* title, CustomIcon ico,
+                                      uint16_t idleBg, uint16_t borderCol, uint16_t accentCol) {
+  int cap1 = textFont(1).cap;
+  int cap2 = textFont(2).cap;
+  display.fillRoundRect(8, 32, 224, 46, 23, idleBg);
+  display.drawRoundRect(8, 32, 224, 46, 23, borderCol);
+  drawCustomIcon(display, 18, 32 + (46 - 22) / 2, accentCol, ico, 22, 22);
+  label(44, 32 + (46 - cap2) / 2, title, 2, uiFg());
+
+  bool isBle = (getSensorCategoryPref(cat) == PROTO_BLE);
+  bool radioOn = isBle ? bleEnabled : antEnabled;
+  uint16_t pBg = isBle ? (darkTheme ? 0x0905 : 0xDF9F) : (darkTheme ? 0x28A1 : 0xFF7B);
+  uint16_t pFg = isBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0);
+  if (!radioOn) {
+    pBg = darkTheme ? 0x2104 : 0xE71C;
+    pFg = uiMuted();
+  }
+  display.fillRoundRect(146, 37, 80, 36, 18, pBg);
+  display.drawRoundRect(146, 37, 80, 36, 18, darkTheme ? borderCol : pFg);
+  drawCustomIcon(display, 154, 47, pFg,
+                 isBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
+  label(174, 37 + (36 - cap1) / 2, isBle ? "BLE" : "ANT+", 1, pFg);
+  if (radioOn && ((millis() / 350UL) % 2 == 0)) {
+    display.fillCircle(216, 55, 3, pFg);
+  }
 }
 
 static void drawSensorsApp() {
@@ -4158,30 +4184,10 @@ static void drawSensorsApp() {
       return;
     }
 
-    AutoScanPhase phase = sensScanPhase;
-    // Top Pill Header (8, 32, 224, 46, R=23): Simple Category Title + 6s Rotating BLE/ANT+ Icon Loader Ring
-    display.fillRoundRect(8, 32, 224, 46, 23, idleBg);
-    display.drawRoundRect(8, 32, 224, 46, 23, borderCol);
-    drawCustomIcon(display, 20, 32 + (46 - 24) / 2, accentCol, m.ico, 24, 24);
-    label(52, 32 + (46 - cap2) / 2, m.title, 2, uiFg());
-
-    {
-      const int lCx = 205, lCy = 55, lR = 15;
-      uint16_t trackCol = darkTheme ? 0x2945 : 0xD69A;
-      drawColoredArc(lCx, lCy, lR, 0.0f, 360.0f, 2, trackCol);
-      if (!bleEnabled && !antEnabled) {
-        drawCustomIcon(display, lCx - 8, lCy - 8, uiMuted(), CustomIcon::msBluetoothOffIcon, 16, 16);
-      } else {
-        uint32_t elapsed = (sensPhaseStartMs > 0) ? (millis() - sensPhaseStartMs) : 0;
-        if (elapsed > SENS_SCAN_WINDOW_MS) elapsed = SENS_SCAN_WINDOW_MS;
-        float spanDeg = constrain((float)elapsed / (float)SENS_SCAN_WINDOW_MS, 0.0f, 1.0f) * 360.0f;
-        bool showBle = (phase == SCAN_BLE) || (phase == SCAN_IDLE && bleEnabled);
-        uint16_t pCol = showBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0);
-        if (spanDeg >= 4.0f) drawColoredArc(lCx, lCy, lR, -90.0f, spanDeg, 2, pCol);
-        drawCustomIcon(display, lCx - 8, lCy - 8, pCol,
-                       showBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
-      }
-    }
+    uint8_t wantProto = getSensorCategoryPref(sensorsGuideSubpage);
+    bool isBlePref = (wantProto == PROTO_BLE);
+    bool prefRadioOn = isBlePref ? bleEnabled : antEnabled;
+    drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, idleBg, borderCol, accentCol);
 
     UnifiedSensorRow rows[16];
     int rowCount = collectUnifiedPeers(sensorsGuideSubpage, rows, 16);
@@ -4211,31 +4217,18 @@ static void drawSensorsApp() {
       }
       if (sensorsScroll > 0) {
         display.fillRect(0, 26, DISP_W, 56, uiBg());
-        display.fillRoundRect(8, 32, 224, 46, 23, idleBg);
-        display.drawRoundRect(8, 32, 224, 46, 23, borderCol);
-        drawCustomIcon(display, 20, 32 + (46 - 24) / 2, accentCol, m.ico, 24, 24);
-        label(52, 32 + (46 - cap2) / 2, m.title, 2, uiFg());
-        const int lCx = 205, lCy = 55, lR = 15;
-        uint16_t trackCol = darkTheme ? 0x2945 : 0xD69A;
-        drawColoredArc(lCx, lCy, lR, 0.0f, 360.0f, 2, trackCol);
-        if (!bleEnabled && !antEnabled) {
-          drawCustomIcon(display, lCx - 8, lCy - 8, uiMuted(), CustomIcon::msBluetoothOffIcon, 16, 16);
-        } else {
-          uint32_t elapsed = (sensPhaseStartMs > 0) ? (millis() - sensPhaseStartMs) : 0;
-          if (elapsed > SENS_SCAN_WINDOW_MS) elapsed = SENS_SCAN_WINDOW_MS;
-          float spanDeg = constrain((float)elapsed / (float)SENS_SCAN_WINDOW_MS, 0.0f, 1.0f) * 360.0f;
-          bool showBle = (phase == SCAN_BLE) || (phase == SCAN_IDLE && bleEnabled);
-          uint16_t pCol = showBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0);
-          if (spanDeg >= 4.0f) drawColoredArc(lCx, lCy, lR, -90.0f, spanDeg, 2, pCol);
-          drawCustomIcon(display, lCx - 8, lCy - 8, pCol,
-                         showBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
-        }
+        drawSensorDiscoveryHeader(sensorsGuideSubpage, m.title, m.ico, idleBg, borderCol, accentCol);
       }
     } else {
       display.fillRoundRect(8, 86, 224, 192, 24, idleBg);
       display.drawRoundRect(8, 86, 224, 192, 24, borderCol);
-      drawCustomIcon(display, 100, 126, (!bleEnabled && !antEnabled) ? uiMuted() : accentCol, m.ico, 40, 40);
-      centeredLabel(16, 184, 208, (!bleEnabled && !antEnabled) ? "Radios Off" : "Searching...", 2, (!bleEnabled && !antEnabled) ? uiMuted() : uiFg());
+      drawCustomIcon(display, 100, 122, prefRadioOn ? accentCol : uiMuted(), m.ico, 40, 40);
+      const char* emptyTitle = !prefRadioOn ? (isBlePref ? "BLE is Off" : "ANT+ is Off")
+                                            : (isBlePref ? "Searching BLE..." : "Searching ANT+...");
+      centeredLabel(16, 178, 208, emptyTitle, 2, prefRadioOn ? uiFg() : uiMuted());
+      const char* emptyHint = !prefRadioOn ? (isBlePref ? "Tap ANT+ above or turn BLE on" : "Tap BLE above or turn ANT+ on")
+                                           : (isBlePref ? "Tap ANT+ above to switch mode" : "Tap BLE above to switch mode");
+      centeredLabel(16, 206, 208, emptyHint, 0, uiMuted());
     }
 
     display.fillRect(0, 290, DISP_W, 30, uiBg());
@@ -4253,18 +4246,18 @@ static void drawSensorsApp() {
     const CatMeta& m = kMeta[i];
     bool active = catLive[i];
     bool bound = (sensCatBind[i].proto != PROTO_NONE);
+    uint8_t catProto = bound ? sensCatBind[i].proto : getSensorCategoryPref(i + 1);
+    bool isBle = (catProto == PROTO_BLE);
     uint16_t iconFg = active ? ((i == 0) ? hrZoneFgColor(bleHR) : (darkTheme ? m.darkFg : m.lightFg)) : uiFg();
     uint16_t tileSubCol = darkTheme ? 0xB596 : 0x4208;
     display.fillRoundRect(tx, ty, 108, 92, 26, idleBg);
     display.drawRoundRect(tx, ty, 108, 92, 26, borderCol);
 
-    if (bound) {
-      bool isBle = (sensCatBind[i].proto == PROTO_BLE);
-      display.fillCircle(tx + 90, ty + 18, 4, active ? 0x07E0 : (isBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0)));
-    }
+    uint16_t dotCol = active ? 0x07E0 : (isBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0));
+    display.fillCircle(tx + 90, ty + 18, 4, dotCol);
     drawMaybeAnimatedSensorIcon(tx + (108 - 24) / 2, ty + 14, iconFg, m.ico, 24, 24);
     centeredLabel(tx, ty + 46, 108, active ? catVal[i] : m.title, 2, uiFg());
-    const char* sub = active ? m.unit : (bound ? (sensCatBind[i].proto == PROTO_BLE ? "BLE AWAIT" : "ANT+ AWAIT") : "TAP TO PAIR");
+    const char* sub = active ? m.unit : (bound ? (isBle ? "BLE AWAIT" : "ANT+ AWAIT") : (isBle ? "BLE MODE" : "ANT+ MODE"));
     centeredLabel(tx, ty + 68, 108, sub, 0, active ? tileSubCol : uiMuted());
   }
 
@@ -5916,15 +5909,18 @@ bool drawLifecycleScreen() {
     int bProto = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) ? (int)sensCatBind[sIdx].proto : 0;
     int hCnt = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) ? (int)sensHist[sIdx].count : 0;
     int uCnt = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && !bProto) ? collectUnifiedPeers(sensorsGuideSubpage, nullptr, 16) : 0;
+    int prefMask = (int)getSensorCategoryPref(1) | ((int)getSensorCategoryPref(2) << 2) |
+                   ((int)getSensorCategoryPref(3) << 4) | ((int)getSensorCategoryPref(4) << 6);
     bool animating = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && !bProto) && (sensScanPhase != SCAN_IDLE || bleIsWaiting());
-    unsigned long tick = animating ? (unsigned long)(millis() / 40) : (unsigned long)(millis() / 500);
-    char sbuf[168];
+    unsigned long tick = animating ? (unsigned long)(millis() / 350) : (unsigned long)(millis() / 500);
+    if (bleIsWaiting()) tick = (unsigned long)(millis() / 40);
+    char sbuf[176];
     int cadFlip = (sensorsGuideSubpage == 0 || sensorsGuideSubpage == 3) ? (int)cadenceAnimPhase() : 0;
-    snprintf(sbuf, sizeof(sbuf), "sens:%lu:%d:%d:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%s:%d:%d:%d:%d",
+    snprintf(sbuf, sizeof(sbuf), "sens:%lu:%d:%d:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%s:%d:%d:%d:%d:%d",
              tick, (int)bleHR, (int)bleCad, (int)(bleSpeed * 10), (int)blePower,
              bleSensorConnectedCount(), antConnectedCount(), (unsigned)uiRevision,
              (int)bleEnabled, (int)antEnabled, sensorsGuideSubpage, bProto,
-             (int)sensScanPhase, bleIsWaiting() ? bleResult : "", hCnt, uCnt + sensorsScroll, sensorSliderOffset, cadFlip);
+             (int)sensScanPhase, bleIsWaiting() ? bleResult : "", hCnt, uCnt + sensorsScroll, sensorSliderOffset, cadFlip, prefMask);
     state = sbuf;
   }
   else if((welcomeOpen || quickOpen) && homePage == HOME_WEATHER) {
@@ -7023,8 +7019,14 @@ static void quickTap(int x, int y) {
           }
           return;
         }
-        // Unbound discovery view: tap top header to go back to grid, or tap any device pill / circular icon button to pair
-        if (x >= 8 && x <= 232 && y >= 32 && y <= 78) {
+        // Unbound discovery view: tap right pill to toggle ANT+/BLE preference, left header to return, or device pill to pair
+        if (x >= 144 && x <= 232 && y >= 32 && y <= 78) {
+          uint8_t curPref = getSensorCategoryPref(sensorsGuideSubpage);
+          setSensorCategoryPref(sensorsGuideSubpage, (curPref == PROTO_ANT) ? PROTO_BLE : PROTO_ANT);
+          sensorsScroll = 0;
+          return;
+        }
+        if (x >= 8 && x < 144 && y >= 32 && y <= 78) {
           sensorsStopAutoScan();
           sensorsGuideSubpage = 0;
           sensorsScroll = 0;
@@ -7064,6 +7066,7 @@ static void quickTap(int x, int y) {
         sensorsGuideSubpage = picked;
         sensorsScroll = 0;
         if (sensCatBind[picked - 1].proto == PROTO_NONE) sensorsStartAutoScan(picked);
+        else if (sensCatBind[picked - 1].proto == PROTO_BLE) bleFastReconnectRequested = true;
         uiRevision++;
       }
       return;

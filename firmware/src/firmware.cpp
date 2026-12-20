@@ -179,6 +179,7 @@ struct Config {
   int calorieSex=0; // 0 unset, 1 male equation, 2 female equation
   bool massConfirmed=false;
   float targetDistanceKm= 0.0f;   // 0 = no target set
+  float altDynK         = 0.0f;   // Optional wind/dynamic pressure factor k (Pa / (m/s)^2); 0 = off
 };
 
 struct SensorFlags {
@@ -1016,7 +1017,17 @@ static bool beginBarometer(){
 }
 
 extern RideData ride;
+extern Config cfg;
 extern Qmi8658 imu;
+static inline float applyDynamicPressureCompensation(float measuredPa) {
+  if (cfg.altDynK == 0.0f || !isfinite(cfg.altDynK)) return measuredPa;
+  float spdKmh = isfinite(ride.speedKmh) ? max(0.0f, ride.speedKmh) : 0.0f;
+  float vMs = spdKmh * (1.0f / 3.6f);
+  float corrected = measuredPa + cfg.altDynK * vMs * vMs;
+  if (!isfinite(corrected) || corrected < 30000.0f || corrected > 125000.0f) return measuredPa;
+  return corrected;
+}
+
 float getSystemAltitude() {
   return ride.altM;
 }
@@ -1028,7 +1039,8 @@ bool calibrateAltitudeTo(float targetAltM) {
       int64_t ep = 0;
       bool epOk = isWallClockValid(ep);
       speedtracer::BaselineChangeInfo info;
-      if (!s_altRef.updateManualFromAltitude(targetAltM, lastPressurePa, ep, epOk, millis(), &info)) {
+      float effP = applyDynamicPressureCompensation(lastPressurePa);
+      if (!s_altRef.updateManualFromAltitude(targetAltM, effP, ep, epOk, millis(), &info)) {
         return false;
       }
       float pSea = s_altRef.seaLevelPa();
@@ -3346,6 +3358,7 @@ static void handleStatus() {
   doc["cadenceHW"]       = sensors.cadencePhysical;
   doc["speedHW"]         = sensors.speedPhysical;
   doc["targetDistKm"]    = cfg.targetDistanceKm;
+  doc["altDynK"]         = cfg.altDynK;
   String out; serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
@@ -3695,10 +3708,12 @@ static void handleConfig() {
   if (!doc["maxCadenceRpm"].isNull())   cfg.maxCadRpm        = doc["maxCadenceRpm"];
   if (!doc["vo2maxManual"].isNull())    cfg.vo2maxManual     = doc["vo2maxManual"];
   if (!doc["targetDistanceKm"].isNull()) cfg.targetDistanceKm = doc["targetDistanceKm"];
+  if (!doc["altDynK"].isNull())         cfg.altDynK          = doc["altDynK"];
   cfg.gearRatio=constrain(cfg.gearRatio,0.1f,10.0f);cfg.wheelCircumM=constrain(cfg.wheelCircumM,0.5f,3.0f);
   cfg.riderMassKg=constrain(cfg.riderMassKg,30.0f,200.0f);cfg.bikeMassKg=constrain(cfg.bikeMassKg,5.0f,35.0f);
   cfg.vpCda=constrain(cfg.vpCda,0.15f,0.80f);cfg.vpCrr=constrain(cfg.vpCrr,0.001f,0.050f);cfg.vpLoss=constrain(cfg.vpLoss,0.0f,0.25f);
   cfg.maxSpeedKmh=constrain(cfg.maxSpeedKmh,10.0f,150.0f);cfg.maxPowerW=constrain(cfg.maxPowerW,50.0f,2500.0f);
+  cfg.altDynK=constrain(cfg.altDynK,-5.0f,5.0f);
   applyVirtualPowerConfig();
   prefs.begin("cyclo", false);
   prefs.putFloat("age",cfg.ageYears);prefs.putFloat("restHR",cfg.restingHR);prefs.putFloat("maxHR",cfg.maximumHR);prefs.putInt("calSex",cfg.calorieSex);prefs.putBool("massSet",cfg.massConfirmed);
@@ -3714,6 +3729,7 @@ static void handleConfig() {
   prefs.putFloat("maxCad",     cfg.maxCadRpm);
   prefs.putFloat("vo2max",     cfg.vo2maxManual);
   prefs.putFloat("targetDist", cfg.targetDistanceKm);
+  prefs.putFloat("altDynK",    cfg.altDynK);
   prefs.putFloat("seaLevelPa", dynamicSeaLevelPa);
   prefs.end();
   server.send(200, "text/plain", "Config saved");
@@ -3934,6 +3950,7 @@ void setup() {
   cfg.maxCadRpm        = prefs.getFloat("maxCad", cfg.maxCadRpm);
   cfg.vo2maxManual     = prefs.getFloat("vo2max", cfg.vo2maxManual);
   cfg.targetDistanceKm = prefs.getFloat("targetDist", cfg.targetDistanceKm);
+  cfg.altDynK          = prefs.isKey("altDynK") ? constrain(prefs.getFloat("altDynK", 0.0f), -5.0f, 5.0f) : 0.0f;
   dynamicSeaLevelPa    = prefs.getFloat("seaLevelPa", 0.0f);
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
@@ -5356,6 +5373,7 @@ void loop() {
       baroFailStreak = 0;
       lastPressurePa = currentPressure;
       pressureSampleMs = millis();
+      float effectivePressure = applyDynamicPressureCompensation(currentPressure);
 
       // Freeze baseline while recording (rideStarted && !ridePaused); unfreeze otherwise
       if (rideStarted && !ridePaused) {
@@ -5387,7 +5405,7 @@ void loop() {
       // Single consolidated GPS altitude reference feed
       if (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500) {
         speedtracer::GpsBaselineSample gSamp;
-        gSamp.pressurePa = currentPressure;
+        gSamp.pressurePa = effectivePressure;
         gSamp.gpsAltM = (float)gps.altitude.meters();
         gSamp.satellites = (int)startSatellites();
         bool pvtFresh = geprcGps.lastPvt && (pressureSampleMs - geprcGps.lastPvt < 3000UL);
@@ -5408,7 +5426,7 @@ void loop() {
       }
 
       if (altCalibrated && dynamicSeaLevelPa >= 87000.0f) {
-        float rawBaroAlt = speedtracer::altitudeFromPressure(currentPressure, dynamicSeaLevelPa);
+        float rawBaroAlt = speedtracer::altitudeFromPressure(effectivePressure, dynamicSeaLevelPa);
         // Reject isolated spikes but reacquire after sustained displacement.
         static float candidate = NAN;
         static unsigned consistent = 0;
@@ -5431,7 +5449,7 @@ void loop() {
           if (s_rideElevSeaLevelPa < 87000.0f) {
             s_rideElevSeaLevelPa = dynamicSeaLevelPa;
           }
-          float rawElevAlt = speedtracer::altitudeFromPressure(currentPressure, s_rideElevSeaLevelPa);
+          float rawElevAlt = speedtracer::altitudeFromPressure(effectivePressure, s_rideElevSeaLevelPa);
           if (isfinite(rawElevAlt)) {
             s_rideElevTrackAltM = s_hasRideElevTrackAlt ? (0.80f * s_rideElevTrackAltM + 0.20f * rawElevAlt) : rawElevAlt;
             s_hasRideElevTrackAlt = true;

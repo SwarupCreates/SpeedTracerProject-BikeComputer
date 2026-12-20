@@ -740,33 +740,41 @@ public:
     int leadInLen = 0;
 
     if (WiFi.status() == WL_CONNECTED) {
-      char url[256];
-      snprintf(url, sizeof(url),
-               "https://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=false",
-               userLon, userLat, destLon, destLat);
-      Serial.printf("AsyncNavRouting: Fetching online lead-in: %s\n", url);
-      VerifiedClient verified;
-      HTTPClient http;
-      http.setTimeout(4000);
-      http.begin(verified, url);
-      http.setUserAgent("ESP32-CycleComputer/1.0");
-      http.addHeader("Accept", "application/json");
-      int code = http.GET();
-      if (code == HTTP_CODE_OK) {
-        String payload = http.getString();
-        int gPos = payload.indexOf("\"geometry\":\"");
-        if (gPos >= 0) {
-          int gEnd = payload.indexOf('\"', gPos + 12);
-          if (gEnd > gPos + 12) {
-            String poly = payload.substring(gPos + 12, gEnd);
-            leadInLen = decodePolyline(poly.c_str(), poly.length(), outPts, maxPts);
-            Serial.printf("AsyncNavRouting: Online lead-in decoded %d points\n", leadInLen);
-          }
+      const char* leadHosts[2] = {
+        "http://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=false",
+        "http://routing.openstreetmap.de/routed-bike/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=false"
+      };
+      for (int ep = 0; ep < 2 && leadInLen < 2; ep++) {
+        char url[256];
+        snprintf(url, sizeof(url), leadHosts[ep], userLon, userLat, destLon, destLat);
+        Serial.printf("AsyncNavRouting: Fetching online lead-in: %s\n", url);
+        WiFiClient plainClient;
+        HTTPClient http;
+        http.setTimeout(4000);
+        http.setReuse(false);
+        if (!http.begin(plainClient, url)) {
+          Serial.printf("AsyncNavRouting: Online lead-in begin failed (ep=%d)\n", ep);
+          continue;
         }
-      } else {
-        Serial.printf("AsyncNavRouting: Online lead-in HTTP failed (%d)\n", code);
+        http.setUserAgent("ESP32-CycleComputer/1.0");
+        http.addHeader("Accept", "application/json");
+        int code = http.GET();
+        if (code == HTTP_CODE_OK) {
+          String payload = http.getString();
+          int gPos = payload.indexOf("\"geometry\":\"");
+          if (gPos >= 0) {
+            int gEnd = payload.indexOf('\"', gPos + 12);
+            if (gEnd > gPos + 12) {
+              String poly = payload.substring(gPos + 12, gEnd);
+              leadInLen = decodePolyline(poly.c_str(), poly.length(), outPts, maxPts);
+              Serial.printf("AsyncNavRouting: Online lead-in decoded %d points\n", leadInLen);
+            }
+          }
+        } else {
+          Serial.printf("AsyncNavRouting: Online lead-in HTTP failed (%d) ep=%d\n", code, ep);
+        }
+        http.end();
       }
-      http.end();
     }
 
     if (leadInLen < 2) {
@@ -1448,35 +1456,57 @@ private:
     Serial.printf("AsyncNavRouting: HTTP GET route: (%.5f, %.5f) -> (%.5f, %.5f)\n",
                   m_originLat, m_originLon, m_destLat, m_destLon);
 
-    // DNS pre-check and fallback to Google / Cloudflare public DNS
-    IPAddress resolvedIP;
-    if (!WiFi.hostByName("router.project-osrm.org", resolvedIP)) {
-      Serial.println("AsyncNavRouting: DNS pre-check failed, configuring fallback DNS 8.8.8.8");
-      ensurePublicDns();
-      WiFi.hostByName("router.project-osrm.org", resolvedIP);
+    struct RouteEndpoint {
+      const char* host;
+      const char* fmt;
+    };
+    // Public OSRM servers dropped TLS 1.2 (fatal alert -30592 on ESP-IDF 4.4 mbedTLS 2.x),
+    // so query OSRM directly over HTTP with primary + cycling-profile fallback.
+    static const RouteEndpoint endpoints[2] = {
+      { "router.project-osrm.org", "http://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=true" },
+      { "routing.openstreetmap.de", "http://routing.openstreetmap.de/routed-bike/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=true" }
+    };
+
+    int httpCode = -1;
+    String payload;
+    for (int ep = 0; ep < 2; ep++) {
+      IPAddress resolvedIP;
+      if (!WiFi.hostByName(endpoints[ep].host, resolvedIP)) {
+        Serial.printf("AsyncNavRouting: DNS pre-check failed for %s, configuring fallback DNS 8.8.8.8\n", endpoints[ep].host);
+        ensurePublicDns();
+        WiFi.hostByName(endpoints[ep].host, resolvedIP);
+      }
+
+      char url[256];
+      snprintf(url, sizeof(url), endpoints[ep].fmt, m_originLon, m_originLat, m_destLon, m_destLat);
+      Serial.printf("AsyncNavRouting: Requesting URL (ep=%d): %s\n", ep, url);
+
+      WiFiClient plainClient;
+      HTTPClient http;
+      http.setTimeout(15000); // 15 seconds
+      http.setReuse(false);
+      if (!http.begin(plainClient, url)) {
+        httpCode = -1;
+        Serial.printf("AsyncNavRouting: HTTP begin failed (ep=%d)\n", ep);
+        continue;
+      }
+      http.setUserAgent("ESP32-CycleComputer/1.0");
+      http.addHeader("Accept", "application/json");
+      httpCode = http.GET();
+      Serial.printf("AsyncNavRouting: HTTP GET result code (ep=%d): %d\n", ep, httpCode);
+
+      if (httpCode == HTTP_CODE_OK) {
+        snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "3/3: Laying Route & TBT...");
+        uiRevision++;
+        payload = http.getString();
+        http.end();
+        break;
+      }
+      Serial.printf("AsyncNavRouting: ep=%d failed (%d: %s)\n", ep, httpCode, HTTPClient::errorToString(httpCode).c_str());
+      http.end();
     }
 
-    // Dynamic HTTP GET request for encoded polyline geometry and turn steps
-    char url[256];
-    snprintf(url, sizeof(url),
-             "https://router.project-osrm.org/route/v1/bicycling/%.6f,%.6f;%.6f,%.6f?overview=full&geometries=polyline&steps=true",
-             m_originLon, m_originLat, m_destLon, m_destLat);
-    Serial.printf("AsyncNavRouting: Requesting URL: %s\n", url);
-
-    VerifiedClient verified;
-    HTTPClient http;
-    http.setTimeout(15000); // 15 seconds
-    http.begin(verified, url);
-    http.setUserAgent("ESP32-CycleComputer/1.0");
-    http.addHeader("Accept", "application/json");
-    int httpCode = http.GET();
-    Serial.printf("AsyncNavRouting: HTTP GET result code: %d\n", httpCode);
-
     if (httpCode == HTTP_CODE_OK) {
-      snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "3/3: Laying Route & TBT...");
-      uiRevision++;
-
-      String payload = http.getString();
       int payloadLen = payload.length();
       Serial.printf("AsyncNavRouting: Received payload %d bytes\n", payloadLen);
 
@@ -1629,9 +1659,8 @@ private:
       m_isFetchingRoute = false;
       m_routeErrorExpiryMs = millis() + 4000;
       uiRevision++;
-      Serial.printf("AsyncNavRouting: HTTP error %d: %s\n", httpCode, http.errorToString(httpCode).c_str());
+      Serial.printf("AsyncNavRouting: HTTP error %d: %s\n", httpCode, HTTPClient::errorToString(httpCode).c_str());
     }
-    http.end();
   }
 
   static void formatInstruction(TurnInstruction& t, const char* type, const char* modifier, const char* street) {

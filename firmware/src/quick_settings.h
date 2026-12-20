@@ -143,6 +143,7 @@ struct SavedPlaceItem {
 static const int MAX_SAVED_PLACES = 32;
 static SavedPlaceItem s_savedPlaces[MAX_SAVED_PLACES];
 static int s_savedPlacesCount = 0;
+static bool s_savedPlacesLoaded = false;
 static int mapSavedView = 0; // 0=Map, 1=Saved Places List, 2=Confirm Navigate, 3=No Network Warning, 4=Wi-Fi Manual
 static int mapSavedScroll = 0;
 static int mapSavedSelectedIdx = -1;
@@ -3246,7 +3247,10 @@ static bool savePlaceToSd(const String& rawName, double lat, double lon, String&
   doc["savedEpoch"] = (long)time(nullptr);
   bool ok = (serializeJson(doc, f) > 0);
   f.close();
-  if (ok) outSavedName = finalName;
+  if (ok) {
+    outSavedName = finalName;
+    s_savedPlacesLoaded = false;
+  }
   return ok;
 }
 
@@ -3263,7 +3267,9 @@ static void drawMapSavePlaceScreen() {
 
 static void loadSavedPlacesList() {
   s_savedPlacesCount = 0;
-  if (!sdOk || !SD_MMC.exists("/saved_places")) return;
+  if (!sdOk) return;
+  s_savedPlacesLoaded = true;
+  if (!SD_MMC.exists("/saved_places")) return;
   File dir = SD_MMC.open("/saved_places", FILE_READ);
   if (!dir || !dir.isDirectory()) {
     if (dir) dir.close();
@@ -3597,7 +3603,31 @@ static void drawMapViewerApp() {
     }
   }
 
-  // 2. Destination Pin (Frame 402333: Red pin with blue center dot)
+  // 2. Saved Places Markers (small clipped circles on map surface)
+  if (hasViewportCenter) {
+    if (!s_savedPlacesLoaded && sdOk) {
+      loadSavedPlacesList();
+    }
+    if (s_savedPlacesCount > 0) {
+      uint16_t* fb = display.getBuffer();
+      uint16_t markerRim = darkTheme ? 0x1082 : 0x528A;
+      for (int i = 0; i < s_savedPlacesCount; i++) {
+        double pLat = s_savedPlaces[i].lat;
+        double pLon = s_savedPlaces[i].lon;
+        if (!isfinite(pLat) || !isfinite(pLon) || (pLat == 0.0 && pLon == 0.0)) continue;
+        if (mapHasDest && fabs(pLat - mapDestLat) < 0.0001 && fabs(pLon - mapDestLon) < 0.0001) continue;
+        float mx, my;
+        projectViewerPointF(pLat, pLon, mx, my, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);
+        if (mx < clipX1 - 7.0f || mx > clipX2 + 7.0f || my < clipY1 - 7.0f || my > clipY2 + 7.0f) continue;
+        mapFillCircleAA(fb, mx, my, 5.6f, markerRim, clipX1, clipY1, clipX2, clipY2);
+        mapFillCircleAA(fb, mx, my, 4.6f, 0xFFFF, clipX1, clipY1, clipX2, clipY2);
+        mapFillCircleAA(fb, mx, my, 3.4f, 0xFD20, clipX1, clipY1, clipX2, clipY2);
+        mapFillCircleAA(fb, mx, my, 1.1f, 0xFFFF, clipX1, clipY1, clipX2, clipY2);
+      }
+    }
+  }
+
+  // 2b. Destination Pin (Frame 402333: Red pin with blue center dot)
   if (mapHasDest) {
     int pinScreenX, pinScreenY;
     projectViewerPoint(mapDestLat, mapDestLon, pinScreenX, pinScreenY, centerLat, centerLon, cardCenterX, cardCenterY, scale, cosA, sinA, latRad);

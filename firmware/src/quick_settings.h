@@ -3989,13 +3989,15 @@ static void drawSensorDiscoveryHeader(int cat, const char* title, CustomIcon ico
     pBg = darkTheme ? 0x2104 : 0xE71C;
     pFg = uiMuted();
   }
-  display.fillRoundRect(146, 37, 80, 36, 18, pBg);
-  display.drawRoundRect(146, 37, 80, 36, 18, darkTheme ? borderCol : pFg);
-  drawCustomIcon(display, 154, 47, pFg,
+  display.fillRoundRect(144, 37, 82, 36, 18, pBg);
+  display.drawRoundRect(144, 37, 82, 36, 18, darkTheme ? borderCol : pFg);
+  drawCustomIcon(display, 150, 47, pFg,
                  isBle ? CustomIcon::bluetoothConnectedIcon : CustomIcon::antIconLarge, 16, 16);
-  label(174, 37 + (36 - cap1) / 2, isBle ? "BLE" : "ANT+", 1, pFg);
+  const char* pLbl = isBle ? "BLE" : "ANT+";
+  label(169, 37 + (36 - cap1) / 2, pLbl, 1, pFg);
   if (radioOn && ((millis() / 350UL) % 2 == 0)) {
-    display.fillCircle(216, 55, 3, pFg);
+    int dotX = min(211, 169 + textWidth(pLbl, 1) + 6);
+    display.fillCircle(dotX, 55, 3, pFg);
   }
 }
 

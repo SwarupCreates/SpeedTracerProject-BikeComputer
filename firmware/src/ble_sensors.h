@@ -473,8 +473,8 @@ static void startAntCoexistScan(){
  scan->setActiveScan(false);
  scan->setDuplicateFilter(false);
  scan->setMaxResults(0);
- scan->setInterval(40);
- scan->setWindow(12);
+ scan->setInterval(48); // 30 ms interval
+ scan->setWindow(40);   // 25 ms window (full-rate ANT+ per ant_espphy bench tuning)
  scan->start(0,false,false);
 }
 
@@ -975,6 +975,10 @@ static void bleWorker(void*){
    } else {
     // PROTO_ANT preferred: keep ANT+ discovery active continuously without BLE scan switching
     if (antEnabled && !wifiAntPause) {
+     if (curBleEn) {
+      auto adv = NimBLEDevice::getAdvertising();
+      if (adv && adv->isAdvertising()) adv->stop();
+     }
      if (sensScanPhase != SCAN_ANT) {
       sensScanPhase = SCAN_ANT;
       sensPhaseStartMs = millis();
@@ -1002,6 +1006,10 @@ static void bleWorker(void*){
    if (sensScanPhase != SCAN_IDLE) {
     sensScanPhase = SCAN_IDLE;
     antSetDiscoveryFilter(0);
+   }
+   if (curBleEn && !phoneConnected) {
+    auto adv = NimBLEDevice::getAdvertising();
+    if (adv && !adv->isAdvertising()) adv->start();
    }
    antRadioActive = true;
    if(antEnabled && !pendingCmd && !wifiAntPause){
@@ -1072,6 +1080,8 @@ static void bleBegin(){
    scanData.setName("SpeedTracer");
    scanData.setAppearance(0x0440); // Generic Cycling Computer
    pAdv->setScanResponseData(scanData);
+   pAdv->setMinInterval(160); // 100 ms (reduces BLE adv collisions with ANT+ coexist windows)
+   pAdv->setMaxInterval(320); // 200 ms
 
    if (bleEnabled) {
      pAdv->start();

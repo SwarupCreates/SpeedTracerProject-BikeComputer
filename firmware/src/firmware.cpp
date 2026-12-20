@@ -4306,12 +4306,22 @@ static void handleSerialTransfer() {
   if (line == "CMD:BLE_INFO") {
     if(!bleMutex)return;
     xSemaphoreTake(bleMutex,portMAX_DELAY);
-    Serial.printf("HRDBG bleEn=%d antEn=%d antReady=%d busy=%d status=%s found=%d\n",
-                  (int)bleEnabled,(int)antEnabled,(int)antReady,bleBusy,bleResult,bleFoundCount);
+    Serial.printf("HRDBG bleEn=%d antEn=%d antReady=%d busy=%d status=%s found=%d scan=%d adv=%d\n",
+                  (int)bleEnabled,(int)antEnabled,(int)antReady,bleBusy,bleResult,bleFoundCount,
+                  (int)(NimBLEDevice::getScan()?NimBLEDevice::getScan()->isScanning():0),
+                  (int)(NimBLEDevice::getAdvertising()?NimBLEDevice::getAdvertising()->isAdvertising():0));
     for(int k=0;k<4;k++)if(sensCatBind[k].proto!=PROTO_NONE)Serial.printf("HRDBG bind[%d]=proto:%d name:%s antId:%u\n",k,(int)sensCatBind[k].proto,sensCatBind[k].name,(unsigned)sensCatBind[k].antDevNum);
     for(int j=0;j<bleFoundCount;j++)Serial.printf("HRDBG app=%d profile=%d\n",bleApp(bleFound[j]),bleFound[j].profiles);
     for(auto& s:bleSlots)if(s.peer.address[0])Serial.printf("HRDBG saved=%d link=%d pkts=%lu bpm=%d %s\n",bleApp(s.peer),s.connected,(unsigned long)s.hrPkts,s.connected&&bleFresh(s.hrMs)?s.hr:0,s.status);
     xSemaphoreGive(bleMutex);return;
+  }
+  if (line == "CMD:ANT_DBG") {
+    Serial.printf("ANTDBG %s scan=%d adv=%d antChOpen=%d\n",
+                  antGetDebugSummary().c_str(),
+                  (int)(NimBLEDevice::getScan()?NimBLEDevice::getScan()->isScanning():0),
+                  (int)(NimBLEDevice::getAdvertising()?NimBLEDevice::getAdvertising()->isAdvertising():0),
+                  (int)sensScanCat);
+    return;
   }
   if (line == "CMD:SYS_INFO") {
     Serial.printf("WIFI_LINK:%d TEST:%d RSSI:%d\n", WiFi.status()==WL_CONNECTED,

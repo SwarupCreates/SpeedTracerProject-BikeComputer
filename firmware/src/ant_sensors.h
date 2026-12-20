@@ -67,3 +67,4 @@ bool antGetBoundTarget(int cat /* 1..4 */, AntBoundTarget* out);
 int  antGetDiscovered(int cat /* 1..4 */, AntDiscoveredPeer* out, int maxOut);
 int  antConnectedCount();
 String antGetResetTraceSummary(bool watchdog);
+String antGetDebugSummary();

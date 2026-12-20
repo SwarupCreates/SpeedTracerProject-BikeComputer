@@ -369,7 +369,7 @@ void antSensorsUpdate() {
             recordDiscoveredAnt(devNum, rawType, transType, raw.rssi);
         }
         uint32_t nowMs = millis();
-        if (s_scanReopenNeeded || (nowMs - s_scanLastReopenMs >= 650UL)) {
+        if (s_scanReopenNeeded || (nowMs - s_scanLastReopenMs >= 2500UL)) {
             openDiscoveryChannel();
         }
     }
@@ -522,4 +522,19 @@ String antGetResetTraceSummary(bool watchdog) {
     if (trace) trace.close();
     ant_espphy_trace_reset();
     return out;
+}
+
+String antGetDebugSummary() {
+    const ant_espphy_t* p = &s_antNode.phy;
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "ready=%d en=%d disc=%d mode=%d rxOn=%d tap=%d csOff=0x%x minevt=%u winLen=%lu winHooks=%lu llEnd=%lu llMin=%lu aborts=%lu rxIsr=%lu rxHook=%lu empty=%lu frames=%lu match=%lu offDrop=%lu tapH=%lu tapT=%lu pages=%lu",
+             (int)antReady, (int)antEnabled, (int)s_discoveryCat, (int)p->mode, (int)p->rx_on, (int)p->tap_on,
+             (unsigned)p->cs_off, (unsigned)p->win_minevt, (unsigned long)p->win_len_us,
+             (unsigned long)p->win_hook_calls, (unsigned long)p->win_ll_ended, (unsigned long)p->win_ll_min_us,
+             (unsigned long)p->aborts, (unsigned long)p->scan_rx_isr_calls, (unsigned long)p->rx_hook_calls,
+             (unsigned long)p->rx_hook_empty, (unsigned long)p->rx_frames, (unsigned long)p->rx_matched,
+             (unsigned long)p->rx_off_dropped, (unsigned long)p->tap_head, (unsigned long)p->tap_tail,
+             (unsigned long)s_antNode.pages);
+    return String(buf);
 }

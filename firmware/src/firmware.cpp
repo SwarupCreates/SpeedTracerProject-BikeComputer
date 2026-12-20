@@ -62,6 +62,7 @@ static float s_rideElevTrackAltM = 0.0f;
 static bool  s_hasRideElevTrackAlt = false;
 static uint32_t pressureSampleMs = 0;
 static float lastPressurePa = 0.0f;
+static float lastBaroTempC = NAN;
 static float lastBaroAltM = 0.0f;
 static bool  hasLastBaroAlt = false;
 
@@ -3359,6 +3360,8 @@ static void handleStatus() {
   doc["speedHW"]         = sensors.speedPhysical;
   doc["targetDistKm"]    = cfg.targetDistanceKm;
   doc["altDynK"]         = cfg.altDynK;
+  if (isBaroAvailable && isfinite(lastBaroTempC)) doc["baroTempC"] = lastBaroTempC;
+  else doc["baroTempC"] = nullptr;
   String out; serializeJson(doc, out);
   server.send(200, "application/json", out);
 }
@@ -3713,7 +3716,7 @@ static void handleConfig() {
   cfg.riderMassKg=constrain(cfg.riderMassKg,30.0f,200.0f);cfg.bikeMassKg=constrain(cfg.bikeMassKg,5.0f,35.0f);
   cfg.vpCda=constrain(cfg.vpCda,0.15f,0.80f);cfg.vpCrr=constrain(cfg.vpCrr,0.001f,0.050f);cfg.vpLoss=constrain(cfg.vpLoss,0.0f,0.25f);
   cfg.maxSpeedKmh=constrain(cfg.maxSpeedKmh,10.0f,150.0f);cfg.maxPowerW=constrain(cfg.maxPowerW,50.0f,2500.0f);
-  cfg.altDynK=constrain(cfg.altDynK,-5.0f,5.0f);
+  cfg.altDynK=constrain(cfg.altDynK,0.0f,2.0f);
   applyVirtualPowerConfig();
   prefs.begin("cyclo", false);
   prefs.putFloat("age",cfg.ageYears);prefs.putFloat("restHR",cfg.restingHR);prefs.putFloat("maxHR",cfg.maximumHR);prefs.putInt("calSex",cfg.calorieSex);prefs.putBool("massSet",cfg.massConfirmed);
@@ -3950,7 +3953,7 @@ void setup() {
   cfg.maxCadRpm        = prefs.getFloat("maxCad", cfg.maxCadRpm);
   cfg.vo2maxManual     = prefs.getFloat("vo2max", cfg.vo2maxManual);
   cfg.targetDistanceKm = prefs.getFloat("targetDist", cfg.targetDistanceKm);
-  cfg.altDynK          = prefs.isKey("altDynK") ? constrain(prefs.getFloat("altDynK", 0.0f), -5.0f, 5.0f) : 0.0f;
+  cfg.altDynK          = prefs.isKey("altDynK") ? constrain(prefs.getFloat("altDynK", 0.0f), 0.0f, 2.0f) : 0.0f;
   dynamicSeaLevelPa    = prefs.getFloat("seaLevelPa", 0.0f);
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
@@ -4362,7 +4365,8 @@ static void handleSerialTransfer() {
                         ? (float)gps.altitude.meters() : NAN;
     bool pvtFresh = geprcGps.lastPvt && (nowMs - geprcGps.lastPvt < 3000UL);
     float vAccOut = (pvtFresh && isfinite(geprcGps.vAccM) && geprcGps.vAccM < 500.0f) ? geprcGps.vAccM : NAN;
-    Serial.printf("ALT_STATUS pressure=%.1f baseline=%.1f source=%s age_s=%ld stale=%d frozen=%d gps_alt=%.2f vAcc=%.2f sats=%u ride_alt=%.2f\n",
+    float baroTempOut = (isBaroAvailable && isfinite(lastBaroTempC)) ? lastBaroTempC : NAN;
+    Serial.printf("ALT_STATUS pressure=%.1f baseline=%.1f source=%s age_s=%ld stale=%d frozen=%d gps_alt=%.2f vAcc=%.2f sats=%u ride_alt=%.2f baro_temp_c=%.2f\n",
                   lastPressurePa,
                   s_altRef.seaLevelPa(),
                   speedtracer::baselineSourceName(s_altRef.source()),
@@ -4372,7 +4376,8 @@ static void handleSerialTransfer() {
                   gpsAltOut,
                   vAccOut,
                   startSatellites(),
-                  ride.altM);
+                  ride.altM,
+                  baroTempOut);
     return;
   }
   if (line == "CMD:SEA_LEVEL_PA" || line == "SEA_LEVEL_PA") {
@@ -5354,17 +5359,24 @@ void loop() {
   if(isBaroAvailable && millis()-sensorMs > baroInterval){
     sensorMs=millis();
     float currentPressure = 0.0f;
+    float currentTempC = NAN;
     bool readSuccess = false;
 
     if (isBmp581) {
       bmp5_sensor_data bData = {0, 0};
       if (bmp581.getSensorData(&bData) == BMP5_OK && isfinite(bData.pressure) && bData.pressure >= 30000.0f && bData.pressure <= 125000.0f) {
         currentPressure = bData.pressure;
+        if (isfinite(bData.temperature) && bData.temperature >= -45.0f && bData.temperature <= 95.0f) {
+          currentTempC = bData.temperature;
+        }
         readSuccess = true;
       }
     } else {
       if(bmp.performReading() && isfinite(bmp.pressure) && bmp.pressure >= 30000.0f && bmp.pressure <= 125000.0f){
         currentPressure = bmp.pressure;
+        if (isfinite(bmp.temperature) && bmp.temperature >= -45.0f && bmp.temperature <= 95.0f) {
+          currentTempC = (float)bmp.temperature;
+        }
         readSuccess = true;
       }
     }
@@ -5372,6 +5384,7 @@ void loop() {
     if(readSuccess){
       baroFailStreak = 0;
       lastPressurePa = currentPressure;
+      lastBaroTempC = currentTempC;
       pressureSampleMs = millis();
       float effectivePressure = applyDynamicPressureCompensation(currentPressure);
 

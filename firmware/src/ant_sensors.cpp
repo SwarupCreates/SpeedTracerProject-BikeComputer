@@ -374,18 +374,18 @@ void antSensorsUpdate() {
         }
     }
 
-    // Timeout stale readings after 4 seconds (or immediately if category is unbound/disabled)
+    // Timeout stale readings after 7.5 seconds (survives transient BLE coexist pauses cleanly)
     uint32_t now = millis();
-    if (!antEnabled || !s_antBind[ANT_CAT_HRM].enabled || (antHRMs && (now - antHRMs > 4000))) {
+    if (!antEnabled || !s_antBind[ANT_CAT_HRM].enabled || (antHRMs && (now - antHRMs > 7500))) {
         antHR = 0; antHRMs = 0; antHrmRssi = 0; s_hrmBeatInit = false;
     }
-    if (!antEnabled || !s_antBind[ANT_CAT_SPD].enabled || (antSpeedMs && (now - antSpeedMs > 4000))) {
+    if (!antEnabled || !s_antBind[ANT_CAT_SPD].enabled || (antSpeedMs && (now - antSpeedMs > 7500))) {
         antSpeed = 0.0f; antSpeedMs = 0; antSpdRssi = 0; s_spdInit = false;
     }
-    if (!antEnabled || !s_antBind[ANT_CAT_CAD].enabled || (antCadMs && (now - antCadMs > 4000))) {
+    if (!antEnabled || !s_antBind[ANT_CAT_CAD].enabled || (antCadMs && (now - antCadMs > 7500))) {
         antCad = 0; antCadMs = 0; antCadRssi = 0; s_cadInit = false;
     }
-    if (!antEnabled || !s_antBind[ANT_CAT_PWR].enabled || (antPowerMs && (now - antPowerMs > 4000))) {
+    if (!antEnabled || !s_antBind[ANT_CAT_PWR].enabled || (antPowerMs && (now - antPowerMs > 7500))) {
         antPower = 0; antPowerMs = 0; antPowerRssi = 0;
     }
 }

@@ -50,7 +50,7 @@ static void archiveWriteCsvSample() {
   samplesFile.print(',');
   if (speedAvailable()) samplesFile.print(ride.speedKmh, 2);
   samplesFile.print(',');
-  if (!isFootSport() && blePowerReady && blePower >= 0) samplesFile.print(ride.powerW);
+  if (!isFootSport() && (blePowerReady || virtualPowerActive)) samplesFile.print(ride.powerW);
   samplesFile.print(',');
   if (cadenceAvailableForRecord()) {
     samplesFile.print(isFootSport() ? ride.stepCadenceSpm : ride.cadenceRpm);

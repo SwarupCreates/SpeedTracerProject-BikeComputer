@@ -435,11 +435,20 @@ static void getLockMetric3Display(uint8_t m, String& outLbl, String& outVal, uin
       outLbl = isFootSport() ? "AVG PACE (MIN/KM)" : "AVG SPEED (KM/H)";
       outVal = (ride.elapsedSec > 0) ? (isFootSport() ? paceText(ride.avgSpeedKmh) : String(ride.avgSpeedKmh, 1)) : "--";
       break;
-    case LOCK_M3_HR:
+    case LOCK_M3_HR: {
       outLbl = "HEART RATE (BPM)";
-      outVal = (bleHRReady && bleHR > 0) ? String(bleHR) : "--";
-      outCol = (bleHRReady && bleHR > 0) ? 0xF800 : uiMuted();
+      bool hrOk = (bleHRReady && bleHR > 0);
+      if (hrOk) {
+        int z = calcHrZone(bleHR);
+        const HrZoneColors &zc = HR_ZONE_PALETTES[z - 1];
+        outVal = String(bleHR);
+        outCol = darkTheme ? zc.textDark : zc.textLight;
+      } else {
+        outVal = "--";
+        outCol = uiMuted();
+      }
       break;
+    }
     case LOCK_M3_ELEV:
       outLbl = "ELEVATION";
       outVal = altitudeAvailable() ? (String((int)lroundf(ride.altM)) + " M") : "--";

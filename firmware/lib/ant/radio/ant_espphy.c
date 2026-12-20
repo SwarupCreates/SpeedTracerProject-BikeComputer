@@ -516,16 +516,7 @@ static uint32_t IRAM_ATTR hook_scan_sched(uint32_t scan_id, uint32_t ts, uint32_
     uint32_t r = s_orig_scan_sched(scan_id, ts, resched);
     ant_espphy_t *d = s_dev;
     if (d && d->coexist && d->mode == ANT_ESPPHY_MODE_RX) {
-        coexist_find_cs(d);         /* the scan's slot, not slot 0 */
-        if (!d->cs_off) return r;
-        cs_program_rx(d);           /* format / sync / freq / hop / rxmaxbuf */
-        cs_set_rate_1m(d);
-        {
-            uint8_t *cs = cs_base(d);
-            if (d->cs_fmt_override) cs[CS_CNTL] = d->cs_fmt_override;
-            for (unsigned i = 0; i < d->cs_ovr_n && i < 4; i++) cs[d->cs_ovr[i].off] = d->cs_ovr[i].val;
-        }
-        d->sched_hook_calls++;
+        coexist_find_cs(d);         /* record scan's CS; hook_scan_evt_start patches if MINEVTIME is safe */
     }
     return r;
 }
@@ -632,28 +623,41 @@ static uint32_t IRAM_ATTR hook_scan_evt_start(uint32_t evt)
     if (d && d->coexist && d->mode == ANT_ESPPHY_MODE_RX) {
         coexist_find_cs(d);
         if (d->cs_off) {
+            uint8_t *cs = em_ptr(d->cs_off);
+            uint16_t minevt = (uint16_t)(cs[CS_MINEVTIME] | (cs[CS_MINEVTIME + 1] << 8));
+            d->win_minevt = minevt;
+            /* Never switch a squeezed window (<= 6 half-slots = 1.875ms) into never-ending TEST_RX:
+             * the next BLE activity arrives before our 1ms timer can abort it, spinning the LL ISR (INT_WDT). */
+            if (minevt <= 6) {
+                if (d->cs_have_saved) {
+                    cs[CS_CNTL]                 = d->cs_saved[CS_CNTL];
+                    cs[CS_THRCNTL_RATECNTL]     = d->cs_saved[CS_THRCNTL_RATECNTL];
+                    cs[CS_THRCNTL_RATECNTL + 1] = d->cs_saved[CS_THRCNTL_RATECNTL + 1];
+                    memcpy(cs + CS_SYNC, d->cs_saved + CS_SYNC, 4);
+                    cs[CS_HOPCTRL]              = d->cs_saved[CS_HOPCTRL];
+                    cs[CS_HOPCTRL + 1]          = d->cs_saved[CS_HOPCTRL + 1];
+                    cs[CS_RXMAXBUF]             = d->cs_saved[CS_RXMAXBUF];
+                }
+                if (d->win_crc_off) { RWBLECNTL &= ~RWBLECNTL_CRC_OFF; d->win_crc_off = false; }
+                d->win_active = false;
+                return r;
+            }
             cs_program_rx(d);
             if (!d->patch_mask || (d->patch_mask & 4)) cs_set_rate_1m(d);
-            uint8_t *cs = cs_base(d);
             if (d->cs_fmt_override) cs[CS_CNTL] = d->cs_fmt_override;
             for (unsigned i = 0; i < d->cs_ovr_n && i < 4; i++) cs[d->cs_ovr[i].off] = d->cs_ovr[i].val;
             if (!d->win_keep_crc) {
                 RWBLECNTL |= RWBLECNTL_CRC_OFF;
                 d->win_crc_off = true;
             }
-            /* How long this window is allowed to run. A receiver-test event
-             * never ends on its own, and the scheduler places the next
-             * activity (advertising, a connection event) right after the
-             * window's programmed end - abort later than that and the LL
-             * spins in its ISR (interrupt watchdog). So the abort goes a
-             * little BEFORE the window's own length, read from MINEVTIME
-             * (units of 312.5 us on this core: a 16-slot / 10 ms window reads
-             * 25). The 8-ms-good / 20-ms-bad finding of 2026-09-02 fits. */
-            d->win_minevt = (uint16_t)(cs[CS_MINEVTIME] | (cs[CS_MINEVTIME + 1] << 8));
-            d->win_len_us = coexist_win_len_us(d, d->win_minevt);
+            d->win_len_us = coexist_win_len_us(d, minevt);
+            uint32_t max_safe_us = (uint32_t)minevt * 312u;
+            if (max_safe_us > 1200u && d->win_len_us > max_safe_us - 900u) {
+                d->win_len_us = max_safe_us - 900u;
+            }
             d->win_start_us = (uint32_t)esp_timer_get_time();
             d->win_active = true;
-            trace(TR_WIN_START, 0, d->win_minevt);
+            trace(TR_WIN_START, 0, minevt);
             /* Arm the abort NOW rather than from the timer. The trace of
              * 2026-09-02 showed the window survives an abort request until
              * the core's own end (~27 ms), a received packet, or the next

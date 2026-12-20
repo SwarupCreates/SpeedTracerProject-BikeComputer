@@ -55,7 +55,7 @@ static volatile int sensScanCat=0; // 0=off, 1..4=active Sensors category page
 static volatile AutoScanPhase sensScanPhase=SCAN_IDLE;
 static uint32_t sensPhaseStartMs=0;
 static constexpr uint32_t SENS_SCAN_WINDOW_MS=6000UL;
-static bool bleFresh(uint32_t ms){return ms && millis()-ms<10000;}
+static bool bleFresh(uint32_t ms){return ms && millis()-ms<8000UL;}
 static bool bleIsWaiting(){return bleUserWait || bleCommand==1 || bleCommand==2;}
 
 // Phone connection & Current Time Service (CTS) state
@@ -320,7 +320,7 @@ static bool bleConnect(int i,bool interactive=false,int targetCat=0){
  if(!cl){bleProgress(s,"No BLE client",interactive);return false;}
  cl->setConnectTimeout(interactive?12000:4000);
  cl->setConnectRetries(0);
- cl->setConnectionParams(24,40,0,500);
+ cl->setConnectionParams(24,48,0,600);
  // The standard 23-byte ATT MTU is sufficient for heart rate measurements.
  if(!cl->connect(NimBLEAddress(std::string(s.peer.address),s.peer.type),true,false,!bleApp(s.peer))){
   bleProgress(s,"Link failed",interactive);return false;
@@ -603,7 +603,9 @@ static void unpairSensorCategory(int cat) {
 
 static void bleWorker(void*){
  uint32_t retry=millis();
+ uint32_t lastCtsTryMs=0;
  bool firstBootRetry=true;
+ bool droppedFastRetry=false;
  bool prevBleEn=bleEnabled;
  for(;;){
   bool curBleEn=bleEnabled;
@@ -727,8 +729,9 @@ static void bleWorker(void*){
     if(antReady) { stopAnyBleScan(); antSensorsStop(); }
     antRadioActive = false;
   }
-  // CTS Time Sync Handshake with connected phone (keep ANT+ stopped while BLE scan is paused)
-  if(curBleEn && ctsSyncPending && phoneConnected && phoneClient){
+  // CTS Time Sync Handshake with connected phone (keep ANT+ paused only during the active GATT read)
+  if(curBleEn && ctsSyncPending && phoneConnected && phoneClient && (millis()-lastCtsTryMs >= 2000UL)){
+    lastCtsTryMs=millis();
     stopAnyBleScan();
     if(antReady){antDesiredOn=true;antSensorsStop();}
     bool success=false;
@@ -755,17 +758,16 @@ static void bleWorker(void*){
       if(ctsSyncAttempts>=8){
         ctsSyncPending=false;
         Serial.println("CTS: Sync attempts exhausted; will retry on next reconnect or auth");
-      }else{
-        vTaskDelay(pdMS_TO_TICKS(1500));
       }
     }
   }
 
-  // Clear stale data immediately on link loss, and reconnect saved bound BLE sensors periodically.
-  for(auto&s:bleSlots)if(s.connected&&(!s.client||!s.client->isConnected())){xSemaphoreTake(bleMutex,portMAX_DELAY);s.connected=false;s.hrMs=s.cadMs=s.speedMs=s.powerMs=0;snprintf(s.status,sizeof(s.status),"Disconnected; retrying");xSemaphoreGive(bleMutex);}
+  // Track unexpected link drops for immediate reconnect while preserving short grace-hold timestamps
+  for(auto&s:bleSlots)if(s.connected&&(!s.client||!s.client->isConnected())){xSemaphoreTake(bleMutex,portMAX_DELAY);s.connected=false;snprintf(s.status,sizeof(s.status),"Reconnecting...");xSemaphoreGive(bleMutex);if(curBleEn)droppedFastRetry=true;}
   if(curBleEn && !cmd && !bleCommand && !sensScanCat &&
-     ((firstBootRetry && millis() >= 2000UL) || (millis()-retry>(rideStarted ? 15000UL : 20000UL)))){
+     ((firstBootRetry && millis() >= 2000UL) || droppedFastRetry || (millis()-retry>(rideStarted ? 15000UL : 20000UL)))){
    firstBootRetry=false;
+   droppedFastRetry=false;
    retry=millis();
    bool needRetry=false;
    for(int i=0;i<4;i++){
@@ -879,7 +881,8 @@ static void bleWorker(void*){
      antSetDiscoveryFilter(0);
      sensScanPhase = curBleEn ? SCAN_BLE : SCAN_ANT;
     } else {
-     sensScanPhase = curBleEn ? SCAN_BLE : SCAN_ANT;
+     // Prioritize ANT+ first whenever available before scanning BLE
+     sensScanPhase = antEnabled ? SCAN_ANT : SCAN_BLE;
     }
     sensPhaseStartMs = nowMs;
     uiRevision++;
@@ -909,11 +912,13 @@ static void bleWorker(void*){
     scan->setScanCallbacks(nullptr, false);
     scan->clearResults();
     pruneStaleBleFound();
-    // Advance cleanly on completion so the next tick transitions to SCAN_ANT immediately.
+    vTaskDelay(pdMS_TO_TICKS(40));
+    // Advance cleanly on completion so the next tick transitions back to SCAN_ANT immediately.
     sensPhaseStartMs = millis() - SENS_SCAN_WINDOW_MS;
-   } else if (sensScanPhase == SCAN_ANT && antEnabled && !wifiAntPause && !ctsSyncPending) {
+   } else if (sensScanPhase == SCAN_ANT && antEnabled && !wifiAntPause) {
     antRadioActive = true;
-    if (antDesiredOn && !antReady) antSensorsBegin();
+    antDesiredOn = true;
+    if (!antReady) antSensorsBegin();
     if (antReady) {
      antSetDiscoveryFilter(scanCat);
      startAntCoexistScan();
@@ -1127,10 +1132,16 @@ static void sampleSensorHistory() {
  }
 }
 
-static const BleSlot* findBoundBleSlotLocked(int catIdx) {
+static const BleSlot* findBoundBleSlotLocked(int catIdx, uint32_t graceDisconnectMs=0) {
  if (catIdx < 0 || catIdx >= 4 || sensCatBind[catIdx].proto != PROTO_BLE) return nullptr;
+ uint32_t now = millis();
  for (const auto& s : bleSlots) {
-  if (s.connected && !strcmp(s.peer.address, sensCatBind[catIdx].addr)) return &s;
+  if (strcmp(s.peer.address, sensCatBind[catIdx].addr)) continue;
+  if (s.connected) return &s;
+  if (graceDisconnectMs > 0) {
+   uint32_t lastMs = (catIdx == 0) ? s.hrMs : ((catIdx == 1) ? s.speedMs : ((catIdx == 2) ? s.cadMs : s.powerMs));
+   if (lastMs && (now - lastMs < graceDisconnectMs)) return &s;
+  }
  }
  return nullptr;
 }
@@ -1146,28 +1157,28 @@ static void bleReadings(){
   bleCircum=cfg.wheelCircumM;
   antWheelCircumMm=(uint32_t)lroundf(cfg.wheelCircumM*1000.0f);
 
-  if (auto s = findBoundBleSlotLocked(0)) {
-   if (bleFresh(s->hrMs) && s->hr > 0) {
+  if (auto s = findBoundBleSlotLocked(0, 4000UL)) {
+   if ((s->connected ? bleFresh(s->hrMs) : (s->hrMs && millis() - s->hrMs < 4000UL)) && s->hr > 0) {
     bleHR=s->hr;bleHRReady=true;bleHrFromBle=true;
     bleSlotHR=s->hr;bleSlotHrReady=true;
     bleHrmLastBeatMs=s->lastBeatMs;bleHrmPkts=s->hrPkts;bleHrmRrMs=s->rrMs;
     snprintf(bleHrmDevName,sizeof(bleHrmDevName),"%s",s->peer.name[0]?s->peer.name:"BLE HRM");
    }
   }
-  if (auto s = findBoundBleSlotLocked(1)) {
-   if (bleFresh(s->speedMs)) {
+  if (auto s = findBoundBleSlotLocked(1, 5000UL)) {
+   if (s->connected ? bleFresh(s->speedMs) : (s->speedMs && millis() - s->speedMs < 5000UL)) {
     wheelSource=1+(s-bleSlots);wheelTurns=s->validTurns;
     bleSpeed=s->speed;bleSpeedReady=true;
     bleSlotSpeed=s->speed;bleSlotSpeedReady=true;
    }
   }
-  if (auto s = findBoundBleSlotLocked(2)) {
-   if (bleFresh(s->cadMs)) {
+  if (auto s = findBoundBleSlotLocked(2, 5000UL)) {
+   if (s->connected ? bleFresh(s->cadMs) : (s->cadMs && millis() - s->cadMs < 5000UL)) {
     bleCad=s->cad;bleCadReady=true;bleSlotCad=s->cad;bleSlotCadReady=true;
    }
   }
-  if (auto s = findBoundBleSlotLocked(3)) {
-   if (bleFresh(s->powerMs)) {
+  if (auto s = findBoundBleSlotLocked(3, 5000UL)) {
+   if (s->connected ? bleFresh(s->powerMs) : (s->powerMs && millis() - s->powerMs < 5000UL)) {
     blePower=s->power;blePowerReady=true;bleSlotPower=s->power;bleSlotPowerReady=true;
    }
   }
@@ -1176,22 +1187,22 @@ static void bleReadings(){
   antWheelCircumMm=(uint32_t)lroundf(cfg.wheelCircumM*1000.0f);
  }
  antSensorsUpdate();
- if (sensCatBind[0].proto == PROTO_ANT && antEnabled && antReady && antHRMs && (millis() - antHRMs < 5000) && antHR > 0) {
+ if (sensCatBind[0].proto == PROTO_ANT && antEnabled && antReady && antHRMs && (millis() - antHRMs < 7500) && antHR > 0) {
   bleHR = antHR;
   bleHRReady = true;
   bleHrFromAnt = true;
   bleHrFromBle = false;
  }
- if (sensCatBind[1].proto == PROTO_ANT && antEnabled && antReady && antSpeedMs && (millis() - antSpeedMs < 5000)) {
+ if (sensCatBind[1].proto == PROTO_ANT && antEnabled && antReady && antSpeedMs && (millis() - antSpeedMs < 7500)) {
   wheelSource = 0x10000UL + antSpdDevId; wheelTurns = antWheelTurns;
   bleSpeed = antSpeed;
   bleSpeedReady = true;
  }
- if (sensCatBind[2].proto == PROTO_ANT && antEnabled && antReady && antCadMs && (millis() - antCadMs < 5000)) {
+ if (sensCatBind[2].proto == PROTO_ANT && antEnabled && antReady && antCadMs && (millis() - antCadMs < 7500)) {
   bleCad = antCad;
   bleCadReady = true;
  }
- if (sensCatBind[3].proto == PROTO_ANT && antEnabled && antReady && antPowerMs && (millis() - antPowerMs < 5000)) {
+ if (sensCatBind[3].proto == PROTO_ANT && antEnabled && antReady && antPowerMs && (millis() - antPowerMs < 7500)) {
   blePower = antPower;
   blePowerReady = true;
  }

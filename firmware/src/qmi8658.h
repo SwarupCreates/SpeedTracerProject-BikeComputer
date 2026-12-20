@@ -90,6 +90,9 @@ public:
   float getPaceMinPerKm() const { return walkingPaceMinKm; }
 
   bool inStandby = false;
+  uint8_t i2cFailStreak = 0;
+  uint8_t zeroStreak = 0;
+  bool isInitialized() const { return ready; }
   bool isReady() const { return ready && !inStandby; }
 
   void setStandby(bool standby) {
@@ -98,7 +101,14 @@ public:
     if (standby) {
       writeRegister(0x08, 0x00); // CTRL7: Power down Accel & Gyro
     } else {
-      writeRegister(0x08, 0x03); // CTRL7: Enable Accel & Gyro
+      if (!writeRegister(0x08, 0x03)) {
+        // I2C wakeup failed; force clean soft-reset re-init in periodic probe
+        ready = false;
+        inStandby = false;
+        return;
+      }
+      i2cFailStreak = 0;
+      zeroStreak = 0;
       lastUpdateMs = millis();
     }
   }
@@ -106,6 +116,9 @@ public:
   bool begin(uint8_t i2cAddr = 0x6B) {
     addr = i2cAddr;
     ready = false;
+    inStandby = false;
+    i2cFailStreak = 0;
+    zeroStreak = 0;
 
     // 1. Probe WHO_AM_I register (0x00, expected 0x05)
     uint8_t whoAmI = 0;
@@ -274,7 +287,7 @@ public:
   float getRollOffset() const { return rollOffset; }
 
   // Update loop: call at ~50-60 Hz from main loop
-  void update(float currentSpeedMps = 0.0f, bool speedValid = false, bool isRun = false) {
+  void update(float currentSpeedMps = 0.0f, bool speedValid = false, bool isRun = false, bool countSteps = true) {
     if (!ready || inStandby) return;
 
     uint32_t now = millis();
@@ -286,16 +299,38 @@ public:
 
     // Burst read 12 bytes of sensor data starting at 0x35 (AX_L)
     uint8_t buf[12];
-    if (!readRegisters(0x35, buf, 12)) return;
+    if (!readRegisters(0x35, buf, 12)) {
+      if (++i2cFailStreak >= 10) {
+        ready = false; // Trigger soft-reset re-init in periodic sensor probe
+      }
+      return;
+    }
+    i2cFailStreak = 0;
+
+    int16_t tstAx = (int16_t)(buf[0]  | (buf[1]  << 8));
+    int16_t tstAy = (int16_t)(buf[2]  | (buf[3]  << 8));
+    int16_t tstAz = (int16_t)(buf[4]  | (buf[5]  << 8));
+    int16_t tstGx = (int16_t)(buf[6]  | (buf[7]  << 8));
+    int16_t tstGy = (int16_t)(buf[8]  | (buf[9]  << 8));
+    int16_t tstGz = (int16_t)(buf[10] | (buf[11] << 8));
+    if (tstAx == 0 && tstAy == 0 && tstAz == 0 && tstGx == 0 && tstGy == 0 && tstGz == 0) {
+      if (++zeroStreak == 25) {
+        writeRegister(0x08, 0x03); // Re-enable CTRL7 if sensor silently reset to standby
+      } else if (zeroStreak >= 40) {
+        ready = false; // Force full soft-reset re-init
+      }
+      return;
+    }
+    zeroStreak = 0;
 
     lastSampleMs = now;
 
-    rawAx = (int16_t)(buf[0]  | (buf[1]  << 8));
-    rawAy = (int16_t)(buf[2]  | (buf[3]  << 8));
-    rawAz = (int16_t)(buf[4]  | (buf[5]  << 8));
-    rawGx = (int16_t)(buf[6]  | (buf[7]  << 8));
-    rawGy = (int16_t)(buf[8]  | (buf[9]  << 8));
-    rawGz = (int16_t)(buf[10] | (buf[11] << 8));
+    rawAx = tstAx;
+    rawAy = tstAy;
+    rawAz = tstAz;
+    rawGx = tstGx;
+    rawGy = tstGy;
+    rawGz = tstGz;
 
     // Convert raw values:
     // Accel ±8g range: 4096 LSB/g
@@ -304,61 +339,63 @@ public:
     az = (float)rawAz / 4096.0f;
 
     // --- Pedometer & Walking Biomechanics Engine ---
-    float aMag = sqrtf(ax * ax + ay * ay + az * az);
-    if (aGravity <= 0.1f) aGravity = aMag;
-    aGravity = 0.96f * aGravity + 0.04f * aMag;
-    float aDyn = aMag - aGravity;
+    if (countSteps) {
+      float aMag = sqrtf(ax * ax + ay * ay + az * az);
+      if (aGravity <= 0.1f) aGravity = aMag;
+      aGravity = 0.96f * aGravity + 0.04f * aMag;
+      float aDyn = aMag - aGravity;
 
-    if (!stepArmPeak) {
-      if (aDyn > peakDyn) peakDyn = aDyn;
-      // Arm when dynamic acceleration rises above +0.10g
-      if (aDyn >= 0.10f && (now - lastStepMs >= 240)) {
-        stepArmPeak = true;
-        valleyDyn = 0.0f;
-      }
-    } else {
-      if (aDyn < valleyDyn) valleyDyn = aDyn;
-      // Register step on downward crossing below -0.05g
-      if (aDyn <= -0.05f) {
-        stepArmPeak = false;
-        uint32_t stepInterval = now - lastStepMs;
-        if (stepInterval >= 240 && stepInterval <= 2500) {
-          stepCount++;
-          float instantSpm = 60000.0f / (float)stepInterval;
-          if (stepCadenceSpm == 0) {
-            stepCadenceSpm = (int)roundf(instantSpm);
-          } else {
-            stepCadenceSpm = (int)roundf(0.70f * stepCadenceSpm + 0.30f * instantSpm);
-          }
-          // Weinberg biomechanical stride estimation (parameterized for walk vs run)
-          float minStride = isRun ? 0.65f : 0.45f;
-          float maxStride = isRun ? 1.50f : 0.95f;
-          float diffA = peakDyn - valleyDyn;
-          if (diffA > 0.04f) {
-            float k = isRun ? 0.50f : 0.42f;
-            float baseOff = isRun ? 0.45f : 0.30f;
-            float estStride = constrain(k * powf(diffA, 0.25f) + baseOff, minStride, maxStride);
-            if (speedValid && currentSpeedMps >= 0.45f && stepCadenceSpm >= 50) {
-              float gpsStride = constrain((currentSpeedMps * 60.0f) / (float)stepCadenceSpm, minStride, maxStride);
-              estStride = 0.65f * estStride + 0.35f * gpsStride;
-            }
-            strideLengthM = (strideLengthM > 0.1f) ? (0.70f * strideLengthM + 0.30f * estStride) : estStride;
-            strideLengthM = constrain(strideLengthM, minStride, maxStride);
-          }
-          // Estimated speed from cadence & stride
-          stepSpeedKmh = (float)stepCadenceSpm * strideLengthM * 0.06f; // m/min * 0.06 = km/h
-          walkingPaceMinKm = (stepSpeedKmh > 0.5f) ? (60.0f / stepSpeedKmh) : 0.0f;
+      if (!stepArmPeak) {
+        if (aDyn > peakDyn) peakDyn = aDyn;
+        // Arm when dynamic acceleration rises above +0.10g
+        if (aDyn >= 0.10f && (now - lastStepMs >= 240)) {
+          stepArmPeak = true;
+          valleyDyn = 0.0f;
         }
-        lastStepMs = now;
-        peakDyn = 0.0f;
+      } else {
+        if (aDyn < valleyDyn) valleyDyn = aDyn;
+        // Register step on downward crossing below -0.05g
+        if (aDyn <= -0.05f) {
+          stepArmPeak = false;
+          uint32_t stepInterval = now - lastStepMs;
+          if (stepInterval >= 240 && stepInterval <= 2500) {
+            stepCount++;
+            float instantSpm = 60000.0f / (float)stepInterval;
+            if (stepCadenceSpm == 0) {
+              stepCadenceSpm = (int)roundf(instantSpm);
+            } else {
+              stepCadenceSpm = (int)roundf(0.70f * stepCadenceSpm + 0.30f * instantSpm);
+            }
+            // Weinberg biomechanical stride estimation (parameterized for walk vs run)
+            float minStride = isRun ? 0.65f : 0.45f;
+            float maxStride = isRun ? 1.50f : 0.95f;
+            float diffA = peakDyn - valleyDyn;
+            if (diffA > 0.04f) {
+              float k = isRun ? 0.50f : 0.42f;
+              float baseOff = isRun ? 0.45f : 0.30f;
+              float estStride = constrain(k * powf(diffA, 0.25f) + baseOff, minStride, maxStride);
+              if (speedValid && currentSpeedMps >= 0.45f && stepCadenceSpm >= 50) {
+                float gpsStride = constrain((currentSpeedMps * 60.0f) / (float)stepCadenceSpm, minStride, maxStride);
+                estStride = 0.65f * estStride + 0.35f * gpsStride;
+              }
+              strideLengthM = (strideLengthM > 0.1f) ? (0.70f * strideLengthM + 0.30f * estStride) : estStride;
+              strideLengthM = constrain(strideLengthM, minStride, maxStride);
+            }
+            // Estimated speed from cadence & stride
+            stepSpeedKmh = (float)stepCadenceSpm * strideLengthM * 0.06f; // m/min * 0.06 = km/h
+            walkingPaceMinKm = (stepSpeedKmh > 0.5f) ? (60.0f / stepSpeedKmh) : 0.0f;
+          }
+          lastStepMs = now;
+          peakDyn = 0.0f;
+        }
       }
-    }
 
-    // Reset cadence if no steps detected for > 2.5 seconds
-    if (lastStepMs > 0 && (now - lastStepMs > 2500)) {
-      stepCadenceSpm = 0;
-      stepSpeedKmh = 0.0f;
-      walkingPaceMinKm = 0.0f;
+      // Reset cadence if no steps detected for > 2.5 seconds
+      if (lastStepMs > 0 && (now - lastStepMs > 2500)) {
+        stepCadenceSpm = 0;
+        stepSpeedKmh = 0.0f;
+        walkingPaceMinKm = 0.0f;
+      }
     }
 
     // Gyro ±512 dps range: 64 LSB/(deg/s) with calibrated zero-bias removed

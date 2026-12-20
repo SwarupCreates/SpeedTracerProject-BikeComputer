@@ -76,7 +76,8 @@ enum WorkerCommand : uint8_t {
   CMD_WORKER_DISCONNECT_WIFI,
   CMD_WORKER_SCAN_WIFI,
   CMD_WORKER_FETCH_ROUTE,
-  CMD_WORKER_TEST_INTERNET
+  CMD_WORKER_TEST_INTERNET,
+  CMD_WORKER_AUTO_CONNECT_FOR_ROUTE
 };
 
 enum TurnManeuverType : uint8_t {
@@ -416,8 +417,11 @@ public:
   const char* getStatusMessage() const { return m_statusMsg; }
   const char* getRouteStatusMessage() const { return m_routeStatusMsg; }
   uint32_t getErrorExpiryMs() const { return m_routeErrorExpiryMs; }
+  bool hasNoConnectableNetwork() const { return m_noConnectableNetFound; }
+  void clearNoConnectableNetwork() { m_noConnectableNetFound = false; }
   void clearError() {
     m_routeErrorExpiryMs = 0;
+    m_noConnectableNetFound = false;
     if (m_netState == NET_FAILED) {
       m_netState = (WiFi.status() == WL_CONNECTED) ? NET_CONNECTED : NET_DISCONNECTED;
     }
@@ -437,6 +441,7 @@ public:
 
   void requestRoute(float destLat, float destLon) {
     m_routeErrorExpiryMs = 0;
+    m_noConnectableNetFound = false;
     if (ride.gpsFixed && isfinite(ride.lat) && ride.lat != 0.0f) {
       m_originLat = ride.lat;
       m_originLon = ride.lon;
@@ -463,14 +468,20 @@ public:
 
     m_isFetchingRoute = true;
     m_netState = NET_FETCHING_ROUTE;
-    snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "1/3: Connecting...");
 
     if (WiFi.status() == WL_CONNECTED) {
+      snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "1/3: Connecting...");
       m_workerCmd = CMD_WORKER_FETCH_ROUTE;
     } else {
+      m_wantQuietRadio = false;
+      m_manualOff = false;
+      m_manualDisconnectUntilMs = 0;
       m_pendingRouteFetch = true;
-      m_workerCmd = CMD_WORKER_CONNECT_WIFI;
+      m_routeNetSearchStartMs = millis();
+      snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "Searching Wi-Fi...");
+      m_workerCmd = CMD_WORKER_AUTO_CONNECT_FOR_ROUTE;
     }
+    uiRevision++;
   }
 
   bool isFetchingRoute() const { return m_isFetchingRoute; }
@@ -1012,8 +1023,10 @@ private:
         m_handshakeState(HANDSHAKE_IDLE),
         m_internetLatencyMs(0),
         m_connectStartMs(0),
+        m_routeNetSearchStartMs(0),
         m_scannedCount(0),
         m_routeErrorExpiryMs(0),
+        m_noConnectableNetFound(false),
         m_savedCredsCount(0),
         m_lastAutoScanMs(0),
         m_manualDisconnectUntilMs(0),
@@ -1058,6 +1071,9 @@ private:
           break;
         case CMD_WORKER_TEST_INTERNET:
           doTestInternet();
+          break;
+        case CMD_WORKER_AUTO_CONNECT_FOR_ROUTE:
+          doAutoConnectForRoute();
           break;
         default:
           break;
@@ -1104,7 +1120,7 @@ private:
         if (m_pendingRouteFetch) {
           m_pendingRouteFetch = false;
           m_isFetchingRoute = false;
-          m_routeErrorExpiryMs = millis() + 4000;
+          m_noConnectableNetFound = true;
           snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "Wi-Fi Timeout");
           uiRevision++;
         }
@@ -1167,7 +1183,7 @@ private:
 
     for (int i = 0; i < m_scannedCount; i++) {
       const char* scSsid = m_scannedNetworks[i].ssid;
-      if (!scSsid || !*scSsid || !m_scannedNetworks[i].isSecure) continue;
+      if (!scSsid || !*scSsid) continue;
 
       // 1. Check if it's in our saved credentials list
       for (int k = 0; k < m_savedCredsCount; k++) {
@@ -1181,6 +1197,12 @@ private:
         }
       }
 
+      // Fallback: active NVS hotspot SSID even if not yet mirrored into m_savedCreds
+      if (bestSavedIdx < 0 && m_hotspotSsid[0] != '\0' && strcmp(scSsid, m_hotspotSsid) == 0) {
+        bestSavedRssi = m_scannedNetworks[i].rssi;
+        bestSavedIdx = i;
+        bestSavedPass = m_hotspotPass;
+      }
     }
 
     // Priority 1: Saved network in range
@@ -1292,6 +1314,78 @@ private:
 
     // Only the auto-connect caller selects and connects. Manual scans never save credentials.
     if (m_netState != NET_CONNECTING) wifiAntPause = false;
+  }
+
+  void doAutoConnectForRoute() {
+    m_isFetchingRoute = true;
+    m_pendingRouteFetch = true;
+    m_noConnectableNetFound = false;
+    uint32_t startMs = m_routeNetSearchStartMs ? m_routeNetSearchStartMs : millis();
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+      if (WiFi.status() == WL_CONNECTED) {
+        m_pendingRouteFetch = false;
+        doFetchRoute();
+        return;
+      }
+      if (!m_pendingRouteFetch || m_manualOff || m_workerCmd != CMD_WORKER_NONE) return;
+
+      doScanWifi();
+      if (!m_pendingRouteFetch || m_manualOff || m_workerCmd != CMD_WORKER_NONE) return;
+
+      if (WiFi.status() == WL_CONNECTED) {
+        m_pendingRouteFetch = false;
+        doFetchRoute();
+        return;
+      }
+
+      char candSsid[33] = {0};
+      char candPass[65] = {0};
+      if (findAutoConnectCandidate(candSsid, sizeof(candSsid), candPass, sizeof(candPass))) {
+        Serial.printf("AsyncNavRouting: Route auto-connect matched '%s'\n", candSsid);
+        setTargetCredentials(candSsid, candPass);
+        m_netState = NET_FETCHING_ROUTE;
+        snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "1/3: Connecting...");
+        uiRevision++;
+        doConnectHotspot();
+        return;
+      }
+
+      if (attempt == 0 && (millis() - startMs) < 3200UL) {
+        m_netState = NET_FETCHING_ROUTE;
+        snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "Searching Wi-Fi...");
+        uiRevision++;
+        vTaskDelay(pdMS_TO_TICKS(600));
+      } else {
+        break;
+      }
+    }
+
+    // Ensure at least ~3.2s total search window before surfacing the hotspot prompt
+    uint32_t elapsed = millis() - startMs;
+    if (elapsed < 3200UL) {
+      m_netState = NET_FETCHING_ROUTE;
+      snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "Searching Wi-Fi...");
+      uiRevision++;
+      uint32_t rem = 3200UL - elapsed;
+      while (rem > 0 && m_pendingRouteFetch && !m_manualOff && m_workerCmd == CMD_WORKER_NONE) {
+        uint32_t step = (rem > 100UL) ? 100UL : rem;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        rem -= step;
+        if (WiFi.status() == WL_CONNECTED) {
+          m_pendingRouteFetch = false;
+          doFetchRoute();
+          return;
+        }
+      }
+    }
+
+    m_pendingRouteFetch = false;
+    m_isFetchingRoute = false;
+    m_netState = (WiFi.status() == WL_CONNECTED) ? NET_CONNECTED : NET_DISCONNECTED;
+    snprintf(m_routeStatusMsg, sizeof(m_routeStatusMsg), "No Wi-Fi");
+    m_noConnectableNetFound = (WiFi.status() != WL_CONNECTED);
+    uiRevision++;
   }
 
   void doTestInternet() {
@@ -1618,7 +1712,9 @@ private:
   TbtNavigationState m_tbtState;
 
   uint32_t m_connectStartMs;
+  uint32_t m_routeNetSearchStartMs;
   uint32_t m_routeErrorExpiryMs;
+  volatile bool m_noConnectableNetFound;
   ScannedWifiInfo m_scannedNetworks[MAX_SCANNED_WIFI];
   int m_scannedCount;
 

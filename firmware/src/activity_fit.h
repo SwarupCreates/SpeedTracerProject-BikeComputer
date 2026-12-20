@@ -152,8 +152,8 @@ static void fitPoint(double lat, double lon) {
   uint32_t rawSpd = spdValid ? (uint32_t)constrain(lround(ride.speedKmh / 3.6 * 1000.0), 0L, 65534L) : 0xFFFFFFFFUL;
   fitU(spdValid ? (uint16_t)rawSpd : 0xFFFFU, 2);
 
-  bool pwrValid = (sportMode == SPORT_RIDE) && blePowerReady && blePower >= 0 && blePower < 65535;
-  fitU(pwrValid ? (uint16_t)blePower : 0xFFFFU, 2);
+  bool pwrValid = (sportMode == SPORT_RIDE) && (blePowerReady || virtualPowerActive) && ride.powerW >= 0 && ride.powerW < 65535;
+  fitU(pwrValid ? (uint16_t)ride.powerW : 0xFFFFU, 2);
 
   bool gradeValid = gradeAvailableForRecord();
   int16_t rawGrade = gradeValid ? (int16_t)constrain(lroundf(ride.gradePercent * 100.0f), -32767L, 32767L) : (int16_t)0x7FFF;

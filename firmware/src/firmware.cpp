@@ -19,6 +19,7 @@
 #include "geprc.h"
 #include "rtc_clock.h"
 #include "qmi8658.h"
+#include "virtual_power.h"
 #include "boot_logo.h"
 #include "web_assets.h"
 #include "smooth_fonts.h"
@@ -124,6 +125,10 @@ struct Config {
   float gearRatio       = 50.0f / 17.0f;
   float wheelCircumM    = 2.096f;
   float riderMassKg     = 75.0f;
+  float bikeMassKg      = 10.0f;
+  float vpCda           = 0.38f;
+  float vpCrr           = 0.005f;
+  float vpLoss          = 0.03f;
   float maxSpeedKmh     = 60.0f;
   float maxSpeedRide    = 60.0f;
   float maxSpeedRun     = 20.0f;
@@ -253,6 +258,7 @@ struct MapProjectedSeg {
   uint8_t fillW;
 };
 static MapProjectedSeg* s_sharedRoadFills = nullptr;
+static int s_sharedRoadFillsCap = 0;
 
 // Shared subpixel anti-aliased circle fill using distance field coverage (0..15 alpha).
 static void mapFillCircleAA(uint16_t* fb, float cx, float cy, float r, uint16_t color,
@@ -1108,6 +1114,22 @@ SensorFlags sensors;
 uint32_t externalSensorMs=0;
 NavState    nav;
 
+static VirtualPowerEstimator virtualPower;
+static bool virtualPowerActive = false;
+static float baroRoadGradePct = 0.0f;
+static float lastVpBaroAltM = NAN;
+static float vpHorizDistM = 0.0f;
+
+static void applyVirtualPowerConfig() {
+  VirtualPowerConfig vpc;
+  vpc.total_mass_kg = cfg.riderMassKg + cfg.bikeMassKg;
+  vpc.crr = cfg.vpCrr;
+  vpc.cda = cfg.vpCda;
+  vpc.rho = virtualPower.config.rho;
+  vpc.drivetrain_loss = cfg.vpLoss;
+  virtualPower.setConfig(vpc);
+}
+
 #define MAX_ROUTE 512
 RoutePoint* route = nullptr;
 int         routeLen = 0;
@@ -1134,6 +1156,9 @@ bool    sdOk          = false;
 String sdStatus = "Not initialized";
 Screen  currentScreen = SCR_DASH;
 uint8_t mapZoom       = 2;    // 1–5
+
+static RTC_NOINIT_ATTR uint32_t s_consecWdtMagic;
+static RTC_NOINIT_ATTR uint32_t s_consecWdtCount;
 
 // Ride accumulators
 static uint64_t hrSum=0, powerSum=0, footCadSum=0, bikeCadSum=0;
@@ -2009,6 +2034,10 @@ static bool beginActivityFile() {
     return false;
   }
   fitBegin(); archiveBegin();
+  virtualPower.reset();
+  baroRoadGradePct = 0.0f;
+  lastVpBaroAltM = NAN;
+  vpHorizDistM = 0.0f;
   checkpointStart();
   if (fitFailed || !gpxFile || !samplesFile) recordingError();
   if (!benchStarting) SystemLogs::instance().logActivityStart((uint8_t)sportMode);
@@ -2175,7 +2204,17 @@ static void syncExternalSensorMetrics() {
   if (bleCadReady) ride.cadenceRpm = bleCad;
   if (isFootSport()) ride.cadenceRpm = ride.stepCadenceSpm;
 
-  ride.powerW = (!isFootSport() && blePowerReady) ? blePower : 0;
+  if (!isFootSport() && blePowerReady) {
+    virtualPowerActive = false;
+    ride.powerW = blePower;
+  } else if (!isFootSport()) {
+    bool cadSourceOk = bleCadReady || (sensors.cadencePhysical && millis() - externalSensorMs < 5000);
+    virtualPowerActive = cadSourceOk;
+    ride.powerW = cadSourceOk ? (int)virtualPower.getAvg3sWatts() : 0;
+  } else {
+    virtualPowerActive = false;
+    ride.powerW = 0;
+  }
 }
 
 static void commitTrackPoint(float lat, float lon, float alt, uint32_t elapsedSec, uint32_t ptMs, bool breakSeg, time_t sampleEpoch) {
@@ -2297,201 +2336,125 @@ static void heartCard(int y, int h) {
   if (bleHRReady) drawHRZoneBar(display, 16, y + 46, 208, zone);
 }
 
-static void strokeDashArcSpan(int cx, int cy, int maxStepIdx, uint16_t color, int* outTipX = nullptr, int* outTipY = nullptr) {
-  static constexpr int kArcSteps = 1080; // 270 deg at 0.25 deg resolution
-  static int16_t s_cosQ14[kArcSteps + 1];
-  static int16_t s_sinQ14[kArcSteps + 1];
-  static bool s_lutInit = false;
-  if (!s_lutInit) {
-    for (int i = 0; i <= kArcSteps; i++) {
-      float a = radians(135.0f + i * 0.25f);
-      s_cosQ14[i] = (int16_t)lroundf(cosf(a) * 16384.0f);
-      s_sinQ14[i] = (int16_t)lroundf(sinf(a) * 16384.0f);
-    }
-    s_lutInit = true;
-  }
-  int limit = constrain(maxStepIdx, 0, kArcSteps);
-  for (int i = 0; i <= limit; i++) {
-    int32_t cq = s_cosQ14[i];
-    int32_t sq = s_sinQ14[i];
-    for (int r = 59; r <= 64; r++) {
-      display.drawPixel(cx + ((r * cq + 8192) >> 14), cy + ((r * sq + 8192) >> 14), color);
-    }
-  }
-  if (outTipX && outTipY) {
-    int32_t cq = s_cosQ14[limit];
-    int32_t sq = s_sinQ14[limit];
-    // 61.5 * 2 = 123 -> Q15 rounding via (123 * q + 16384) >> 15
-    *outTipX = cx + ((123 * cq + 16384) >> 15);
-    *outTipY = cy + ((123 * sq + 16384) >> 15);
-  }
+static inline uint16_t sportAccentCol(bool forBar = false) {
+  if (sportMode == SPORT_WALK) return darkTheme ? 0x2EC8 : 0x1482;
+  if (sportMode == SPORT_RUN)  return darkTheme ? ORANGE : 0xC360;
+  return darkTheme ? TEAL : (forBar ? 0x0392 : 0x0496);
 }
 
 static void drawDashScreen() {
   statusBar();
 
-  // Floating values layout (Frame 27 - AMOLED black background)
   uint16_t fgCol = uiFg();
-  uint16_t mutedCol = uiMuted();
+  uint16_t mutedCol = darkTheme ? 0x9CF3 : 0x52AA;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
+  uint16_t spdBarCol = sportAccentCol(true);
+  uint16_t accentCol = sportAccentCol(false);
 
-  // Cache only the empty dial, before variable-width speed labels overlap its edges.
-  static uint16_t* dial = nullptr;
-  static uint16_t dialBg = 0, dialInk = 0;
-  uint16_t* fb = display.getBuffer();
-  uint16_t arcBg = darkTheme ? 0x2945 : 0xCE79;
-  const int cx = 120, cy = 103;
-  if (fb) {
-    constexpr int side = 134;
-    if (!dial) dial = (uint16_t*)ps_malloc(side*side*sizeof(uint16_t));
-    bool redraw = !dial || dialBg != uiBg() || dialInk != arcBg;
-    if (redraw) mapStrokeArcAA(fb, cx, cy, 61.5f, 6.0f, 135.0f, 270.0f, arcBg);
-    if (dial) {
-      for (int i = 0; i < side; ++i) {
-        auto row = fb + (cy-side/2+i)*DISP_W + cx-side/2;
-        if (redraw) memcpy(dial+i*side, row, side*sizeof(uint16_t));
-        else memcpy(row, dial+i*side, side*sizeof(uint16_t));
-      }
-      dialBg = uiBg();
-      dialInk = arcBg;
-    }
-  }
-  // Top Row: AVG (Left) and MAX (Right)
-  label(18, 35, "AVG", 1, mutedCol);
-  label(18, 52, (ride.elapsedSec ? (isFootSport() ? paceText(ride.avgSpeedKmh) : String(ride.avgSpeedKmh, 1)) : String("--")), 2, fgCol);
-  label(222 - textWidth("MAX", 1), 35, "MAX", 1, mutedCol);
-  String maxSp = (ride.elapsedSec ? (isFootSport() ? paceText(ride.maxSpeedKmh) : String(ride.maxSpeedKmh, 1)) : String("--"));
-  label(222 - textWidth(maxSp, 2), 52, maxSp, 2, fgCol);
+  // 1. Top Hero Speed / Pace Row (y = 32..72): AVG (Left) | Giant Live Speed (Center) | MAX (Right)
+  label(12, 34, "AVG", 0, mutedCol);
+  String avgSp = ride.elapsedSec ? (isFootSport() ? paceText(ride.avgSpeedKmh) : String(ride.avgSpeedKmh, 1)) : (isFootSport() ? String("--:--") : String("--.-"));
+  int avgSz = (textWidth(avgSp, 2) <= 52) ? 2 : 1;
+  label(12, 48, avgSp, avgSz, fgCol);
 
-  if (!fb) {
-    int x_start = cx - 43, y_start = cy + 43;
-    int x_end   = cx + 43, y_end   = cy + 43;
-    display.fillCircle(x_start, y_start, 3, arcBg);
-    display.fillCircle(x_end, y_end, 3, arcBg);
-    strokeDashArcSpan(cx, cy, 1080, arcBg);
-  }
+  label(228 - textWidth("MAX", 0), 34, "MAX", 0, mutedCol);
+  String maxSp = ride.elapsedSec ? (isFootSport() ? paceText(ride.maxSpeedKmh) : String(ride.maxSpeedKmh, 1)) : (isFootSport() ? String("--:--") : String("--.-"));
+  int maxSz = (textWidth(maxSp, 2) <= 52) ? 2 : 1;
+  label(228 - textWidth(maxSp, maxSz), 48, maxSp, maxSz, fgCol);
 
-  // Active Progress Arc with Rounded Caps (fast zero-lag interpolated s_dashArcSpeed)
+  String sp = speedAvailable() ? (isFootSport() ? paceText(ride.speedKmh) : String(ride.speedKmh, 1)) : (isFootSport() ? String("--:--") : String("--.-"));
+  int spSz = (textWidth(sp, 4) <= 118) ? 4 : 3;
+  int spY = (spSz == 4) ? 37 : 42;
+  centeredLabel(58, spY, 124, sp, spSz, fgCol);
+
+  // 2. Full-Width Horizontal Speed / Pace Progress Bar (12, 78, 216, 10, R=5)
   float arcMinSpd = (sportMode == SPORT_WALK) ? 0.5f : ((sportMode == SPORT_RUN) ? 0.6f : 0.8f);
   float gaugeMax = (sportMode == SPORT_WALK) ? cfg.maxSpeedWalk : ((sportMode == SPORT_RUN) ? cfg.maxSpeedRun : cfg.maxSpeedRide);
   float rawArcSpd = (ride.speedKmh >= arcMinSpd && activityRecording()) ? ride.speedKmh : 0.0f;
   float spVal = activityRecording() ? max(0.0f, s_dashArcSpeed) : 0.0f;
   if (rawArcSpd > 0.0f && spVal == 0.0f) spVal = rawArcSpd;
   float spFrac = (gaugeMax > 0.1f) ? constrain(spVal / gaugeMax, 0.0f, 1.0f) : 0.0f;
-  int fillSteps = constrain((int)lroundf(1080.0f * spFrac), 0, 1080);
-  if (fillSteps > 0) {
-    if (fb) {
-      mapStrokeArcAA(fb, (float)cx, (float)cy, 61.5f, 6.0f, 135.0f, 270.0f * spFrac, TEAL);
-    } else {
-      int x_start = cx - 43, y_start = cy + 43;
-      display.fillCircle(x_start, y_start, 3, TEAL);
-      int x_tip = x_start, y_tip = y_start;
-      strokeDashArcSpan(cx, cy, fillSteps, TEAL, &x_tip, &y_tip);
-      display.fillCircle(x_tip, y_tip, 3, TEAL);
-    }
+
+  uint16_t trackBg = darkTheme ? 0x2945 : 0xD69A;
+  display.fillRoundRect(12, 78, 216, 10, 5, trackBg);
+  if (spFrac > 0.005f) {
+    int fillW = constrain((int)lroundf(216.0f * spFrac), 10, 216);
+    display.fillRoundRect(12, 78, fillW, 10, 5, spdBarCol);
   }
 
-  // Bike / Run / Walk Icon inside Arc (Frame 27: 30x30 square icon at x=105, lowered to y=62)
-  drawCustomIcon(display, 105, 62, (sportMode == SPORT_WALK ? 0x2EC8 : (sportMode == SPORT_RUN ? ORANGE : TEAL)), currentSportIcon(), 30, 30);
-
-  // Large Speed Digits & Unit inside Arc (36px font, lowered to y=96)
-  String sp = speedAvailable() ? (isFootSport() ? paceText(ride.speedKmh) : String(ride.speedKmh, 1)) : (isFootSport() ? String("--:--") : String("--.-"));
-  centeredLabel(40, 96, 160, sp, 4, fgCol);
-  centeredLabel(40, 132, 160, speedAvailable() ? (isFootSport() ? "MIN/KM" : "KM/H") : "NO DATA", 1, mutedCol);
-
-  // Complications Row (Frame 27: 3 columns at y = 156..184)
-  // Col 1: Distance
-  String distStr = (rideStarted || activityPoints ? String(ride.distanceKm, 2) : String("--"));
-  centeredLabel(6, 156, 72, distStr, 2, TEAL);
-  centeredLabel(6, 175, 72, "DIST(KM)", 0, TEAL);
-
-  // Col 2: Total Time
-  centeredLabel(80, 156, 80, durationText(), 2, TEAL);
-  centeredLabel(80, 175, 80, "TIME", 0, TEAL);
-
-  // Col 3: Elevation
-  String elevStr = altitudeAvailable() ? (String((int)lroundf(ride.altM)) + "M") : "--";
-  centeredLabel(162, 156, 72, elevStr, 2, TEAL);
-  drawCustomIcon(display, 176, 173, TEAL, CustomIcon::elevationIcon, 16, 16);
-  label(196, 175, "ELEV", 0, TEAL);
-
-  if (sportMode == SPORT_WALK && !bleHRReady) {
-    // Walking Dynamics Row (y = 201..282)
-    // Left: Steps Pill (w = 124, h = 44, R = 22)
-    uint16_t walkPillBg = darkTheme ? 0x18C3 : 0xEF5D;
-    display.fillRoundRect(17, 201, 124, 44, 22, walkPillBg);
+  // 3. Middle Split Twin Cards (y = 98..196, 108x98 each, R=20)
+  // Left Card: Cadence RPM (Ride) OR Step Count + Stride Length (Walk / Run)
+  display.fillRoundRect(8, 98, 108, 98, 20, cardBg);
+  if (isFootSport()) {
+    CustomIcon footIco = (sportMode == SPORT_WALK) ? CustomIcon::walkIconLarge : CustomIcon::runIconLarge;
+    drawCustomIcon(display, 8 + (108 - 24) / 2, 106, accentCol, footIco, 24, 24);
     String stepStr = imu.isReady() ? formatCompactSteps(ride.stepCount) : String("--");
-    int fontSz = (textWidth(stepStr, 4) <= 84) ? 4 : ((textWidth(stepStr, 3) <= 84) ? 3 : 2);
-    int stepTextW = textWidth(stepStr, fontSz);
-    int stepBlockW = 24 + 6 + stepTextW;
-    int stepStartX = 17 + (124 - stepBlockW) / 2;
-    drawCustomIcon(display, stepStartX, 211, imu.isReady() ? 0x2EC8 : mutedCol, CustomIcon::walkIconLarge, 24, 24);
-    label(stepStartX + 30, 201 + (44 - textFont(fontSz).cap) / 2, stepStr, fontSz, imu.isReady() ? fgCol : mutedCol);
-
-    // Right: Dynamic Stride Length in Metres
-    label(222 - textWidth("STRIDE", 1), 205, "STRIDE", 1, mutedCol);
-    String strideStr = (imu.isReady() && ride.strideLengthM > 0.1f) ? (String(ride.strideLengthM, 2) + "m") : "--";
-    label(222 - textWidth(strideStr, 2), 223, strideStr, 2, imu.isReady() ? fgCol : mutedCol);
-
-    // Bottom Indicator: Step progress & cadence status
-    String stepGoalStr = imu.isReady()
-                         ? ("STEPS ACTIVE \xE2\x80\xA2 " + String((int)roundf(ride.stepCadenceSpm)) + " SPM")
-                         : "IMU UNAVAILABLE";
-    int sw = textWidth(stepGoalStr, 1);
-    label((DISP_W - sw) / 2, 258, stepGoalStr, 1, imu.isReady() ? 0x2EC8 : mutedCol);
-
-    // Step progress bar (0..5000 steps segment)
-    display.fillRoundRect(17, 278, 206, 4, 2, darkTheme ? 0x2124 : 0xDEFB);
-    if (imu.isReady() && ride.stepCount > 0) {
-      int stepProgressW = constrain((int)((ride.stepCount % 5000) * 206L / 5000L), 4, 206);
-      display.fillRoundRect(17, 278, stepProgressW, 4, 2, 0x2EC8);
-    }
+    int stSz = (textWidth(stepStr, 3) <= 96) ? 3 : 2;
+    centeredLabel(8, 136, 108, stepStr, stSz, imu.isReady() ? fgCol : mutedCol);
+    String strideStr = (imu.isReady() && ride.strideLengthM > 0.1f) ? (String(ride.strideLengthM, 2) + "m STRIDE") : String("-- STRIDE");
+    centeredLabel(8, 174, 108, strideStr, 0, imu.isReady() ? accentCol : mutedCol);
   } else {
-    // Heart Rate Row (Frame 27: y = 201..245)
-    label(18, 205, "AVG", 1, mutedCol);
-    label(18, 223, (hrSamples ? String(hrSum / hrSamples) : String("--")), 2, fgCol);
+    bool cadLive = bleCadReady || (sensors.cadencePhysical && millis() - externalSensorMs < 5000);
+    drawMaybeAnimatedSensorIcon(8 + (108 - 28) / 2, 106, accentCol, CustomIcon::cadenceCrankIcon, 28, 28);
+    String cadStr = cadLive ? String(ride.cadenceRpm) : String("--");
+    int cadSz = (textWidth(cadStr, 4) <= 96) ? 4 : 3;
+    centeredLabel(8, (cadSz == 4) ? 138 : 142, 108, cadStr, cadSz, cadLive ? fgCol : mutedCol);
+    centeredLabel(8, 174, 108, "RPM", 0, mutedCol);
+  }
 
-    // Center HR Pill (w = 116, h = 44, R = 22)
-    int hrVal = bleHRReady ? bleHR : 0;
-    int zone = (bleHRReady && hrVal > 0) ? calcHrZone(hrVal) : 1;
-    const HrZoneColors &zc = HR_ZONE_PALETTES[zone - 1];
-    uint16_t hrPillBg, hrPillFg;
-    if (bleHRReady && hrVal > 0) {
-      hrPillBg = darkTheme ? zc.bgDark : zc.bgLight;
-      hrPillFg = darkTheme ? zc.textDark : zc.textLight;
-    } else {
-      hrPillBg = darkTheme ? 0x18C3 : 0xEF5D;
-      hrPillFg = mutedCol;
+  // Right Card: Total Time + Distance (KM)
+  display.fillRoundRect(124, 98, 108, 98, 20, cardBg);
+  String durStr = durationText();
+  int dSz = (textWidth(durStr, 2) <= 96) ? 2 : 1;
+  centeredLabel(124, (dSz == 2) ? 109 : 112, 108, durStr, dSz, fgCol);
+  centeredLabel(124, 130, 108, "TOTAL TIME", 0, mutedCol);
+  String distStr = (rideStarted || activityPoints) ? String(ride.distanceKm, 2) : String("--");
+  int distSz = (textWidth(distStr, 2) <= 96) ? 2 : 1;
+  centeredLabel(124, (distSz == 2) ? 151 : 154, 108, distStr, distSz, accentCol);
+  centeredLabel(124, 174, 108, "DIST (KM)", 0, accentCol);
+
+  // 4. Floating Heart Rate Row (y = 204..246): AVG (Left) | Heart + Giant BPM (Center) | MAX (Right)
+  int hrVal = bleHRReady ? bleHR : 0;
+  bool hrAct = (bleHRReady && hrVal > 0);
+  int zone = hrAct ? calcHrZone(hrVal) : 0;
+  uint16_t hrFg = hrAct ? (darkTheme ? HR_ZONE_PALETTES[zone - 1].textDark : HR_ZONE_PALETTES[zone - 1].textLight) : mutedCol;
+
+  label(12, 209, "AVG", 0, mutedCol);
+  String avgHrStr = hrSamples ? String(hrSum / hrSamples) : String("--");
+  label(12, 224, avgHrStr, 2, hrAct ? hrFg : mutedCol);
+
+  label(228 - textWidth("MAX", 0), 209, "MAX", 0, mutedCol);
+  String maxHrStr = hrSamples ? String(hrMax) : String("--");
+  label(228 - textWidth(maxHrStr, 2), 224, maxHrStr, 2, hrAct ? hrFg : mutedCol);
+
+  String hrStr = hrAct ? String(hrVal) : String("--");
+  int hrNumW = textWidth(hrStr, 4);
+  int hrBlockW = 30 + 6 + hrNumW;
+  int hrStartX = 56 + max(0, (128 - hrBlockW) / 2);
+  drawCustomIcon(display, hrStartX, 211, hrFg, CustomIcon::heartRateIcon, 30, 30);
+  label(hrStartX + 36, 213, hrStr, 4, hrFg);
+
+  // 5. Bottom 5-Zone Pill Strip (y = 254..282, h = 28, R = 7, spanning x = 8..232)
+  const int barY = 254, barH = 28, gapPx = 5;
+  int bx = 8;
+  for (int z = 1; z <= 5; z++) {
+    const HrZoneColors &zc = HR_ZONE_PALETTES[z - 1];
+    bool isActive = hrAct && (z == zone);
+    int bw = hrAct ? (isActive ? 80 : 31) : ((z == 3) ? 40 : 41);
+    uint16_t pillFill = darkTheme ? zc.bgDark : zc.bgLight;
+    if (isActive) {
+      pillFill = darkTheme ? zc.textDark : zc.textLight;
     }
-    display.fillRoundRect(62, 201, 116, 44, 22, hrPillBg);
-    String hrStr = (bleHRReady && hrVal > 0) ? String(hrVal) : "--";
-    int hrTextW = textWidth(hrStr, 4);
-    int hrBlockW = 30 + 6 + hrTextW;
-    int hrStartX = 62 + (116 - hrBlockW) / 2;
-    drawCustomIcon(display, hrStartX, 208, hrPillFg, CustomIcon::heartRateIcon, 30, 30);
-    label(hrStartX + 36, 209, hrStr, 4, hrPillFg);
-
-    label(222 - textWidth("MAX", 1), 205, "MAX", 1, mutedCol);
-    String maxHrStr = (hrSamples ? String(hrMax) : String("--"));
-    label(222 - textWidth(maxHrStr, 2), 223, maxHrStr, 2, fgCol);
-
-    // Zone text and pointer (neutral muted grey if no HR reading)
-    uint16_t zoneCol = (bleHRReady && hrVal > 0) ? (darkTheme ? zc.textDark : zc.textLight) : mutedCol;
-    int segCenters[5] = {35, 78, 120, 162, 205};
-    int ptrX = segCenters[constrain(zone - 1, 0, 4)];
-    display.fillTriangle(ptrX - 4, 267, ptrX + 4, 267, ptrX, 272, zoneCol);
-
-    // Indicator text sits directly on top of the down arrow marker
-    String zoneStr = "ZONE " + String(zone);
-    int zw = textWidth(zoneStr, 1);
-    int zx = constrain(ptrX - zw / 2, 6, 234 - zw);
-    label(zx, 255, zoneStr, 1, zoneCol);
-
-    // 5-Segment Colored Bar at y = 278..282
-    display.fillRoundRect(17, 278, 38, 4, 2, 0x4208); // Zone 1: Grey
-    display.fillRoundRect(59, 278, 39, 4, 2, 0x0353); // Zone 2: Blue
-    display.fillRoundRect(101, 278, 39, 4, 2, 0x7FE0); // Zone 3: Green
-    display.fillRoundRect(143, 278, 39, 4, 2, 0xFA60); // Zone 4: Amber
-    display.fillRoundRect(186, 278, 38, 4, 2, 0xF800); // Zone 5: Red
+    int br = isActive ? (barH / 2) : 7;
+    display.fillRoundRect(bx, barY, bw, barH, br, pillFill);
+    if (isActive) {
+      String zStr = "ZONE " + String(z);
+      int zSz = (textWidth(zStr, 2) <= bw - 10) ? 2 : 1;
+      // Use 0x0001 for black so label() doesn't treat 0x0000 as default color fallback (uiFg())
+      uint16_t zTxtCol = darkTheme ? 0x0001 : 0xFFFF;
+      centeredLabel(bx, barY + (barH - textFont(zSz).cap) / 2, bw, zStr, zSz, zTxtCol);
+    }
+    bx += bw + gapPx;
   }
 }
 
@@ -2499,7 +2462,7 @@ static void drawMetricsScreen() {
   statusBar();
   uint16_t fgCol = uiFg();
   uint16_t mutedCol = uiMuted();
-  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
 
   // Row 1 (y = 38, h = 54): Two 108x54 pills
   uint16_t spdBg = darkTheme ? 0x09A5 : 0xCFF7;
@@ -2516,7 +2479,7 @@ static void drawMetricsScreen() {
     hrPillBg = darkTheme ? zc.bgDark : zc.bgLight;
     hrPillFg = darkTheme ? zc.textDark : zc.textLight;
   } else {
-    hrPillBg = darkTheme ? 0x18C3 : 0xEF5D;
+    hrPillBg = darkTheme ? 0x18C3 : 0xDEFB;
     hrPillFg = mutedCol;
   }
   display.fillRoundRect(124, 38, 108, 54, 27, hrPillBg);
@@ -2578,19 +2541,20 @@ static void drawMetricsScreen() {
     int stSize = (textWidth(stepStr, 3) <= 68) ? 3 : 2;
     int stW = textWidth(stepStr, stSize);
     int iconSz = (sportMode == SPORT_WALK) ? 24 : 26;
-    uint16_t iconCol = imu.isReady() ? ((sportMode == SPORT_WALK) ? 0x2EC8 : 0xFEE0) : mutedCol;
+    uint16_t iconCol = imu.isReady() ? sportAccentCol() : mutedCol;
     CustomIcon stIcon = (sportMode == SPORT_WALK) ? CustomIcon::walkIconLarge : CustomIcon::runIconLarge;
     int stBlockW = iconSz + 6 + stW;
     int stStartX = 124 + (108 - stBlockW) / 2;
     drawCustomIcon(display, stStartX, 193 - iconSz / 2, iconCol, stIcon, iconSz, iconSz);
     label(stStartX + iconSz + 6, 166 + (54 - textFont(stSize).cap) / 2, stepStr, stSize, imu.isReady() ? fgCol : mutedCol);
   } else {
-    String pwrStr = blePowerReady ? String(ride.powerW) : "--";
+    bool pwrOk = blePowerReady || virtualPowerActive;
+    String pwrStr = pwrOk ? String(ride.powerW) : "--";
     int pwrTextW = textWidth(pwrStr, 3);
     int pwrBlockW = 30 + 6 + pwrTextW;
     int pwrStartX = 124 + (108 - pwrBlockW) / 2;
-    drawCustomIcon(display, pwrStartX, 178, blePowerReady ? 0xFEE0 : mutedCol, CustomIcon::powerIcon, 30, 30);
-    label(pwrStartX + 36, 183, pwrStr, 3, blePowerReady ? fgCol : mutedCol);
+    drawCustomIcon(display, pwrStartX, 178, pwrOk ? (darkTheme ? 0xFEE0 : 0xB460) : mutedCol, CustomIcon::powerIcon, 30, 30);
+    label(pwrStartX + 36, 183, pwrStr, 3, pwrOk ? fgCol : mutedCol);
   }
 
   // Row 4 (y = 230, h = 54): 224x54 pill with Sport icon + Duration
@@ -2599,7 +2563,7 @@ static void drawMetricsScreen() {
   int durTextW = textWidth(durStr, 3);
   int durBlockW = 30 + 10 + durTextW;
   int durStartX = 8 + (224 - durBlockW) / 2;
-  drawCustomIcon(display, durStartX, 242, (sportMode == SPORT_WALK ? 0x2EC8 : (sportMode == SPORT_RUN ? ORANGE : TEAL)), currentSportIcon(), 30, 30);
+  drawCustomIcon(display, durStartX, 242, sportAccentCol(), currentSportIcon(), 30, 30);
   label(durStartX + 40, 247, durStr, 3, fgCol);
 }
 
@@ -2609,8 +2573,8 @@ static void drawMapScreen() {
 
   // Outer Map Viewport Card (Frame 30)
   const int cardX = 8, cardY = 30, cardW = 224, cardH = 190, cardR = 20;
-  const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xF79D;
-  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xD69A;
+  const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xE71B;
+  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xC618;
   display.fillRoundRect(cardX, cardY, cardW, cardH, cardR, terrainBg);
   display.drawRoundRect(cardX, cardY, cardW, cardH, cardR, mapBorder);
 
@@ -2633,7 +2597,7 @@ static void drawMapScreen() {
     float curSpeed = speedAvailable() ? ride.speedKmh : 0.0f;
     String sp = speedAvailable() ? (isFootSport() ? paceText(curSpeed) : String(curSpeed, 1)) : (isFootSport() ? String("--:--") : String("--.-"));
     centeredLabel(8, 247, 108, sp, 3, spdFg);
-    display.fillRoundRect(124, 230, 108, 54, 27, darkTheme ? 0x18C3 : 0xEF5D);
+    display.fillRoundRect(124, 230, 108, 54, 27, darkTheme ? 0x18C3 : 0xDEFB);
     String distStr = (rideStarted || activityPoints ? String(ride.distanceKm, 2) : String("--"));
     centeredLabel(124, 247, 108, distStr, 3, uiFg());
     return;
@@ -2755,7 +2719,7 @@ static void drawMapScreen() {
   centeredLabel(8, 247, 108, sp, 3, spdFg);
 
   // Right Pill: DISTANCE (Dark card background, white text)
-  display.fillRoundRect(124, 230, 108, 54, 27, darkTheme ? 0x18C3 : 0xEF5D);
+  display.fillRoundRect(124, 230, 108, 54, 27, darkTheme ? 0x18C3 : 0xDEFB);
   String distStr = (rideStarted || activityPoints ? String(ride.distanceKm, 2) : String("--"));
   centeredLabel(124, 247, 108, distStr, 3, uiFg());
 }
@@ -2763,7 +2727,7 @@ static void drawMapScreen() {
 static void drawEndConfirmScreen() {
   statusBar();
   uint16_t fgCol = uiFg();
-  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
 
   if (activityShortDiscardConfirm) {
     // Warning Disc (Orange)
@@ -2797,7 +2761,7 @@ static void drawEndConfirmScreen() {
 
   // Activity Summary Metrics Subtitle
   String summaryStr = durationText() + "  |  " + (rideStarted || activityPoints ? String(ride.distanceKm, 2) + " KM" : "0.00 KM");
-  centeredLabel(8, 130, 224, summaryStr, 1, TEAL);
+  centeredLabel(8, 130, 224, summaryStr, 1, sportAccentCol());
 
   // Big Capsule Button 1: Save & Finish (Solid Red, 224x54, R=27)
   display.fillRoundRect(8, 166, 224, 54, 27, 0xF800);
@@ -2816,7 +2780,7 @@ static void drawActivityControlsScreen() {
   statusBar();
   uint16_t fgCol = uiFg();
   uint16_t mutedCol = uiMuted();
-  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
 
   // Row 1 (y = 38, h = 54): 224x54 pill with Sport icon + Duration
   display.fillRoundRect(8, 38, 224, 54, 27, cardBg);
@@ -2824,33 +2788,37 @@ static void drawActivityControlsScreen() {
   int durTextW = textWidth(durStr, 3);
   int durBlockW = 30 + 10 + durTextW;
   int durStartX = 8 + (224 - durBlockW) / 2;
-  drawCustomIcon(display, durStartX, 50, (sportMode == SPORT_WALK ? 0x2EC8 : (sportMode == SPORT_RUN ? ORANGE : TEAL)), currentSportIcon(), 30, 30);
+  drawCustomIcon(display, durStartX, 50, sportAccentCol(), currentSportIcon(), 30, 30);
   label(durStartX + 40, 55, durStr, 3, fgCol);
 
   // Row 2 (y = 102, h = 54): Auto Pause Activity toggle
+  int ctrlSubYOff = (54 - textFont(0).cap) / 2;
   display.fillRoundRect(8, 102, 224, 54, 27, cardBg);
-  label(24, 102 + (54 - textFont(0).cap) / 2, "Auto Pause Activity", 0, fgCol);
+  label(24, 102 + ctrlSubYOff, "Auto Pause Activity", 0, fgCol);
   drawToggleSwitch(168, 129, autoPauseEnabled);
 
-  // Row 3 (y = 166, h = 54): Pause Ride warm amber card
-  uint16_t amberCardBg = darkTheme ? 0x4220 : 0xFFE0;
-  uint16_t amberText = darkTheme ? 0xFEE0 : 0x8C00;
-  display.fillRoundRect(8, 166, 224, 54, 27, amberCardBg);
+  // Row 3 (y = 166, h = 54): Pause / Resume Ride card (unified theme-matched pill)
+  display.fillRoundRect(8, 166, 224, 54, 27, cardBg);
   const char* pauseLabel = ridePaused ? ((sportMode == SPORT_WALK) ? "Resume Walk" : ((sportMode == SPORT_RUN) ? "Resume Run" : "Resume Ride")) : ((sportMode == SPORT_WALK) ? "Pause Walk" : ((sportMode == SPORT_RUN) ? "Pause Run" : "Pause Ride"));
-  label(24, 189, pauseLabel, 1, amberText);
-  display.fillCircle(198, 193, 17, 0xFFFF);
+  label(24, 166 + ctrlSubYOff, pauseLabel, 0, fgCol);
+  uint16_t ppBtnBg = darkTheme ? 0x2945 : 0xFFFF;
+  uint16_t ppBtnRing = darkTheme ? 0x4A69 : 0xCE59;
+  uint16_t pauseGlyphCol = darkTheme ? 0xF945 : 0xD800;
+  uint16_t playGlyphCol = darkTheme ? 0x2FE8 : 0x0520;
+  display.fillCircle(198, 193, 17, ppBtnBg);
+  display.drawCircle(198, 193, 17, ppBtnRing);
   if (!ridePaused) {
-    display.fillRect(193, 186, 3, 14, 0xF800);
-    display.fillRect(199, 186, 3, 14, 0xF800);
+    display.fillRect(193, 186, 3, 14, pauseGlyphCol);
+    display.fillRect(199, 186, 3, 14, pauseGlyphCol);
   } else {
-    display.fillTriangle(195, 186, 195, 200, 204, 193, 0x05E0);
+    display.fillTriangle(195, 186, 195, 200, 204, 193, playGlyphCol);
   }
 
   // Row 4 (y = 230, h = 54): REVERSE SLIDER "Swipe to end" (Exact mirror of Home Page slider)
   display.fillRoundRect(8, 230, 224, 54, 27, cardBg);
   int textW = textWidth("Swipe to end", 0);
   int trackStartX = 8 + (116 - textW) / 2;
-  label(trackStartX, 230 + 21, "Swipe to end", 0, mutedCol);
+  label(trackStartX, 230 + ctrlSubYOff, "Swipe to end", 0, mutedCol);
 
   int pillX = 124 + controlSliderOffset;
   display.fillRoundRect(pillX, 230, 108, 54, 27, 0xF800);
@@ -2862,7 +2830,7 @@ static void drawActivityControlsScreen() {
 
 static void drawManualResumePromptScreen() {
   statusBar();
-  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
 
   // Upper Card: 224x164, R = 24 (y = 34..198)
   display.fillRoundRect(8, 34, 224, 164, 24, cardBg);
@@ -2892,7 +2860,7 @@ static void drawManualResumePromptScreen() {
 
 static void drawAutoPauseScreen() {
   statusBar();
-  uint16_t cardBg = darkTheme ? 0x18C3 : 0xEF5D;
+  uint16_t cardBg = darkTheme ? 0x18C3 : 0xDEFB;
 
   // Upper Card: 224x182, R = 24 (y = 34..216)
   display.fillRoundRect(8, 34, 224, 182, 24, cardBg);
@@ -3602,6 +3570,9 @@ static void handleNavSet() {
   mapAutoFollow      = false;
   mapSelfLocOpen     = false;
   mapOptionsOpen     = false;
+  mapSavePlaceKbOpen = false;
+  mapSavedView       = 0;
+  mapNavWaitingNet   = false;
   g_mapCache.updatePosition(mapViewerLat, mapViewerLon, 16);
 
   bool openMaps = doc["openMaps"] | true;
@@ -3665,18 +3636,29 @@ static void handleConfig() {
   if (!doc["gearRatio"].isNull())       cfg.gearRatio        = doc["gearRatio"];
   if (!doc["wheelCircumM"].isNull())    cfg.wheelCircumM     = doc["wheelCircumM"];
   if (!doc["mass"].isNull())            cfg.riderMassKg      = doc["mass"];
+  if (!doc["bikeMassKg"].isNull())      cfg.bikeMassKg       = doc["bikeMassKg"];
+  if (!doc["vpCda"].isNull())           cfg.vpCda            = doc["vpCda"];
+  if (!doc["vpCrr"].isNull())           cfg.vpCrr            = doc["vpCrr"];
+  if (!doc["vpLoss"].isNull())          cfg.vpLoss           = doc["vpLoss"];
   if (!doc["maxSpeedKmh"].isNull())     cfg.maxSpeedKmh      = doc["maxSpeedKmh"];
   if (!doc["maxPowerW"].isNull())       cfg.maxPowerW        = doc["maxPowerW"];
   if (!doc["maxCadenceRpm"].isNull())   cfg.maxCadRpm        = doc["maxCadenceRpm"];
   if (!doc["vo2maxManual"].isNull())    cfg.vo2maxManual     = doc["vo2maxManual"];
   if (!doc["targetDistanceKm"].isNull()) cfg.targetDistanceKm = doc["targetDistanceKm"];
   cfg.gearRatio=constrain(cfg.gearRatio,0.1f,10.0f);cfg.wheelCircumM=constrain(cfg.wheelCircumM,0.5f,3.0f);
-  cfg.riderMassKg=constrain(cfg.riderMassKg,20.0f,250.0f);cfg.maxSpeedKmh=constrain(cfg.maxSpeedKmh,10.0f,150.0f);cfg.maxPowerW=constrain(cfg.maxPowerW,50.0f,2500.0f);
+  cfg.riderMassKg=constrain(cfg.riderMassKg,30.0f,200.0f);cfg.bikeMassKg=constrain(cfg.bikeMassKg,5.0f,35.0f);
+  cfg.vpCda=constrain(cfg.vpCda,0.15f,0.80f);cfg.vpCrr=constrain(cfg.vpCrr,0.001f,0.050f);cfg.vpLoss=constrain(cfg.vpLoss,0.0f,0.25f);
+  cfg.maxSpeedKmh=constrain(cfg.maxSpeedKmh,10.0f,150.0f);cfg.maxPowerW=constrain(cfg.maxPowerW,50.0f,2500.0f);
+  applyVirtualPowerConfig();
   prefs.begin("cyclo", false);
   prefs.putFloat("age",cfg.ageYears);prefs.putFloat("restHR",cfg.restingHR);prefs.putFloat("maxHR",cfg.maximumHR);prefs.putInt("calSex",cfg.calorieSex);prefs.putBool("massSet",cfg.massConfirmed);
   prefs.putFloat("gearRatio",  cfg.gearRatio);
   prefs.putFloat("wheelCircum",cfg.wheelCircumM);
   prefs.putFloat("riderMass",  cfg.riderMassKg);
+  prefs.putFloat("bikeMass",   cfg.bikeMassKg);
+  prefs.putFloat("vpCda",      cfg.vpCda);
+  prefs.putFloat("vpCrr",      cfg.vpCrr);
+  prefs.putFloat("vpLoss",     cfg.vpLoss);
   prefs.putFloat("maxSpeed",   cfg.maxSpeedKmh);
   prefs.putFloat("maxPower",   cfg.maxPowerW);
   prefs.putFloat("maxCad",     cfg.maxCadRpm);
@@ -3747,12 +3729,14 @@ void setup() {
     if (route) memset(route, 0, MAX_ROUTE * sizeof(RoutePoint));
     preview = (ArchivePoint*)ps_malloc(MAX_ROUTE * sizeof(ArchivePoint));
     if (preview) memset(preview, 0, MAX_ROUTE * sizeof(ArchivePoint));
-    s_sharedRoadFills = (MapProjectedSeg*)ps_malloc(1024 * sizeof(MapProjectedSeg));
+    s_sharedRoadFills = (MapProjectedSeg*)ps_malloc(8192 * sizeof(MapProjectedSeg));
+    if (s_sharedRoadFills) s_sharedRoadFillsCap = 8192;
   } else {
     track = (TrackPoint*)malloc(1024 * sizeof(TrackPoint));
     route = (RoutePoint*)malloc(MAX_ROUTE * sizeof(RoutePoint));
     preview = (ArchivePoint*)malloc(MAX_ROUTE * sizeof(ArchivePoint));
     s_sharedRoadFills = (MapProjectedSeg*)malloc(1024 * sizeof(MapProjectedSeg));
+    if (s_sharedRoadFills) s_sharedRoadFillsCap = 1024;
   }
 
   if(prefs.begin("cyclo", true)){
@@ -3837,6 +3821,7 @@ void setup() {
     Serial.printf("SDMMC: filesystem %llu MiB, used %llu MiB\n",
       SD_MMC.totalBytes() / (1024 * 1024), SD_MMC.usedBytes() / (1024 * 1024));
     SD_MMC.mkdir("/maps");
+    SD_MMC.mkdir("/saved_places");
     g_mapCache.begin();
     AsyncNavRouting::instance().loadCredentials();
     if (SD_MMC.exists("/route.json")) {
@@ -3874,6 +3859,12 @@ void setup() {
   cfg.gearRatio        = prefs.getFloat("gearRatio", cfg.gearRatio);
   cfg.wheelCircumM     = prefs.getFloat("wheelCircum", cfg.wheelCircumM);
   cfg.riderMassKg      = prefs.getFloat("riderMass", cfg.riderMassKg);
+  cfg.bikeMassKg       = constrain(prefs.getFloat("bikeMass", cfg.bikeMassKg), 5.0f, 35.0f);
+  cfg.vpCda            = constrain(prefs.getFloat("vpCda", cfg.vpCda), 0.15f, 0.80f);
+  cfg.vpCrr            = constrain(prefs.getFloat("vpCrr", cfg.vpCrr), 0.001f, 0.050f);
+  cfg.vpLoss           = constrain(prefs.getFloat("vpLoss", cfg.vpLoss), 0.0f, 0.25f);
+  if (cfg.ageYears < 12.0f || cfg.ageYears > 90.0f) cfg.ageYears = 28.0f;
+  applyVirtualPowerConfig();
   cfg.maxSpeedRide     = prefs.getFloat("maxSpdRide", 60.0f);
   cfg.maxSpeedRun      = prefs.getFloat("maxSpdRun", 20.0f);
   cfg.maxSpeedWalk     = prefs.getFloat("maxSpdWalk", 10.0f);
@@ -3909,8 +3900,15 @@ void setup() {
   AssistNowService::instance().begin();
   StravaSyncService::instance().begin();
   {
+    if (s_consecWdtMagic != 0x57445431u) {
+      s_consecWdtMagic = 0x57445431u;
+      s_consecWdtCount = 0;
+    }
     esp_reset_reason_t rr = esp_reset_reason();
-    antEnabled = (rr == ESP_RST_INT_WDT) ? false : savedAntEn;
+    if (rr == ESP_RST_INT_WDT) s_consecWdtCount++;
+    else s_consecWdtCount = 0;
+    // Only disable ANT+ on boot if 2+ consecutive INT_WDT resets occur back-to-back.
+    antEnabled = (s_consecWdtCount >= 2) ? false : savedAntEn;
     String antTrace = antGetResetTraceSummary(rr == ESP_RST_INT_WDT);
     SystemLogs::instance().begin();
     SystemLogs::instance().logBoot(rr, antTrace);
@@ -4776,17 +4774,20 @@ void loop() {
   geprcGps.poll(gpsSerial, gpsDynModel, gpsRateMs);
 
   bool idleBlank = screenBlanked && !rideStarted && !gpsWaiting && !AsyncNavRouting::instance().isNavigating();
-  imu.setStandby((sessionPaused || idleBlank) && !compass.calibrating);
-  if (!sessionPaused) {
+  bool imuWakeNeeded = !screenBlanked || compass.calibrating || (rideStarted && !sessionPaused);
+  imu.setStandby(!imuWakeNeeded);
+  if (imu.isReady()) {
     float curSpeedMps = (speedAvailable() ? ride.speedKmh : 0.0f) * (1000.0f / 3600.0f);
     bool curSpeedValid = speedAvailable();
-    imu.update(curSpeedMps, curSpeedValid, sportMode == SPORT_RUN);
+    imu.update(curSpeedMps, curSpeedValid, sportMode == SPORT_RUN, rideStarted && !sessionPaused);
     if (imu.isReady()) {
       ride.gradePercent = imu.gradePercent;
-      ride.stepCount = imu.getStepCount();
-      ride.stepCadenceSpm = imu.getCadenceSpm();
-      ride.strideLengthM = imu.getStrideLengthM();
-      ride.walkingPaceMinKm = imu.getPaceMinPerKm();
+      if (!sessionPaused) {
+        ride.stepCount = imu.getStepCount();
+        ride.stepCadenceSpm = imu.getCadenceSpm();
+        ride.strideLengthM = imu.getStrideLengthM();
+        ride.walkingPaceMinKm = imu.getPaceMinPerKm();
+      }
     }
   }
   float imuPitchRad = 0.0f, imuRollRad = 0.0f;
@@ -5334,6 +5335,7 @@ void loop() {
     else if(!buttonsOk){buttonsOk=externalPresent(0x20) && buttons.begin_I2C(0x20,&Wire);if(buttonsOk)for(int i=0;i<4;i++)buttons.pinMode(i,INPUT_PULLUP);}
     if(compass.ready && compass.lastSample && millis()-compass.lastSample > 8000) compass.ready=false;
     else if(!compass.ready && externalPresent(0x0D)) compass.begin();
+    if(!imu.isInitialized() && (externalPresent(0x6B) || externalPresent(0x6A))) imu.begin();
     if(!touchReady)initQuickTouch();
   }
 
@@ -5399,6 +5401,43 @@ void loop() {
   }
   if(!ride.gpsFixed) {ride.lat=0;ride.lon=0;preciseLat=0.0;preciseLon=0.0;nav.remainDistKm=0;lastLat=0;lastLon=0;}
 
+  static uint32_t lastVpTickMs = 0;
+  uint32_t vpNowMs = millis();
+  if (vpNowMs - lastVpTickMs >= 250UL) {
+    float vpDtSec = lastVpTickMs ? ((vpNowMs - lastVpTickMs) * 0.001f) : 0.25f;
+    lastVpTickMs = vpNowMs;
+    if (!isFootSport() && !blePowerReady) {
+      if (pressureSampleMs > 0 && lastPressurePa >= 50000.0f) {
+        virtualPower.setAtmosphere(lastPressurePa);
+      }
+      float vpSpeedMps = speedAvailable() ? max(0.0f, ride.speedKmh * (1.0f / 3.6f)) : 0.0f;
+      if (sensors.speedPhysical && vpNowMs - externalSensorMs < 5000) vpSpeedMps = max(0.0f, sensors.physSpeedKmh * (1.0f / 3.6f));
+      if (bleSpeedReady) vpSpeedMps = max(0.0f, bleSpeed * (1.0f / 3.6f));
+
+      // Derive road gradient strictly from barometric altitude delta over >= 10 m horizontal travel
+      if (vpSpeedMps >= 0.8f && altitudeAvailable() && isfinite(ride.altM)) {
+        vpHorizDistM += vpSpeedMps * min(vpDtSec, 2.0f);
+        if (!isfinite(lastVpBaroAltM)) {
+          lastVpBaroAltM = ride.altM;
+          vpHorizDistM = 0.0f;
+        } else if (vpHorizDistM >= 10.0f) {
+          float rawBaroGrade = constrain(((ride.altM - lastVpBaroAltM) / vpHorizDistM) * 100.0f, -25.0f, 25.0f);
+          baroRoadGradePct = (0.70f * baroRoadGradePct) + (0.30f * rawBaroGrade);
+          lastVpBaroAltM = ride.altM;
+          vpHorizDistM = 0.0f;
+        }
+      } else if (vpSpeedMps < 0.5f) {
+        baroRoadGradePct *= 0.90f;
+        if (fabsf(baroRoadGradePct) < 0.2f) baroRoadGradePct = 0.0f;
+      }
+
+      int vpCad = bleCadReady ? bleCad : ((sensors.cadencePhysical && vpNowMs - externalSensorMs < 5000) ? sensors.physCadenceRpm : 0);
+      virtualPower.update(vpSpeedMps, baroRoadGradePct, vpCad, vpDtSec);
+    } else if (isFootSport()) {
+      virtualPower.reset();
+    }
+  }
+
   syncExternalSensorMetrics();
   sampleSensorHistory();
   ride.vo2est = cfg.maximumHR>cfg.restingHR && cfg.restingHR>=30 ? 15.3f*cfg.maximumHR/cfg.restingHR : 0; // HR-ratio population estimate, not a live measurement.
@@ -5415,12 +5454,35 @@ void loop() {
       if (activityPoints != previousPoints || !activityFile) archiveWriteCsvSample();
       if (activityFile && !checkpointSeq && !journalFault) checkpointSample();
 
-      if(bleHRReady&&bleHR>0&&cfg.massConfirmed&&cfg.ageYears>=18&&cfg.ageYears<=80&&cfg.calorieSex&&dt<=2000){
-        float kj=cfg.calorieSex==1 ? -55.0969f+0.6309f*bleHR+0.1988f*cfg.riderMassKg+0.2017f*cfg.ageYears : -20.4022f+0.4472f*bleHR-0.1263f*cfg.riderMassKg+0.074f*cfg.ageYears;
-        calorieEstimate+=max(0.0f,kj/4.184f)*dt/60000.0f;calorieSeconds+=dt/1000;
+      if(dt<=2000){
+        float wKg = constrain(cfg.riderMassKg, 30.0f, 200.0f);
+        float age = (cfg.ageYears >= 12.0f && cfg.ageYears <= 90.0f) ? cfg.ageYears : 28.0f;
+        float addKcal = 0.0f;
+        bool calTickOk = false;
+        if(bleHRReady && bleHR >= 40 && bleHR <= 230){
+          float kjM = -55.0969f + 0.6309f * bleHR + 0.1988f * wKg + 0.2017f * age;
+          float kjF = -20.4022f + 0.4472f * bleHR - 0.1263f * wKg + 0.074f * age;
+          float kj = (cfg.calorieSex == 1) ? kjM : ((cfg.calorieSex == 2) ? kjF : 0.5f * (kjM + kjF));
+          addKcal = max(0.0f, kj / 4.184f) * ((float)dt / 60000.0f);
+          calTickOk = true;
+        } else if(!isFootSport() && (blePowerReady || virtualPowerActive) && ride.powerW > 0){
+          // Mechanical work to metabolic burn (~24% gross human cycling efficiency => ~1 kcal per kJ)
+          addKcal = (((float)ride.powerW / 1000.0f) + 0.018f) * ((float)dt / 1000.0f);
+          calTickOk = true;
+        } else if(speedAvailable() && ride.speedKmh >= 0.8f){
+          float met = (sportMode == SPORT_WALK) ? constrain(2.0f + 0.65f * ride.speedKmh, 2.3f, 6.5f)
+                    : ((sportMode == SPORT_RUN) ? constrain(4.0f + 0.90f * ride.speedKmh, 6.0f, 15.0f)
+                                                : constrain(3.5f + 0.30f * ride.speedKmh, 3.5f, 12.0f));
+          addKcal = (met * 3.5f * wKg / 200.0f) * ((float)dt / 60000.0f);
+          calTickOk = true;
+        }
+        if(calTickOk){
+          calorieEstimate += addKcal;
+          calorieSeconds += dt / 1000;
+        }
       }
       if(bleHRReady && bleHR > 0 && bleHR < 255){hrSum+=bleHR;hrSamples++;hrMax=max(hrMax,(int)bleHR);hrMin=min(hrMin,(int)bleHR);}
-      if(!isFootSport() && blePowerReady && blePower >= 0){powerSum+=blePower;powerSamples++;}
+      if(!isFootSport() && (blePowerReady || virtualPowerActive) && ride.powerW >= 0){powerSum+=ride.powerW;powerSamples++;}
       if(isFootSport() && imu.isReady() && ride.stepCadenceSpm > 0){
         footCadSum += (uint64_t)ride.stepCadenceSpm;
         footCadSamples++;
@@ -5553,14 +5615,14 @@ void loop() {
       int32_t latE6, lonE6, vLatE6, vLonE6;
       int cadence, power, heading, routeL, trackL;
       int16_t arcStep, promptSec, scrollPos;
-      uint16_t hrVal, navDist5;
+      uint16_t hrVal, calKcal, navDist5;
       uint8_t screen, zoom, vZoom, theme, ble, wifiMode, wifiStatus, gpsFixed, gpsReady, sats;
       uint8_t aPaused, rPaused, endConf, batPct, batChg, batPhase;
-      uint8_t locked, lockMode, lockM3, blanked, sensorMask, navActive, navTurn, tilePend;
+      uint8_t locked, lockMode, lockM3, blanked, sensorMask, navActive, navTurn, tilePend, cadPhase;
       int8_t ctrlSlider;
     };
     int cHeading = (compass.ready && isfinite(compass.heading)) ? (int)roundf(compass.heading) : ride.heading;
-    int16_t activeScroll = (int16_t)(quickOpen ? quickScroll : (welcomeOpen ? (homePage == HOME_APPS ? appsScroll : (homePage == HOME_SETTINGS ? settingsScroll : archiveScroll)) : 0));
+    int16_t activeScroll = (int16_t)(quickOpen ? quickScroll : (welcomeOpen ? (homePage == HOME_APPS ? appsScroll : (homePage == HOME_SETTINGS ? settingsScroll : (homePage == HOME_ACTIVITY_SETTINGS ? activitySettingsScroll : archiveScroll))) : 0));
     float gaugeMax = (sportMode == SPORT_WALK) ? cfg.maxSpeedWalk : ((sportMode == SPORT_RUN) ? cfg.maxSpeedRun : cfg.maxSpeedRide);
     int16_t arcStep = (gaugeMax > 0.1f && activityRecording()) ? (int16_t)lroundf(1080.0f * constrain(s_dashArcSpeed / gaugeMax, 0.0f, 1.0f)) : 0;
     int16_t promptSec = (s_manualResumePromptOpen && rideStarted && ridePaused)
@@ -5578,9 +5640,33 @@ void loop() {
       antQuickScanMs = 0;
       uiRevision++;
     }
+    if (kbPressedKey >= 0 && (millis() - kbPressedMs >= 165UL)) {
+      kbPressedKey = -1;
+      uiRevision++;
+    }
+    if (mapSaveToastMs > 0 && (millis() - mapSaveToastMs >= 2400UL)) {
+      mapSaveToastMs = 0;
+      mapSaveToastMsg = "";
+      uiRevision++;
+    }
+    if (mapNavWaitingNet && AsyncNavRouting::instance().hasNoConnectableNetwork()) {
+      AsyncNavRouting::instance().clearNoConnectableNetwork();
+      mapNavWaitingNet = false;
+      if (welcomeOpen && !quickOpen && homePage == HOME_MAPS && mapSavedView == 0) {
+        mapOptionsOpen = false;
+        mapSavePlaceKbOpen = false;
+        mapSavedView = 3;
+        uiRevision++;
+      }
+    } else if (mapNavWaitingNet && !AsyncNavRouting::instance().isFetchingRoute() &&
+               (AsyncNavRouting::instance().isNavigating() || WiFi.status() == WL_CONNECTED)) {
+      mapNavWaitingNet = false;
+    }
+    if (s_consecWdtCount && millis() > 30000UL) s_consecWdtCount = 0;
     bool needFastUi = (gpsWaiting || gpsRadarInspector || countdownStart || countdownGoStart ||
                        StravaSyncService::instance().isUploading() ||
-                       ((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_HEARTRATE)) ||
+                       ((welcomeOpen || quickOpen) && (homePage == HOME_COMPASS || homePage == HOME_HEARTRATE ||
+                       (homePage == HOME_SENSORS && (sensScanPhase != SCAN_IDLE || bleIsWaiting() || sensorSliderDragging)))) ||
                        isScrollingActive());
     bool tbtFlashing = AsyncNavRouting::instance().isTurnAlertActive();
     bool needBlink = (batteryAlert || (rideStarted && !ridePaused && !autoPaused) || !ride.gpsFixed || !bleReady || tbtFlashing);
@@ -5605,6 +5691,7 @@ void loop() {
       bleCadReady ? bleCad : ride.cadenceRpm, blePowerReady ? blePower : ride.powerW, cHeading, routeLen, trackLen,
       arcStep, promptSec, activeScroll,
       (uint16_t)(bleHRReady ? bleHR : 0),
+      (uint16_t)(calorieSeconds > 0 ? lroundf(calorieEstimate) : 0),
       (uint16_t)(AsyncNavRouting::instance().getDistanceToNextTurnM() / 5.0f),
       (uint8_t)(welcomeOpen ? (int)homePage : (int)currentScreen), (uint8_t)mapZoom, (uint8_t)mapViewerZoom,
       (uint8_t)darkTheme, (uint8_t)bleCount(),
@@ -5616,6 +5703,7 @@ void loop() {
       (uint8_t)AsyncNavRouting::instance().isNavigating(),
       AsyncNavRouting::instance().getCurrentTurnIndex(),
       (uint8_t)g_mapCache.hasPendingTiles,
+      (uint8_t)((quickOpen || (!welcomeOpen && currentScreen == SCR_DASH && !isFootSport())) ? cadenceAnimPhase() : 0),
       (int8_t)controlSliderOffset
     };
     static UIState prevState = {};

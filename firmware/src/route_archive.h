@@ -24,13 +24,15 @@ static bool mapPanGesture = false;
 static double startPanLat = 0.0;
 static double startPanLon = 0.0;
 
-// Graph cache for HR, Speed, and Power so we never re-read SD CSV on every screen redraw:
+// Graph cache for HR, Speed, Power, and Cadence so we never re-read SD CSV on every screen redraw:
 static float archiveHrValues[100];
 static float archiveSpeedValues[100];
 static float archivePowerValues[100];
+static float archiveCadenceValues[100];
 static float archiveHrTop = 0;
 static float archiveSpeedTop = 0;
 static float archivePowerTop = 0;
+static float archiveCadenceTop = 0;
 static bool archiveCsvLoaded = false;
 
 static uint32_t parseIsoEpoch(const char* s){
@@ -56,6 +58,7 @@ static uint32_t parseIsoEpoch(const char* s){
 // Fast stream-buffered GPX parser (4096-byte blocks, zero heap thrashing, ~50-80ms total)
 static bool readGPX(String path){
   previewLen=0;previewKm=0;previewGain=0;previewElevation=false;previewPath=path;
+  if(!preview)return false;
   uint32_t count=0;
   uint32_t t0Sec=0,tEndSec=0;
   uint32_t gpxHrSum=0,gpxHrCount=0;float gpxHrMax=0;
@@ -305,18 +308,20 @@ static bool readGPX(String path){
   return previewLen>=2;
 }
 
-static void loadArchiveCsv(String csvPath){
+static bool loadArchiveCsv(String csvPath){
   File f=SD_MMC.open(csvPath,FILE_READ);
-  if(!f)return; // Preserve GPX-loaded HR/Speed data if CSV does not exist!
+  if(!f)return false; // Preserve GPX-loaded HR/Speed data if CSV does not exist!
 
   archiveCsvLoaded=false;
   archiveHrTop=0;
   archiveSpeedTop=0;
   archivePowerTop=0;
+  archiveCadenceTop=0;
   for(int i=0;i<100;i++){
     archiveHrValues[i]=NAN;
     archiveSpeedValues[i]=NAN;
     archivePowerValues[i]=NAN;
+    archiveCadenceValues[i]=NAN;
   }
 
   uint32_t duration = archiveSummary["elapsedSeconds"].is<uint32_t>() && archiveSummary["elapsedSeconds"].as<uint32_t>() > 0
@@ -327,16 +332,21 @@ static void loadArchiveCsv(String csvPath){
   size_t fsz = f.size();
   if (fsz > 64) {
     f.seek(fsz - 64);
-    String tail = f.readString();
-    int lastNl = tail.lastIndexOf('\n');
-    if (lastNl > 0) {
-      int prevNl = tail.lastIndexOf('\n', lastNl - 1);
-      String lastLine = tail.substring(prevNl >= 0 ? prevNl + 1 : 0, lastNl);
-      lastLine.trim();
-      long endSec = strtol(lastLine.c_str(), nullptr, 10);
-      if (endSec > (long)duration) {
-        duration = (uint32_t)endSec;
-        archiveSummary["elapsedSeconds"] = duration;
+    char tailBuf[68];
+    int rlen = f.read((uint8_t*)tailBuf, 64);
+    if (rlen > 0) {
+      tailBuf[rlen] = '\0';
+      String tail(tailBuf);
+      int lastNl = tail.lastIndexOf('\n');
+      if (lastNl > 0) {
+        int prevNl = tail.lastIndexOf('\n', lastNl - 1);
+        String lastLine = tail.substring(prevNl >= 0 ? prevNl + 1 : 0, lastNl);
+        lastLine.trim();
+        long endSec = strtol(lastLine.c_str(), nullptr, 10);
+        if (endSec > (long)duration) {
+          duration = (uint32_t)endSec;
+          archiveSummary["elapsedSeconds"] = duration;
+        }
       }
     }
     f.seek(0);
@@ -345,9 +355,21 @@ static void loadArchiveCsv(String csvPath){
   const int CHUNK_SIZE=2048;
   PsramScratch bufGuard(CHUNK_SIZE+128);
   char* buf=bufGuard.p;
-  if(!buf)return;
+  if(!buf){ f.close(); return false; }
+  struct CsvBuckets {
+    float hrSum[100], spdSum[100], pwrSum[100], cadSum[100];
+    uint16_t hrCnt[100], spdCnt[100], pwrCnt[100], cadCnt[100];
+  };
+  PsramScratch bktGuard(sizeof(CsvBuckets));
+  if(!bktGuard.p){ f.close(); return false; }
+  CsvBuckets* bkts = (CsvBuckets*)bktGuard.p;
+  memset(bkts, 0, sizeof(CsvBuckets));
   int carry=0;
   bool headerSkipped=false;
+
+  uint64_t csvHrSum=0, csvCadSum=0, csvPwrSum=0;
+  uint32_t csvHrCount=0, csvCadCount=0, csvPwrCount=0;
+  int csvHrMax=0, csvHrMin=255, csvCadMax=0, csvPwrMax=0;
 
   while(true){
     int toRead=CHUNK_SIZE-carry;
@@ -374,44 +396,71 @@ static void loadArchiveCsv(String csvPath){
       if(!c1)continue;
       char *c2=strchr(c1+1,',');
       if(!c2)continue;
+      char *c3=strchr(c2+1,',');
+      char *c4=c3 ? strchr(c3+1,',') : nullptr;
+      char *c5=c4 ? strchr(c4+1,',') : nullptr;
 
       long sec=strtol(line,nullptr,10);
-      int bucket=constrain((int)(sec*99/max(1UL,(unsigned long)duration)),0,99);
+      if(sec < 0) sec = 0;
+      long long durDiv = max(1LL, (long long)duration);
+      int bucket=constrain((int)(((long long)sec * 99LL) / durDiv), 0, 99);
 
       if(c1+1<c2){
         float hr=strtof(c1+1,nullptr);
-        if(hr>0){
-          archiveHrValues[bucket]=hr;
-          if(hr>archiveHrTop)archiveHrTop=hr;
+        if(hr>30.0f && hr<250.0f){
+          bkts->hrSum[bucket]+=hr;
+          bkts->hrCnt[bucket]++;
+          int hrInt=(int)lroundf(hr);
+          csvHrSum+=(uint64_t)hrInt;
+          csvHrCount++;
+          if(hrInt>csvHrMax) csvHrMax=hrInt;
+          if(hrInt<csvHrMin) csvHrMin=hrInt;
         }
       }
       float spd = -1.0f;
-      if(*(c2+1)!='\0'){
+      if(c2 && (!c3 || c2+1<c3) && *(c2+1)!='\0'){
         spd=strtof(c2+1,nullptr);
-        if(spd>=0){
-          archiveSpeedValues[bucket]=spd;
+        if(spd>=0.0f && spd<150.0f){
+          bkts->spdSum[bucket]+=spd;
+          bkts->spdCnt[bucket]++;
           if(spd>archiveSpeedTop)archiveSpeedTop=spd;
         }
       }
 
-      // Check for explicit 4th column (power) in CSV
+      // Parse 4th column (power) if non-empty
       float pwr = -1.0f;
-      char *c3 = strchr(c2 + 1, ',');
-      if(c3 && *(c3 + 1) != '\0'){
+      if(c3 && c4 && (c3 + 1 < c4)){
         pwr = strtof(c3 + 1, nullptr);
+        if(pwr >= 0.0f && pwr < 3000.0f){
+          csvPwrSum += (uint64_t)lroundf(pwr);
+          csvPwrCount++;
+          if((int)lroundf(pwr) > csvPwrMax) csvPwrMax = (int)lroundf(pwr);
+        }
       }
-      // If no explicit power in CSV, estimate power from speed physics
+      // If no explicit power in CSV, estimate power from speed physics using rider/bike config
       if(pwr <= 0.0f && spd > 1.0f){
         float vMps = spd * (1.0f / 3.6f);
-        // Standard cycling physics: rolling resistance (3.7 * v) + aero drag (0.20 * v^3)
-        // normalized through ~97% drivetrain efficiency
-        float pRoll = 3.7f * vMps;
-        float pAero = 0.20f * (vMps * vMps * vMps);
-        pwr = (pRoll + pAero) / 0.97f;
+        float totMass = max(30.0f, cfg.riderMassKg + cfg.bikeMassKg);
+        float fRoll = totMass * 9.80665f * cfg.vpCrr;
+        float fAero = 0.5f * 1.18f * cfg.vpCda * vMps * vMps;
+        float denom = max(0.50f, 1.0f - cfg.vpLoss);
+        pwr = ((fRoll + fAero) * vMps) / denom;
       }
       if(pwr > 0.0f){
-        archivePowerValues[bucket] = pwr;
-        if(pwr > archivePowerTop) archivePowerTop = pwr;
+        bkts->pwrSum[bucket] += pwr;
+        bkts->pwrCnt[bucket]++;
+      }
+
+      // Parse 5th column (cadence) if non-empty
+      if(c4 && (!c5 || c4 + 1 < c5) && *(c4 + 1) != '\0' && *(c4 + 1) != ','){
+        int cad = atoi(c4 + 1);
+        if(cad > 0 && cad <= 250){
+          bkts->cadSum[bucket] += (float)cad;
+          bkts->cadCnt[bucket]++;
+          csvCadSum += (uint64_t)cad;
+          csvCadCount++;
+          if(cad > csvCadMax) csvCadMax = cad;
+        }
       }
     }
 
@@ -427,7 +476,103 @@ static void loadArchiveCsv(String csvPath){
   }
 
   f.close();
+  for(int i=0;i<100;i++){
+    if(bkts->hrCnt[i]>0){
+      archiveHrValues[i]=(float)(bkts->hrSum[i]/bkts->hrCnt[i]);
+      if(archiveHrValues[i]>archiveHrTop) archiveHrTop=archiveHrValues[i];
+    }
+    if(bkts->spdCnt[i]>0){
+      archiveSpeedValues[i]=(float)(bkts->spdSum[i]/bkts->spdCnt[i]);
+      if(archiveSpeedValues[i]>archiveSpeedTop) archiveSpeedTop=archiveSpeedValues[i];
+    }
+    if(bkts->pwrCnt[i]>0){
+      archivePowerValues[i]=(float)(bkts->pwrSum[i]/bkts->pwrCnt[i]);
+      if(archivePowerValues[i]>archivePowerTop) archivePowerTop=archivePowerValues[i];
+    }
+    if(bkts->cadCnt[i]>0){
+      archiveCadenceValues[i]=(float)(bkts->cadSum[i]/bkts->cadCnt[i]);
+      if(archiveCadenceValues[i]>archiveCadenceTop) archiveCadenceTop=archiveCadenceValues[i];
+    }
+  }
+
+  // Smoothly interpolate short sensor dropout gaps so charts don't plummet to zero
+  auto interpolateGaps = [](float* arr, int maxSpan) {
+    int i = 0;
+    while (i < 100) {
+      if (isfinite(arr[i]) && arr[i] > 0.0f) { i++; continue; }
+      int left = i - 1;
+      int right = i;
+      while (right < 100 && !(isfinite(arr[right]) && arr[right] > 0.0f)) right++;
+      if (left >= 0 && right < 100 && (right - left - 1) <= maxSpan) {
+        float v0 = arr[left], v1 = arr[right];
+        int gap = right - left;
+        for (int k = 1; k < gap; k++) {
+          arr[left + k] = v0 + (v1 - v0) * ((float)k / (float)gap);
+        }
+      }
+      i = right + 1;
+    }
+  };
+  interpolateGaps(archiveHrValues, 15);
+  interpolateGaps(archiveSpeedValues, 8);
+  interpolateGaps(archivePowerValues, 8);
+  interpolateGaps(archiveCadenceValues, 8);
+
+  bool enriched = false;
+  if(csvHrCount > 0 && (!archiveSummary["avgHeartRate"].is<float>() || archiveSummary["avgHeartRate"].as<float>() <= 1.0f)){
+    float avgHr = (float)csvHrSum / (float)csvHrCount;
+    archiveSummary["avgHeartRate"] = avgHr;
+    archiveSummary["maxHeartRate"] = csvHrMax;
+    if(csvHrMin < 255) archiveSummary["minHeartRate"] = csvHrMin;
+    enriched = true;
+  }
+  if(!archiveSummary["caloriesEstimate"].is<float>() || archiveSummary["caloriesEstimate"].as<float>() <= 0.1f){
+    uint32_t actSec = archiveSummary["seconds"] | (archiveSummary["movingSeconds"] | duration);
+    if(actSec > 0){
+      float wKg = constrain(cfg.riderMassKg, 30.0f, 200.0f);
+      float age = (cfg.ageYears >= 12.0f && cfg.ageYears <= 90.0f) ? cfg.ageYears : 28.0f;
+      float avgHr = (csvHrCount > 0) ? ((float)csvHrSum / (float)csvHrCount)
+                  : (archiveSummary["avgHeartRate"].is<float>() ? archiveSummary["avgHeartRate"].as<float>() : 0.0f);
+      float cal = 0.0f;
+      if(avgHr >= 40.0f && avgHr <= 230.0f){
+        float kjM = -55.0969f + 0.6309f * avgHr + 0.1988f * wKg + 0.2017f * age;
+        float kjF = -20.4022f + 0.4472f * avgHr - 0.1263f * wKg + 0.074f * age;
+        float kj = (cfg.calorieSex == 1) ? kjM : ((cfg.calorieSex == 2) ? kjF : 0.5f * (kjM + kjF));
+        cal = max(0.0f, kj / 4.184f) * ((float)actSec / 60.0f);
+      } else if(csvPwrCount > 0){
+        float avgP = (float)csvPwrSum / (float)csvPwrCount;
+        cal = ((avgP / 1000.0f) + 0.018f) * (float)actSec;
+      } else {
+        float avgSpd = archiveSummary["avgSpeedKmh"].is<float>() ? archiveSummary["avgSpeedKmh"].as<float>() : 0.0f;
+        if(avgSpd <= 0.1f && previewKm > 0.01f) avgSpd = previewKm / ((float)actSec / 3600.0f);
+        if(avgSpd >= 0.5f){
+          String spStr = archiveSummary["sport"].is<const char*>() ? String(archiveSummary["sport"].as<const char*>()) : csvPath;
+          spStr.toLowerCase();
+          float met = (spStr.indexOf("walk") >= 0) ? constrain(2.0f + 0.65f * avgSpd, 2.3f, 6.5f)
+                    : ((spStr.indexOf("run") >= 0) ? constrain(4.0f + 0.90f * avgSpd, 6.0f, 15.0f)
+                                                   : constrain(3.5f + 0.30f * avgSpd, 3.5f, 12.0f));
+          cal = (met * 3.5f * wKg / 200.0f) * ((float)actSec / 60.0f);
+        }
+      }
+      if(cal > 0.5f){
+        archiveSummary["caloriesEstimate"] = cal;
+        enriched = true;
+      }
+    }
+  }
+  if(csvCadCount > 0 && (!archiveSummary["avgCadence"].is<float>() || archiveSummary["avgCadence"].as<float>() <= 0.1f)){
+    archiveSummary["avgCadence"] = (float)csvCadSum / (float)csvCadCount;
+    archiveSummary["maxCadence"] = csvCadMax;
+    enriched = true;
+  }
+  if(csvPwrCount > 0 && (!archiveSummary["avgPowerW"].is<float>() || archiveSummary["avgPowerW"].as<float>() <= 0.1f)){
+    archiveSummary["avgPowerW"] = (float)csvPwrSum / (float)csvPwrCount;
+    archiveSummary["maxPowerW"] = csvPwrMax;
+    enriched = true;
+  }
+
   archiveCsvLoaded=true;
+  return enriched;
 }
 
 static void loadArchive(String path){
@@ -480,14 +625,14 @@ static void loadArchive(String path){
     else if(SD_MMC.exists("/routes/"+fn)) csvP="/routes/"+fn;
     else if(SD_MMC.exists("/"+fn)) csvP="/"+fn;
   }
-  loadArchiveCsv(csvP);
+  bool csvEnriched = loadArchiveCsv(csvP);
 
   if(completedText=="Completion unavailable" && previewLen>=2){
     completedText=String(previewKm,2)+" km completed";
   }
 
-  // Auto-cache / refresh updated summary on SD card only if newly calculated
-  if(!hadSummary && archiveSummary.size() > 0){
+  // Auto-cache / refresh updated summary on SD card if newly created or backfilled from CSV
+  if((!hadSummary || csvEnriched) && archiveSummary.size() > 0){
     File sf = SD_MMC.open(summary, FILE_WRITE);
     if(sf){
       serializeJson(archiveSummary, sf);
@@ -501,8 +646,8 @@ static void previewDraw(int y, int h, bool showControls = true) {
   const int cardX = showControls ? 8 : 6;
   const int cardW = showControls ? 224 : 228;
   const int cardR = showControls ? 20 : 8;
-  const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xF79D;
-  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xD69A;
+  const uint16_t terrainBg = darkTheme ? 0x18E3 : 0xE71B;
+  const uint16_t mapBorder = darkTheme ? 0x2945 : 0xC618;
   display.fillRoundRect(cardX, y, cardW, h, cardR, terrainBg);
   display.drawRoundRect(cardX, y, cardW, h, cardR, mapBorder);
 
@@ -599,7 +744,7 @@ static void previewDraw(int y, int h, bool showControls = true) {
     const uint16_t parkBorder  = darkTheme ? 0x1222 : 0xAE30;
     const uint16_t waterFill   = darkTheme ? 0x1A36 : 0x9E5F;
     const uint16_t waterBorder = darkTheme ? 0x1171 : 0x7CD8;
-    const uint16_t roadCasing  = darkTheme ? 0x3186 : 0xD69A;
+    const uint16_t roadCasing  = darkTheme ? 0x3186 : 0xC618;
     const uint16_t roadFill    = darkTheme ? 0x52AA : 0xFFFF;
 
     // -----------------------------------------------------------------
@@ -899,7 +1044,7 @@ static void drawActivitySquareMap(int x, int y, int w, int h) {
   display.fillRoundRect(x, y, w, h, 10, uiCard());
   if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
 
-  if (previewLen < 2) {
+  if (!preview || previewLen < 2) {
     drawCustomIcon(display, x + 8, y + 8, uiFg(), CustomIcon::routeMapIcon, 20, 20);
     centeredLabel(x, y + h / 2 - 4, w, "No GPX", 1, uiMuted());
     return;
@@ -947,8 +1092,8 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
   display.fillRoundRect(x, y, w, h, 10, uiCard());
   if (!darkTheme) display.drawRoundRect(x, y, w, h, 10, 0xD69A);
 
-  float *vals = (col == 1 ? archiveHrValues : (col == 2 ? archiveSpeedValues : archivePowerValues));
-  float top = (col == 1 ? archiveHrTop : (col == 2 ? archiveSpeedTop : archivePowerTop));
+  float *vals = (col == 1 ? archiveHrValues : (col == 2 ? archiveSpeedValues : (col == 4 ? archiveCadenceValues : archivePowerValues)));
+  float top = (col == 1 ? archiveHrTop : (col == 2 ? archiveSpeedTop : (col == 4 ? archiveCadenceTop : archivePowerTop)));
 
   // Header: Icon on left (square 24x24), max metric on right (size 2), center aligned vertically with each other
   if (col == 1) {
@@ -962,6 +1107,12 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
     String metricStr = (top > 0) ? (String(top, 1) + " KMPH") : "-- KMPH";
     int tw = textWidth(metricStr, 2);
     label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
+  } else if (col == 4) {
+    const uint16_t cadCol = darkTheme ? 0xFB40 : 0xD400; // Vibrant orange/amber matching sensors RPM card
+    drawCustomIcon(display, x + 10, y + 8, cadCol, CustomIcon::cadenceCrankIcon, 24, 24);
+    String metricStr = (top > 0) ? (String((int)lroundf(top)) + " RPM") : "-- RPM";
+    int tw = textWidth(metricStr, 2);
+    label(x + w - 10 - tw, y + 11, metricStr, 2, uiFg());
   } else {
     const uint16_t powerCol = 0xFE20; // Vibrant Gold / Amber (#F5A623)
     drawCustomIcon(display, x + 10, y + 8, powerCol, CustomIcon::powerIcon, 24, 24);
@@ -971,13 +1122,14 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
   }
 
   if (!archiveCsvLoaded || top <= 0) {
-    centeredLabel(x, y + h / 2 + 6, w, col == 1 ? "No heart rate data" : (col == 2 ? "No speed data" : "No power data"), 1, uiMuted());
+    const char* emptyMsg = (col == 1) ? "No heart rate data" : ((col == 2) ? "No speed data" : ((col == 4) ? "No cadence data" : "No power data"));
+    centeredLabel(x, y + h / 2 + 6, w, emptyMsg, 1, uiMuted());
     return;
   }
 
-  const uint16_t fillColor   = (col == 1 ? (darkTheme ? 0x58E4 : 0xFCCF) : (col == 2 ? (darkTheme ? 0x1229 : 0xCFBF) : (darkTheme ? 0x52E0 : 0xFEC0))); // HR rose, Speed teal, Power warm amber
-  const uint16_t lineColor   = (col == 1 ? (darkTheme ? 0x8926 : 0xE8A6) : (col == 2 ? (darkTheme ? 0x1B2E : 0x2475) : (darkTheme ? 0xFE20 : 0xD500)));
-  const uint16_t peakDotCol  = (col == 1 ? 0xF800 : (col == 2 ? (darkTheme ? 0x475F : 0x03D4) : (darkTheme ? 0xFE20 : 0xD500)));
+  const uint16_t fillColor   = (col == 1 ? (darkTheme ? 0x58E4 : 0xFCCF) : (col == 2 ? (darkTheme ? 0x1229 : 0xCFBF) : (col == 4 ? (darkTheme ? 0x5180 : 0xFDE7) : (darkTheme ? 0x52E0 : 0xFEC0))));
+  const uint16_t lineColor   = (col == 1 ? (darkTheme ? 0x8926 : 0xE8A6) : (col == 2 ? (darkTheme ? 0x1B2E : 0x2475) : (col == 4 ? (darkTheme ? 0xFB40 : 0xD400) : (darkTheme ? 0xFE20 : 0xD500))));
+  const uint16_t peakDotCol  = (col == 1 ? 0xF800 : (col == 2 ? (darkTheme ? 0x475F : 0x03D4) : (col == 4 ? (darkTheme ? 0xFB40 : 0xD400) : (darkTheme ? 0xFE20 : 0xD500))));
 
   const int Y_base = y + h - 5;
   const int Y_top = y + 32;
@@ -987,8 +1139,8 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
 
   int peakI = -1;
   float peakVal = -1.0f;
-  int polyX[100];
-  int polyY[100];
+  static int16_t polyX[100];
+  static int16_t polyY[100];
 
   for (int i = 0; i < 100; i++) {
     polyX[i] = x + 10 + (int)(i * 2.04f);
@@ -997,11 +1149,12 @@ static void drawActivityGraph(int x, int y, int w, int h, int col) {
       if (v > peakVal) { peakVal = v; peakI = i; }
       polyY[i] = Y_base - constrain((int)(v * H_graph / max(1.0f, top)), 1, H_graph);
     } else {
-      polyY[i] = Y_base;
+      polyY[i] = -1;
     }
   }
 
   for (int i = 0; i < 99; i++) {
+    if (polyY[i] < 0 || polyY[i + 1] < 0) continue;
     int x0 = polyX[i];
     int x1 = polyX[i + 1];
     int y0 = polyY[i];

@@ -23,6 +23,11 @@ struct BleSlot {
  uint32_t wheel=0; uint16_t wheelTime=0,crank=0,crankTime=0;
  bool wheelBase=false,crankBase=false;
  uint32_t wheelPktMs=0,wheelNewRevMs=0,crankPktMs=0,crankNewRevMs=0;
+ int8_t batteryPct=-1;
+ char mfgName[20]={0};
+ char fwRev[16]={0};
+ uint32_t connectedAtMs=0;
+ uint32_t dataPkts=0;
 };
 
 enum SensorProto : uint8_t { PROTO_NONE=0, PROTO_BLE=1, PROTO_ANT=2 };
@@ -234,16 +239,20 @@ static void bleNotify(NimBLERemoteCharacteristic*c,uint8_t*p,size_t n,bool){
     } else if(hr>0){
      s.rrMs=(uint16_t)(60000UL/hr);
     }
-    if(hr>0&&hr<=250){s.hr=hr;s.hrMs=now;s.hrPkts++;s.lastBeatMs=now;}
+    if(hr>0&&hr<=250){s.hr=hr;s.hrMs=now;s.hrPkts++;s.dataPkts++;s.lastBeatMs=now;}
    }
   }else if(c->getUUID()==NimBLEUUID((uint16_t)0x2A5B)){
    if(n<1)break;size_t need=1+((p[0]&1)?6:0)+((p[0]&2)?4:0);if(n<need)break;
+   s.dataPkts++;
    int off=1;if(p[0]&1){bleRotation(s,p+off,true,1024);off+=6;}if(p[0]&2)bleRotation(s,p+off,false,1024);
   }else if(c->getUUID()==NimBLEUUID((uint16_t)0x2A63)){
    if(n<4)break;uint16_t f=bu16(p);size_t off=4+((f&1)?1:0)+((f&4)?2:0);
    size_t need=off+((f&16)?6:0)+((f&32)?4:0);if(n<need)break;
+   s.dataPkts++;
    int power=(int16_t)bu16(p+2);if(power>=-2000&&power<=5000){s.power=power;s.powerMs=millis();}
    if(f&16){bleRotation(s,p+off,true,2048);off+=6;}if(f&32)bleRotation(s,p+off,false,1024);
+  }else if(c->getUUID()==NimBLEUUID((uint16_t)0x2A19)){
+   if(n>=1 && p[0]<=100) s.batteryPct=(int8_t)p[0];
   }break;
  }
  xSemaphoreGive(bleMutex);
@@ -323,6 +332,11 @@ static bool bleConnect(int i,bool interactive=false,int targetCat=0,uint32_t con
  s.wheelBase=s.crankBase=false;
  s.hrMs=s.cadMs=s.speedMs=s.powerMs=s.lastBeatMs=0;
  s.hrPkts=0;
+ s.dataPkts=0;
+ s.batteryPct=-1;
+ s.mfgName[0]=0;
+ s.fwRev[0]=0;
+ s.connectedAtMs=0;
  xSemaphoreGive(bleMutex);
  if(!s.client){
   auto client=NimBLEDevice::createClient();
@@ -352,6 +366,40 @@ static bool bleConnect(int i,bool interactive=false,int targetCat=0,uint32_t con
   Serial.printf("HRDBG services=%u\n",unsigned(services.size()));
   for(auto service:services){
    Serial.printf("HRDBG service=%s\n",service->getUUID().toString().c_str());
+   if(service->getUUID()==NimBLEUUID((uint16_t)0x180F)){
+    auto bc=service->getCharacteristic(NimBLEUUID((uint16_t)0x2A19));
+    if(bc && bc->canRead()){
+     std::string bv=bc->readValue();
+     if(!bv.empty() && (uint8_t)bv[0]<=100){
+      xSemaphoreTake(bleMutex,portMAX_DELAY);
+      s.batteryPct=(int8_t)(uint8_t)bv[0];
+      xSemaphoreGive(bleMutex);
+     }
+     if(bc->canNotify() && bc->getDescriptor(NimBLEUUID(uint16_t(0x2902)))) bc->subscribe(true,bleNotify,true);
+    }
+    continue;
+   }
+   if(service->getUUID()==NimBLEUUID((uint16_t)0x180A)){
+    auto mc=service->getCharacteristic(NimBLEUUID((uint16_t)0x2A29));
+    if(mc && mc->canRead()){
+     std::string mv=mc->readValue();
+     if(!mv.empty()){
+      xSemaphoreTake(bleMutex,portMAX_DELAY);
+      snprintf(s.mfgName,sizeof(s.mfgName),"%s",mv.c_str());
+      xSemaphoreGive(bleMutex);
+     }
+    }
+    auto fc=service->getCharacteristic(NimBLEUUID((uint16_t)0x2A26));
+    if(fc && fc->canRead()){
+     std::string fv=fc->readValue();
+     if(!fv.empty()){
+      xSemaphoreTake(bleMutex,portMAX_DELAY);
+      snprintf(s.fwRev,sizeof(s.fwRev),"%s",fv.c_str());
+      xSemaphoreGive(bleMutex);
+     }
+    }
+    continue;
+   }
    for(int j=0;j<3;j++){
     if(service->getUUID()!=NimBLEUUID(svc[j]))continue;
     if(j==0)fail="No HR field";
@@ -382,6 +430,7 @@ static bool bleConnect(int i,bool interactive=false,int targetCat=0,uint32_t con
  bool got=s.hrPkts>0;
  bool ok=subscribed && (!wantHr || (hrSub && got)) && cl->isConnected();
  s.connected=ok;
+ if(ok) s.connectedAtMs=millis();
  xSemaphoreGive(bleMutex);
  if(!cl->isConnected())fail="Link lost";
  else if(hrSub&&!got)fail="No BPM yet";
@@ -1206,11 +1255,23 @@ struct SensorHistoryBuf {
  uint8_t count = 0;
  uint8_t head = 0;
  uint32_t lastSampleMs = 0;
- void clear() { count = 0; head = 0; lastSampleMs = 0; }
+ double sum = 0.0;
+ uint32_t totalCount = 0;
+ float peakVal = 0.0f;
+ void clear() { count = 0; head = 0; lastSampleMs = 0; sum = 0.0; totalCount = 0; peakVal = 0.0f; }
  void push(float v) {
   vals[head] = v;
   head = (head + 1) % SENS_HIST_MAX;
   if (count < SENS_HIST_MAX) count++;
+  sum += (double)v;
+  totalCount++;
+  if (v > peakVal) peakVal = v;
+ }
+ float average() const {
+  return (totalCount > 0) ? (float)(sum / (double)totalCount) : 0.0f;
+ }
+ float sessionMax() const {
+  return peakVal;
  }
  float getOldest(int idx) const {
   if (idx < 0 || idx >= count) return 0.0f;
@@ -1219,6 +1280,83 @@ struct SensorHistoryBuf {
  }
 };
 static SensorHistoryBuf sensHist[4];
+
+struct BoundSensorUiDetails {
+ bool isBle = false;
+ bool connected = false;
+ int8_t batPct = -1;
+ uint8_t batStatus = 0; // ANT+ 1=New..5=Crit
+ float batVolts = 0.0f;
+ int8_t rssi = 0;
+ uint32_t pkts = 0;
+ uint16_t antDevNum = 0;
+ uint8_t antDevType = 0;
+ uint8_t antMfgId = 0;
+ uint8_t antHwVer = 0, antSwVer = 0, antModel = 0;
+ uint16_t rrMs = 0;
+ uint32_t validTurns = 0;
+ uint32_t connectedAtMs = 0;
+ char addr[24] = {0};
+ char mfgName[20] = {0};
+ char fwRev[16] = {0};
+ char status[48] = {0};
+};
+
+static BoundSensorUiDetails getBoundSensorUiDetails(int catIdx) {
+ BoundSensorUiDetails d{};
+ if (catIdx < 0 || catIdx >= 4) return d;
+ SensorCatBinding bind{};
+ if (bleMutex) {
+  xSemaphoreTake(bleMutex, portMAX_DELAY);
+  bind = sensCatBind[catIdx];
+  if (bind.proto == PROTO_BLE) {
+   d.isBle = true;
+   snprintf(d.addr, sizeof(d.addr), "%s", bind.addr);
+   for (const auto& s : bleSlots) {
+    if (!strcmp(s.peer.address, bind.addr)) {
+     d.connected = s.connected;
+     d.batPct = s.batteryPct;
+     d.rssi = s.peer.rssi;
+     d.pkts = s.dataPkts ? s.dataPkts : s.hrPkts;
+     d.rrMs = s.rrMs;
+     d.validTurns = s.validTurns;
+     d.connectedAtMs = s.connectedAtMs;
+     snprintf(d.mfgName, sizeof(d.mfgName), "%s", s.mfgName);
+     snprintf(d.fwRev, sizeof(d.fwRev), "%s", s.fwRev);
+     snprintf(d.status, sizeof(d.status), "%s", s.status);
+     break;
+    }
+   }
+  }
+  xSemaphoreGive(bleMutex);
+ }
+ if (bind.proto == PROTO_ANT) {
+  d.isBle = false;
+  d.antDevNum = bind.antDevNum;
+  d.antDevType = bind.antDevType;
+  uint32_t now = millis();
+  if (catIdx == 0) {
+   d.connected = (antReady && antEnabled && antHRMs && (now - antHRMs < 7500));
+   d.batPct = antHrmBatPct; d.batStatus = antHrmBatStatus; d.batVolts = antHrmBatV;
+   d.rssi = antHrmRssi; d.pkts = antHrmPagesRx; d.antMfgId = antHrmMfgId;
+   d.antHwVer = antHrmHwVer; d.antSwVer = antHrmSwVer; d.antModel = antHrmModel;
+  } else if (catIdx == 1) {
+   d.connected = (antReady && antEnabled && antSpeedMs && (now - antSpeedMs < 7500));
+   d.batPct = antSpdBatPct; d.batStatus = antSpdBatStatus; d.batVolts = antSpdBatV;
+   d.rssi = antSpdRssi; d.pkts = antSpdPagesRx; d.validTurns = antWheelTurns;
+  } else if (catIdx == 2) {
+   d.connected = (antReady && antEnabled && antCadMs && (now - antCadMs < 7500));
+   d.batPct = antCadBatPct; d.batStatus = antCadBatStatus; d.batVolts = antCadBatV;
+   d.rssi = antCadRssi; d.pkts = antCadPagesRx;
+  } else {
+   d.connected = (antReady && antEnabled && antPowerMs && (now - antPowerMs < 7500));
+   d.batPct = antPowerBatPct; d.batStatus = antPowerBatStatus; d.batVolts = antPowerBatV;
+   d.rssi = antPowerRssi; d.pkts = antPowerPagesRx;
+  }
+  snprintf(d.status, sizeof(d.status), "%s", d.connected ? "Receiving ANT+" : (antEnabled ? "Listening ANT+" : "ANT+ Off"));
+ }
+ return d;
+}
 
 static void sampleSensorHistory() {
  uint32_t now = millis();

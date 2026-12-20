@@ -52,6 +52,11 @@ extern volatile uint16_t antCadDevId;
 extern volatile int8_t antCadRssi;
 extern volatile uint16_t antPowerDevId;
 extern volatile int8_t antPowerRssi;
+extern volatile int8_t antHrmBatPct, antSpdBatPct, antCadBatPct, antPowerBatPct;
+extern volatile uint8_t antHrmBatStatus, antSpdBatStatus, antCadBatStatus, antPowerBatStatus;
+extern volatile float antHrmBatV, antSpdBatV, antCadBatV, antPowerBatV;
+extern volatile uint32_t antSpdPagesRx, antCadPagesRx, antPowerPagesRx;
+extern volatile uint8_t antHrmHwVer, antHrmSwVer, antHrmModel;
 
 void antSensorsLoadBindings();
 void antSensorsBegin();

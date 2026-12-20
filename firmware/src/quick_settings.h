@@ -1738,11 +1738,22 @@ static bool compassCalModalOpen = false;
 static bool altitudeEditor = false, altitudeError = false;
 static int altitudeDraft = 0;
 static bool compassCalFailHint = false;
+static int sensorsScroll = 0;
+static int sensorsGuideSubpage = 0;
+static int sensorsDetailPage = 0; // 0 = animated hero + graph, 1 = sensor details + disconnect slider
 static bool globalHasNext(){
   if(quickOpen && quickDetail == 1 && wifiView == WIFI_VIEW_KEYBOARD) return true;
   if(gpsWaiting || gpsRadarInspector) return true;
   if(!welcomeOpen) return true;
   if(quickOpen || shutdownDialog || countdownStart || countdownGoStart)return false;
+  if(homePage==HOME_SENSORS) {
+    if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
+        sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+        sensorsDetailPage == 0) {
+      return true;
+    }
+    return false;
+  }
   if(homePage==HOME_FILES && fileDetailOpen)return false;
   if(homePage==HOME_MAPS) {
     if (mapSavedView == 4) return (wifiView == WIFI_VIEW_KEYBOARD);
@@ -1780,6 +1791,17 @@ static void globalNext(){
   if(homePage == HOME_WEATHER) {
     weatherSubpage = (weatherSubpage == 0) ? 1 : 0;
     uiRevision++;
+    return;
+  }
+  if(homePage == HOME_SENSORS) {
+    if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
+        sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+        sensorsDetailPage == 0) {
+      sensorsDetailPage = 1;
+      sensorSliderOffset = 0;
+      sensorSliderDragging = false;
+      uiRevision++;
+    }
     return;
   }
   if(homePage == HOME_GPS_ASSIST && assistView == ASSIST_VIEW_KEYBOARD) {
@@ -1893,13 +1915,11 @@ static void drawGlobalNav(){
   drawCustomIcon(display,112,297,uiFg(),CustomIcon::HomeIcon);
   if(globalHasNext())drawCustomIcon(display,182,297,uiFg(),CustomIcon::goNextIcon);
 }
-static int sensorsScroll = 0;
-static int sensorsGuideSubpage = 0;
-
 static void globalHome(){
   if(shutdownPending)return;
   sensorsStopAutoScan();
   sensorsGuideSubpage = 0;
+  sensorsDetailPage = 0;
   sensorsScroll = 0;
   activityEndConfirm=false;
   activityShortDiscardConfirm=false;
@@ -2016,12 +2036,20 @@ static void globalBack(){
       return;
     }
     else if(homePage == HOME_SENSORS) {
-      if (sensorsGuideSubpage > 0) {
+      if (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
+          sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+          sensorsDetailPage == 1) {
+        sensorsDetailPage = 0;
+        sensorSliderOffset = 0;
+        sensorSliderDragging = false;
+      } else if (sensorsGuideSubpage > 0) {
         sensorsStopAutoScan();
         sensorsGuideSubpage = 0;
+        sensorsDetailPage = 0;
         sensorsScroll = 0;
       } else {
         sensorsStopAutoScan();
+        sensorsDetailPage = 0;
         homePage = HOME_APPS;
       }
       uiRevision++;
@@ -4001,6 +4029,96 @@ static void drawSensorDiscoveryHeader(int cat, const char* title, CustomIcon ico
   }
 }
 
+static void drawSensorHeroCrank(uint16_t* fb, float cx, float cy, uint16_t col, float angleDeg) {
+  if (!fb) return;
+  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
+  const uint16_t bg = uiBg();
+  // Chain lines (top horizontal + angled lower run)
+  mapRenderLineAA(14.0f, cy - 28.0f, cx, cy - 28.0f, col, 2, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(14.0f, cy + 40.0f, cx + 8.0f, cy + 27.0f, col, 2, cX1, cY1, cX2, cY2, fb);
+  // Chainring outer circle
+  mapStrokeArcAA(fb, cx, cy, 28.0f, 3.0f, 0.0f, 360.0f, col);
+
+  const float armLen = 38.0f;
+  float ang = angleDeg * (PI / 180.0f);
+  float backAng = ang + PI;
+
+  // Rear crank arm + counter-rotating flat horizontal pedal
+  float bx = cx + armLen * cosf(backAng);
+  float by = cy + armLen * sinf(backAng);
+  float bSx = cx + 6.0f * cosf(backAng);
+  float bSy = cy + 6.0f * sinf(backAng);
+  mapRenderLineAA(bSx, bSy, bx, by, col, 6, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(bSx, bSy, bx, by, bg, 2, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(bx - 9.0f, by, bx + 9.0f, by, col, 9, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(bx - 9.0f, by, bx + 9.0f, by, bg, 5, cX1, cY1, cX2, cY2, fb);
+
+  // Center crank hub boss
+  mapFillCircleAA(fb, cx, cy, 7.5f, bg, cX1, cY1, cX2, cY2);
+  mapStrokeArcAA(fb, cx, cy, 7.5f, 2.8f, 0.0f, 360.0f, col);
+
+  // Front crank arm + counter-rotating flat horizontal pedal
+  float fx = cx + armLen * cosf(ang);
+  float fy = cy + armLen * sinf(ang);
+  float fSx = cx + 6.0f * cosf(ang);
+  float fSy = cy + 6.0f * sinf(ang);
+  mapRenderLineAA(fSx, fSy, fx, fy, col, 7, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(fSx, fSy, fx, fy, bg, 3, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(fx - 9.0f, fy, fx + 9.0f, fy, col, 9, cX1, cY1, cX2, cY2, fb);
+  mapRenderLineAA(fx - 9.0f, fy, fx + 9.0f, fy, bg, 5, cX1, cY1, cX2, cY2, fb);
+}
+
+static void drawSensorHeroHeart(uint16_t* fb, float cx, float cy, uint16_t coreCol, float beatAmt) {
+  if (!fb) return;
+  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
+  static constexpr int N = 40;
+  float px[N], py[N];
+  auto renderHeart = [&](float radius, uint16_t color) {
+    for (int i = 0; i < N; i++) {
+      float t = ((float)i / (float)N) * (2.0f * PI);
+      float st = sinf(t);
+      float hx = 16.0f * st * st * st;
+      float hy = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) - 2.0f * cosf(3.0f * t) - cosf(4.0f * t));
+      px[i] = cx + (hx / 16.0f) * radius;
+      py[i] = cy + ((hy + 2.2f) / 15.0f) * radius;
+    }
+    mapFillPolygonAA(px, py, N, color, cX1, cY1, cX2, cY2, fb);
+  };
+  const uint16_t bg = uiBg();
+  uint16_t outerHalo = blendText(coreCol, bg, 2);
+  uint16_t midHalo   = blendText(coreCol, bg, 4);
+  renderHeart(29.0f * (1.36f + 0.14f * beatAmt), outerHalo);
+  renderHeart(29.0f * (1.18f + 0.10f * beatAmt), midHalo);
+  renderHeart(29.0f * (0.98f + 0.08f * beatAmt), coreCol);
+}
+
+static void drawSensorHeroWheel(uint16_t* fb, float cx, float cy, uint16_t col, float angleDeg) {
+  if (!fb) return;
+  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
+  const uint16_t bg = uiBg();
+  mapStrokeArcAA(fb, cx, cy, 36.0f, 3.5f, 0.0f, 360.0f, col);
+  mapStrokeArcAA(fb, cx, cy, 30.0f, 1.5f, 0.0f, 360.0f, blendText(col, bg, 8));
+  for (int i = 0; i < 6; i++) {
+    float a = (angleDeg + (float)i * 60.0f) * (PI / 180.0f);
+    mapRenderLineAA(cx + 5.0f * cosf(a), cy + 5.0f * sinf(a),
+                    cx + 29.0f * cosf(a), cy + 29.0f * sinf(a), col, 2, cX1, cY1, cX2, cY2, fb);
+  }
+  mapFillCircleAA(fb, cx, cy, 6.0f, bg, cX1, cY1, cX2, cY2);
+  mapStrokeArcAA(fb, cx, cy, 6.0f, 2.5f, 0.0f, 360.0f, col);
+}
+
+static void drawSensorHeroPower(uint16_t* fb, float cx, float cy, uint16_t col, float pulseAmt) {
+  if (!fb) return;
+  const int cX1 = 8, cY1 = 30, cX2 = 128, cY2 = 142;
+  const uint16_t bg = uiBg();
+  mapStrokeArcAA(fb, cx, cy, 35.0f + 3.0f * pulseAmt, 2.0f, 0.0f, 360.0f, blendText(col, bg, 3));
+  mapStrokeArcAA(fb, cx, cy, 27.0f + 2.0f * pulseAmt, 2.5f, 0.0f, 360.0f, blendText(col, bg, 6));
+  float s = 1.0f + 0.08f * pulseAmt;
+  float bx[6] = { cx + 4.0f * s, cx - 15.0f * s, cx - 1.0f * s, cx - 5.0f * s, cx + 15.0f * s, cx + 1.0f * s };
+  float by[6] = { cy - 24.0f * s, cy + 2.0f * s, cy + 2.0f * s, cy + 24.0f * s, cy - 2.0f * s, cy - 2.0f * s };
+  mapFillPolygonAA(bx, by, 6, col, cX1, cY1, cX2, cY2, fb);
+}
+
 static void drawSensorsApp() {
   statusBar(true, false);
   display.fillRect(0, 26, DISP_W, 264, uiBg());
@@ -4057,92 +4175,209 @@ static void drawSensorsApp() {
       uint16_t secTextCol = darkTheme ? 0xB596 : 0x4208;
       uint16_t valTextCol = live ? uiFg() : uiMuted();
 
-      // 1. Top Live Reading Hero Capsule (8, 34, 224, 58, R=24)
-      //    Unified dark/light neutral card tonality with high-contrast numerals, subtle unit/name, and vivid sensor/zone icon.
+      if (sensorsDetailPage == 0) {
+        // ── Page 0: Animated Hero + Shaded Live Telemetry Graph ─────────────────
+        uint32_t now = millis();
+        uint16_t* fb = display.getBuffer();
+
+        // Update continuous cadence & wheel rotation angles smoothly across frames
+        static float s_cadAngleDeg = -45.0f;
+        static uint32_t s_cadPrevMs = 0;
+        static float s_spdAngleDeg = 0.0f;
+        static uint32_t s_spdPrevMs = 0;
+        if (s_cadPrevMs == 0 || (now - s_cadPrevMs > 250UL)) s_cadPrevMs = now;
+        float cadDt = (float)(now - s_cadPrevMs) * 0.001f;
+        s_cadPrevMs = now;
+        if (idx == 2 && live && bleCad > 0) {
+          s_cadAngleDeg = fmodf(s_cadAngleDeg + (float)bleCad * 6.0f * cadDt, 360.0f);
+        }
+        if (s_spdPrevMs == 0 || (now - s_spdPrevMs > 250UL)) s_spdPrevMs = now;
+        float spdDt = (float)(now - s_spdPrevMs) * 0.001f;
+        s_spdPrevMs = now;
+        if (idx == 1 && live && bleSpeed > 0.4f) {
+          s_spdAngleDeg = fmodf(s_spdAngleDeg + bleSpeed * 12.0f * spdDt, 360.0f);
+        }
+
+        const float hCx = 64.0f, hCy = 84.0f;
+        if (fb) {
+          if (idx == 0) {
+            uint16_t heartRed = darkTheme ? 0xF800 : 0xE000;
+            float beatAmt = 0.0f;
+            if (live && bleHR > 0) {
+              uint32_t periodMs = constrain(60000UL / (uint32_t)bleHR, 260UL, 2000UL);
+              uint32_t anchor = bleHrFromAnt ? antHrmLastBeatMs : bleHrmLastBeatMs;
+              uint32_t rel = (anchor > 0 && now >= anchor) ? ((now - anchor) % periodMs) : (now % periodMs);
+              float p = (float)rel / (float)periodMs;
+              if (p < 0.16f) beatAmt = sinf((p / 0.16f) * PI);
+              else if (p >= 0.20f && p < 0.36f) beatAmt = 0.55f * sinf(((p - 0.20f) / 0.16f) * PI);
+            } else {
+              beatAmt = 0.25f * (0.5f + 0.5f * sinf((float)now * 0.003f));
+              heartRed = blendText(heartRed, uiBg(), 8);
+            }
+            drawSensorHeroHeart(fb, hCx, hCy, heartRed, beatAmt);
+          } else if (idx == 1) {
+            drawSensorHeroWheel(fb, hCx, hCy, live ? accentCol : uiMuted(), s_spdAngleDeg);
+          } else if (idx == 2) {
+            drawSensorHeroCrank(fb, hCx, hCy, live ? accentCol : uiMuted(), s_cadAngleDeg);
+          } else {
+            float pAmt = live ? (0.4f + 0.6f * (0.5f + 0.5f * sinf((float)now * 0.007f))) : 0.0f;
+            drawSensorHeroPower(fb, hCx, hCy, live ? accentCol : uiMuted(), pAmt);
+          }
+        } else {
+          drawMaybeAnimatedSensorIcon(44, 64, live ? accentCol : uiMuted(), m.ico, 40, 40);
+        }
+
+        // Right-side Hero Value & Sublabel
+        String bigVal = catVal[idx];
+        int valFont = (textWidth(bigVal, 4) <= 108) ? 4 : 3;
+        int valCap = textFont(valFont).cap;
+        centeredLabel(122, 46 + max(0, (44 - valCap) / 2), 112, bigVal, valFont, valTextCol);
+        String heroSub = (idx == 0) ? (live ? ("ZONE " + String(hrZone)) : "ZONE --")
+                                    : (idx == 3 ? String("WATTS") : String(m.unit));
+        centeredLabel(122, 102, 112, heroSub, 1, live ? accentCol : uiMuted());
+
+        // Bottom Shaded Telemetry Graph
+        const int gx = 16, gy = 172, gw = 208, gh = 82, baseY = gy + gh;
+        uint16_t gridCol = darkTheme ? 0x2104 : 0xDEFB;
+        display.drawFastHLine(gx, gy, gw, gridCol);
+        display.drawFastHLine(gx, gy + gh / 3, gw, gridCol);
+        display.drawFastHLine(gx, gy + (2 * gh) / 3, gw, gridCol);
+        display.drawFastHLine(gx, baseY, gw, gridCol);
+
+        const SensorHistoryBuf& hb = sensHist[idx];
+        if (hb.count >= 2) {
+          float minV = hb.getOldest(0), maxV = minV;
+          for (int i = 1; i < hb.count; i++) {
+            float v = hb.getOldest(i);
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+          float dispMax = fmaxf(maxV, hb.sessionMax());
+          float minSpan = (idx == 1) ? 8.0f : 12.0f;
+          if (maxV - minV < minSpan) {
+            float mid = 0.5f * (minV + maxV);
+            minV = max(0.0f, mid - minSpan * 0.5f);
+            maxV = minV + minSpan;
+          } else {
+            float pad = (maxV - minV) * 0.12f;
+            minV = max(0.0f, minV - pad);
+            maxV += pad;
+          }
+
+          uint16_t fillCol = blendText(accentCol, uiBg(), darkTheme ? 3 : 2);
+          int denom = max(1, (int)hb.count - 1);
+          int prevX = gx, prevY = baseY;
+          for (int i = 0; i < hb.count; i++) {
+            float v = hb.getOldest(i);
+            int px = gx + (i * gw) / denom;
+            float norm = constrain((v - minV) / (maxV - minV), 0.0f, 1.0f);
+            int py = baseY - (int)lroundf(norm * (float)gh);
+            if (i > 0) {
+              if (fb && px > prevX) {
+                for (int fx = prevX; fx <= px; fx++) {
+                  float frac = (float)(fx - prevX) / (float)(px - prevX);
+                  int fy = prevY + (int)lroundf(frac * (float)(py - prevY));
+                  if (fy < baseY) {
+                    int yTop = max(gy, fy);
+                    for (int yFill = yTop; yFill <= baseY; yFill++) {
+                      fb[yFill * DISP_W + fx] = fillCol;
+                    }
+                  }
+                }
+              }
+              if (fb) {
+                mapRenderLineAA((float)prevX, (float)prevY, (float)px, (float)py, accentCol, 3,
+                                gx - 2, gy - 2, gx + gw + 2, baseY + 2, fb);
+              } else {
+                display.drawLine(prevX, prevY, px, py, accentCol);
+              }
+            }
+            prevX = px;
+            prevY = py;
+          }
+          if (fb) {
+            mapFillCircleAA(fb, (float)prevX, (float)prevY, 4.5f, accentCol, gx - 5, gy - 5, gx + gw + 5, baseY + 5);
+          } else {
+            display.fillCircle(prevX, prevY, 4, accentCol);
+          }
+
+          String maxStr = (idx == 1) ? String(dispMax, 1) : String((int)lroundf(dispMax));
+          String avgStr = ((idx == 1) ? String(hb.average(), 1) : String((int)lroundf(hb.average()))) + " AVG";
+          label(16, 148, maxStr, 2, uiFg());
+          label(16, 261, avgStr, 2, uiFg());
+        } else {
+          label(16, 148, "--", 2, uiMuted());
+          centeredLabel(16, 206, 208, live ? "Sampling live data..." : "Awaiting signal...", 1, secTextCol);
+          label(16, 261, "-- AVG", 2, uiMuted());
+        }
+        drawGlobalNav();
+        return;
+      }
+
+      // ── Page 1: Sensor Hardware Details, Battery & Swipe-to-Disconnect ────────
+      BoundSensorUiDetails det = getBoundSensorUiDetails(idx);
+
+      // 1. Top Sensor Summary Pill (8, 34, 224, 58, R=24)
       display.fillRoundRect(8, 34, 224, 58, 24, idleBg);
       display.drawRoundRect(8, 34, 224, 58, 24, borderCol);
-      drawMaybeAnimatedSensorIcon(18, 34 + (58 - 28) / 2, live ? accentCol : uiMuted(), m.ico, 28, 28);
-      String bigVal = catVal[idx];
-      int valCap = textFont(3).cap;
-      int valX = 52;
-      int valY = 34 + (58 - valCap) / 2;
-      label(valX, valY, bigVal, 3, valTextCol);
-      int unitX = valX + textWidth(bigVal, 3) + 4;
-      label(unitX, valY + valCap - cap0, m.unit, 0, secTextCol);
-      int leftEnd = unitX + textWidth(m.unit, 0) + 8;
-
+      drawCustomIcon(display, 18, 34 + (58 - 26) / 2, live ? accentCol : uiMuted(), m.ico, 26, 26);
       String rawName = String(bindCopy.name[0] ? bindCopy.name : m.title);
-      int availNameW = max(24, 220 - leftEnd);
-      String devName = fitEllipsisText(rawName, 0, availNameW);
-      int nw = textWidth(devName, 0);
-      label(220 - nw, 34 + (58 - cap0) / 2, devName, 0, secTextCol);
+      String devTitle = fitEllipsisText(rawName, 2, 118);
+      label(50, 34 + (58 - cap2) / 2, devTitle, 2, uiFg());
 
-      // 2. Real-Time Time-Value Telemetry Graph Card (8, 100, 224, 120, R=20)
-      uint16_t graphBg = darkTheme ? 0x18C3 : 0xF7BE;
-      uint16_t gridCol = darkTheme ? 0x2945 : 0xDEFB;
-      uint16_t axisCol = darkTheme ? 0xB596 : 0x4208;
-      display.fillRoundRect(8, 100, 224, 120, 20, graphBg);
+      uint16_t pBg = isBle ? (darkTheme ? 0x0905 : 0xDF9F) : (darkTheme ? 0x28A1 : 0xFF7B);
+      uint16_t pFg = isBle ? (darkTheme ? 0x475F : 0x0395) : (darkTheme ? 0xFC40 : 0xD2E0);
+      display.fillRoundRect(172, 49, 50, 28, 14, pBg);
+      centeredLabel(172, 49 + (28 - cap0) / 2, 50, isBle ? "BLE" : "ANT+", 0, pFg);
+
+      // 2. Device Diagnostics & Battery Card (8, 100, 224, 120, R=20)
+      display.fillRoundRect(8, 100, 224, 120, 20, idleBg);
       display.drawRoundRect(8, 100, 224, 120, 20, borderCol);
 
-      const int gx = 20, gy = 124, gw = 200, gh = 72;
-      display.drawFastHLine(gx, gy, gw, gridCol);
-      display.drawFastHLine(gx, gy + gh / 2, gw, gridCol);
-      display.drawFastHLine(gx, gy + gh, gw, gridCol);
-
-      const SensorHistoryBuf& hb = sensHist[idx];
-      if (hb.count >= 2) {
-        float minV = hb.getOldest(0), maxV = minV;
-        for (int i = 1; i < hb.count; i++) {
-          float v = hb.getOldest(i);
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-        }
-        float minSpan = (idx == 1) ? 8.0f : 12.0f;
-        if (maxV - minV < minSpan) {
-          float mid = 0.5f * (minV + maxV);
-          minV = max(0.0f, mid - minSpan * 0.5f);
-          maxV = minV + minSpan;
-        } else {
-          float pad = (maxV - minV) * 0.12f;
-          minV = max(0.0f, minV - pad);
-          maxV += pad;
-        }
-        uint16_t* fb = display.getBuffer();
-        int prevX = 0, prevY = 0;
-        for (int i = 0; i < hb.count; i++) {
-          float v = hb.getOldest(i);
-          int px = gx + gw - ((hb.count - 1 - i) * gw) / (SENS_HIST_MAX - 1);
-          float norm = constrain((v - minV) / (maxV - minV), 0.0f, 1.0f);
-          int py = gy + gh - (int)lroundf(norm * (float)gh);
-          if (i > 0) {
-            if (fb) {
-              mapRenderLineAA((float)prevX, (float)prevY, (float)px, (float)py, accentCol, 3,
-                              gx - 2, gy - 2, gx + gw + 2, gy + gh + 2, fb);
-            } else {
-              display.drawLine(prevX, prevY, px, py, accentCol);
-              display.drawLine(prevX, prevY + 1, px, py + 1, accentCol);
-            }
-          }
-          prevX = px;
-          prevY = py;
-        }
-        display.fillCircle(prevX, prevY, 4, accentCol);
-
-        String maxStr = (idx == 1) ? String(maxV, 1) : String((int)lroundf(maxV));
-        String minStr = (idx == 1) ? String(minV, 1) : String((int)lroundf(minV));
-        label(16, 106, maxStr + " " + m.unit, 0, axisCol);
-        label(16, 202, minStr, 0, axisCol);
-      } else {
-        centeredLabel(16, 150, 208, live ? "Sampling live data..." : "Awaiting sensor signal", 1, axisCol);
+      String batStr = "Not reported";
+      uint16_t batCol = uiMuted();
+      if (det.batPct >= 0) {
+        batStr = String((int)det.batPct) + "%";
+        if (det.batVolts > 0.5f) batStr += " (" + String(det.batVolts, 2) + "V)";
+        batCol = (det.batPct >= 40) ? (darkTheme ? 0x7FE0 : 0x2400) : ((det.batPct >= 20) ? (darkTheme ? 0xFC40 : 0xD2E0) : 0xF800);
+      } else if (det.batStatus >= 1 && det.batStatus <= 5) {
+        static const char* kAntBatNames[6] = {"--", "NEW", "GOOD", "OK", "LOW", "CRIT"};
+        batStr = String(kAntBatNames[det.batStatus]);
+        if (det.batVolts > 0.5f) batStr += " (" + String(det.batVolts, 2) + "V)";
+        batCol = (det.batStatus <= 2) ? (darkTheme ? 0x7FE0 : 0x2400) : ((det.batStatus == 3) ? (darkTheme ? 0xFC40 : 0xD2E0) : 0xF800);
       }
-      if (idx == 0) {
-        String zStr = live ? ("ZONE " + String(hrZone)) : "ZONE --";
-        int zw = textWidth(zStr, 0);
-        label(220 - zw, 106, zStr, 0, live ? accentCol : axisCol);
-      }
-      label(188, 202, "-48s", 0, axisCol);
 
-      // 3. Swipe-to-Disconnect Slider (8, 228, 224, 52, R=26) mirroring Home start slider
+      String idStr = isBle
+        ? (det.mfgName[0] ? String(det.mfgName) : String(det.addr + max(0, (int)strlen(det.addr) - 11)))
+        : ("#" + String((unsigned)det.antDevNum) + " (" + String(antTypeTag(det.antDevType)) + ")");
+      if (isBle && det.fwRev[0]) idStr = fitEllipsisText(idStr + " v" + String(det.fwRev), 0, 122);
+      else if (!isBle && det.antMfgId > 0) idStr += " M" + String((unsigned)det.antMfgId);
+      else idStr = fitEllipsisText(idStr, 0, 122);
+
+      String sigStr = (det.rssi < 0 ? (String((int)det.rssi) + " dBm") : String("-- dBm")) +
+                      "  Pkt " + String((unsigned long)det.pkts);
+
+      String stateStr = det.status[0] ? String(det.status) : (live ? String("Connected") : String("Waiting"));
+      if (idx == 0 && det.rrMs > 0 && isBle) stateStr += "  RR " + String((unsigned)det.rrMs) + "ms";
+      else if (idx == 1 && det.validTurns > 0) stateStr += "  " + String((unsigned long)det.validTurns) + " rev";
+      stateStr = fitEllipsisText(stateStr, 0, 134);
+
+      struct DetailRow { const char* k; String v; uint16_t vc; };
+      DetailRow dRows[4] = {
+        { "BATTERY", batStr, batCol },
+        { "DEVICE",  idStr,  uiFg() },
+        { "SIGNAL",  sigStr, uiFg() },
+        { "LINK",    stateStr, live ? accentCol : secTextCol }
+      };
+      for (int r = 0; r < 4; r++) {
+        int ry = 110 + r * 26;
+        label(20, ry + 2, dRows[r].k, 0, secTextCol);
+        int vw = textWidth(dRows[r].v, 0);
+        label(220 - min(vw, 138), ry + 2, dRows[r].v, 0, dRows[r].vc);
+        if (r < 3) display.drawFastHLine(20, ry + 20, 200, borderCol);
+      }
+
+      // 3. Swipe-to-Disconnect Slider (8, 228, 224, 52, R=26)
       display.fillRoundRect(8, 228, 224, 52, 26, idleBg);
       display.drawRoundRect(8, 228, 224, 52, 26, borderCol);
       const char* discTxt = "Swipe to Disconnect";
@@ -5913,15 +6148,17 @@ bool drawLifecycleScreen() {
     int uCnt = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && !bProto) ? collectUnifiedPeers(sensorsGuideSubpage, nullptr, 16) : 0;
     int prefMask = (int)getSensorCategoryPref(1) | ((int)getSensorCategoryPref(2) << 2) |
                    ((int)getSensorCategoryPref(3) << 4) | ((int)getSensorCategoryPref(4) << 6);
+    bool animatingHero = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && bProto != 0 && sensorsDetailPage == 0);
     bool animating = (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && !bProto) && (sensScanPhase != SCAN_IDLE || bleIsWaiting());
-    unsigned long tick = animating ? (unsigned long)(millis() / 350) : (unsigned long)(millis() / 500);
+    unsigned long tick = animatingHero ? (unsigned long)(millis() / 25)
+                       : (animating ? (unsigned long)(millis() / 350) : (unsigned long)(millis() / 500));
     if (bleIsWaiting()) tick = (unsigned long)(millis() / 40);
-    char sbuf[176];
-    int cadFlip = (sensorsGuideSubpage == 0 || sensorsGuideSubpage == 3) ? (int)cadenceAnimPhase() : 0;
-    snprintf(sbuf, sizeof(sbuf), "sens:%lu:%d:%d:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%s:%d:%d:%d:%d:%d",
+    char sbuf[184];
+    int cadFlip = (sensorsGuideSubpage == 0) ? (int)cadenceAnimPhase() : 0;
+    snprintf(sbuf, sizeof(sbuf), "sens:%lu:%d:%d:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%d:%s:%d:%d:%d:%d:%d",
              tick, (int)bleHR, (int)bleCad, (int)(bleSpeed * 10), (int)blePower,
              bleSensorConnectedCount(), antConnectedCount(), (unsigned)uiRevision,
-             (int)bleEnabled, (int)antEnabled, sensorsGuideSubpage, bProto,
+             (int)bleEnabled, (int)antEnabled, sensorsGuideSubpage, sensorsDetailPage, bProto,
              (int)sensScanPhase, bleIsWaiting() ? bleResult : "", hCnt, uCnt + sensorsScroll, sensorSliderOffset, cadFlip, prefMask);
     state = sbuf;
   }
@@ -7009,13 +7246,11 @@ static void quickTap(int x, int y) {
           xSemaphoreGive(bleMutex);
         }
         if (curProto != PROTO_NONE) {
-          // Bound telemetry graph view: Disconnect uses Swipe-to-Disconnect slider; tap top header to return
-          if (x >= 8 && x <= 232 && y >= 34 && y <= 92) {
-            sensorsStopAutoScan();
+          // Bound view Page 1 top capsule returns to Page 0; Page 0 uses bottom nav (< back to grid, > details/disconnect)
+          if (sensorsDetailPage == 1 && x >= 8 && x <= 232 && y >= 34 && y <= 92) {
             sensorSliderOffset = 0;
             sensorSliderDragging = false;
-            sensorsGuideSubpage = 0;
-            sensorsScroll = 0;
+            sensorsDetailPage = 0;
             uiRevision++;
             return;
           }
@@ -7066,6 +7301,7 @@ static void quickTap(int x, int y) {
       }
       if (picked > 0) {
         sensorsGuideSubpage = picked;
+        sensorsDetailPage = 0;
         sensorsScroll = 0;
         if (sensCatBind[picked - 1].proto == PROTO_NONE) sensorsStartAutoScan(picked);
         else if (sensCatBind[picked - 1].proto == PROTO_BLE) bleFastReconnectRequested = true;
@@ -7693,6 +7929,7 @@ static void pollQuickTouch() {
     if (sensorSliderDragging) {
       if (sensorSliderOffset >= 100 && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4) {
         unpairSensorCategory(sensorsGuideSubpage);
+        sensorsDetailPage = 0;
         sensorsScroll = 0;
       }
       sensorSliderOffset = 0;
@@ -8187,6 +8424,7 @@ static void pollQuickTouch() {
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_SENSORS && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
               sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE &&
+              sensorsDetailPage == 1 &&
               y >= 224 && y < 284 && x >= 4 && x <= 8 + sensorSliderOffset + 92) {
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
       sliderGesture=false;

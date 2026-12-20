@@ -4831,7 +4831,9 @@ void loop() {
   if (screenBlanked || (screenLocked && lockScreenMode == LOCK_HERO)) {
     loopDelayMs = (screenBlanked && !rideStarted && digitalRead(4) != LOW) ? 32 : 10;
   } else if (touchScrolling || isScrollingActive() || gpsWaiting || gpsRadarInspector ||
-             countdownStart || countdownGoStart || (digitalRead(4) == LOW)) {
+             countdownStart || countdownGoStart || (digitalRead(4) == LOW) ||
+             (welcomeOpen && !quickOpen && homePage == HOME_SENSORS && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
+              sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE && sensorsDetailPage == 0)) {
     loopDelayMs = 1;
   }
   delay(loopDelayMs);

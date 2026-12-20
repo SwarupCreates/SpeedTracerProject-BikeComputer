@@ -30,6 +30,11 @@ volatile uint16_t antCadDevId = 0;
 volatile int8_t antCadRssi = 0;
 volatile uint16_t antPowerDevId = 0;
 volatile int8_t antPowerRssi = 0;
+volatile int8_t antHrmBatPct = -1, antSpdBatPct = -1, antCadBatPct = -1, antPowerBatPct = -1;
+volatile uint8_t antHrmBatStatus = 0, antSpdBatStatus = 0, antCadBatStatus = 0, antPowerBatStatus = 0;
+volatile float antHrmBatV = 0.0f, antSpdBatV = 0.0f, antCadBatV = 0.0f, antPowerBatV = 0.0f;
+volatile uint32_t antSpdPagesRx = 0, antCadPagesRx = 0, antPowerPagesRx = 0;
+volatile uint8_t antHrmHwVer = 0, antHrmSwVer = 0, antHrmModel = 0;
 
 static ant_node_t s_antNode;
 static uint16_t s_prevCadTime = 0, s_prevCadRev = 0;
@@ -247,6 +252,16 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
         if (antplus_hrm_decode(page, &hr)) {
             if (hr.page_number == 2 && hr.manufacturer_id > 0) {
                 antHrmMfgId = hr.manufacturer_id;
+            } else if (hr.page_number == 3) {
+                antHrmHwVer = hr.hw_version;
+                antHrmSwVer = hr.sw_version;
+                antHrmModel = hr.model_number;
+            } else if (hr.page_number == 7) {
+                if (page[1] <= 100) antHrmBatPct = (int8_t)page[1];
+                uint8_t st = (page[3] >> 4) & 0x07;
+                if (st >= 1 && st <= 5) antHrmBatStatus = st;
+                uint8_t cv = page[3] & 0x0F;
+                if (cv != 0x0F) antHrmBatV = (float)cv + (float)page[2] / 256.0f;
             }
             antHrmBeatCount = hr.heart_beat_count;
             antHrmBeatTime = hr.heart_beat_event_time;
@@ -267,6 +282,7 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
         if (rx->device_type == ANTPLUS_DEVTYPE_BIKE_SPDCAD) {
             antSpdDevId = rx->device_num;
             antSpdRssi = rx->rssi;
+            antSpdPagesRx++;
             antplus_spdcad_data_t sc;
             if (antplus_spdcad_decode(page, &sc)) {
                 updateAntSpeed(sc.speed_event_time, sc.cumulative_speed, now);
@@ -274,6 +290,13 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
         } else if (rx->device_type == ANTPLUS_DEVTYPE_BIKE_SPEED) {
             antSpdDevId = rx->device_num;
             antSpdRssi = rx->rssi;
+            antSpdPagesRx++;
+            if ((page[0] & 0x7Fu) == 4u) {
+                uint8_t st = (page[3] >> 4) & 0x07;
+                if (st >= 1 && st <= 5) antSpdBatStatus = st;
+                uint8_t cv = page[3] & 0x0F;
+                if (cv != 0x0F) antSpdBatV = (float)cv + (float)page[2] / 256.0f;
+            }
             uint16_t spdTime = (uint16_t)page[4] | ((uint16_t)page[5] << 8);
             uint16_t spdRev  = (uint16_t)page[6] | ((uint16_t)page[7] << 8);
             updateAntSpeed(spdTime, spdRev, now);
@@ -282,6 +305,7 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
         if (rx->device_type == ANTPLUS_DEVTYPE_BIKE_SPDCAD) {
             antCadDevId = rx->device_num;
             antCadRssi = rx->rssi;
+            antCadPagesRx++;
             antplus_spdcad_data_t sc;
             if (antplus_spdcad_decode(page, &sc)) {
                 updateAntCadence(sc.cadence_event_time, sc.cumulative_cadence, now);
@@ -289,10 +313,18 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
         } else if (rx->device_type == ANTPLUS_DEVTYPE_BIKE_CADENCE) {
             antCadDevId = rx->device_num;
             antCadRssi = rx->rssi;
+            antCadPagesRx++;
+            if ((page[0] & 0x7Fu) == 4u) {
+                uint8_t st = (page[3] >> 4) & 0x07;
+                if (st >= 1 && st <= 5) antCadBatStatus = st;
+                uint8_t cv = page[3] & 0x0F;
+                if (cv != 0x0F) antCadBatV = (float)cv + (float)page[2] / 256.0f;
+            }
             uint16_t cadTime = (uint16_t)page[4] | ((uint16_t)page[5] << 8);
             uint16_t cadRev  = (uint16_t)page[6] | ((uint16_t)page[7] << 8);
             updateAntCadence(cadTime, cadRev, now);
         } else if (rx->device_type == ANTPLUS_DEVTYPE_BIKE_POWER) {
+            antCadPagesRx++;
             antplus_power_data_t pwr;
             if (antplus_power_decode(page, &pwr) && pwr.instantaneous_cadence != 0xFF) {
                 antCadDevId = rx->device_num;
@@ -305,6 +337,13 @@ static void on_ant_data(ant_node_t *node, const ant_node_rx_t *rx, const uint8_t
     } else if (rx->channel == ANT_CAT_PWR && s_antBind[ANT_CAT_PWR].enabled && rx->device_type == ANTPLUS_DEVTYPE_BIKE_POWER) {
         antPowerDevId = rx->device_num;
         antPowerRssi = rx->rssi;
+        antPowerPagesRx++;
+        if (page[0] == 0x52u) {
+            uint8_t st = (page[7] >> 4) & 0x07;
+            if (st >= 1 && st <= 5) antPowerBatStatus = st;
+            uint8_t cv = page[7] & 0x0F;
+            if (cv != 0x0F) antPowerBatV = (float)cv + (float)page[6] / 256.0f;
+        }
         antplus_power_data_t pwr;
         if (antplus_power_decode(page, &pwr)) {
             antPower = (int)pwr.instantaneous_power;
@@ -424,10 +463,10 @@ void antBindSensor(int cat, uint16_t devNum, uint8_t devType, uint8_t transType)
     s_antBind[idx].devType = devType & 0x7F;
     s_antBind[idx].transType = transType;
     saveAntBindings();
-    if (idx == ANT_CAT_HRM) { antHR = 0; antHRMs = 0; antHrmDevId = devNum; antHrmRssi = 0; antHrmPagesRx = 0; s_hrmBeatInit = false; }
-    else if (idx == ANT_CAT_SPD) { antSpeed = 0.0f; antSpeedMs = 0; antSpdDevId = devNum; antSpdRssi = 0; s_spdInit = false; }
-    else if (idx == ANT_CAT_CAD) { antCad = 0; antCadMs = 0; antCadDevId = devNum; antCadRssi = 0; s_cadInit = false; }
-    else if (idx == ANT_CAT_PWR) { antPower = 0; antPowerMs = 0; antPowerDevId = devNum; antPowerRssi = 0; }
+    if (idx == ANT_CAT_HRM) { antHR = 0; antHRMs = 0; antHrmDevId = devNum; antHrmRssi = 0; antHrmPagesRx = 0; antHrmBatPct = -1; antHrmBatStatus = 0; antHrmBatV = 0.0f; antHrmHwVer = 0; antHrmSwVer = 0; antHrmModel = 0; s_hrmBeatInit = false; }
+    else if (idx == ANT_CAT_SPD) { antSpeed = 0.0f; antSpeedMs = 0; antSpdDevId = devNum; antSpdRssi = 0; antSpdPagesRx = 0; antSpdBatPct = -1; antSpdBatStatus = 0; antSpdBatV = 0.0f; s_spdInit = false; }
+    else if (idx == ANT_CAT_CAD) { antCad = 0; antCadMs = 0; antCadDevId = devNum; antCadRssi = 0; antCadPagesRx = 0; antCadBatPct = -1; antCadBatStatus = 0; antCadBatV = 0.0f; s_cadInit = false; }
+    else if (idx == ANT_CAT_PWR) { antPower = 0; antPowerMs = 0; antPowerDevId = devNum; antPowerRssi = 0; antPowerPagesRx = 0; antPowerBatPct = -1; antPowerBatStatus = 0; antPowerBatV = 0.0f; }
     if (antReady) openBoundChannel(idx);
 }
 
@@ -438,10 +477,10 @@ void antUnbindSensor(int cat) {
     s_antBind[idx] = {};
     saveAntBindings();
     if (antReady) ant_node_close(&s_antNode, (uint8_t)idx);
-    if (idx == ANT_CAT_HRM) { antHR = 0; antHRMs = 0; antHrmDevId = 0; antHrmRssi = 0; antHrmMfgId = 0; antHrmPagesRx = 0; s_hrmBeatInit = false; }
-    else if (idx == ANT_CAT_SPD) { antSpeed = 0.0f; antSpeedMs = 0; antSpdDevId = 0; antSpdRssi = 0; s_spdInit = false; }
-    else if (idx == ANT_CAT_CAD) { antCad = 0; antCadMs = 0; antCadDevId = 0; antCadRssi = 0; s_cadInit = false; }
-    else if (idx == ANT_CAT_PWR) { antPower = 0; antPowerMs = 0; antPowerDevId = 0; antPowerRssi = 0; }
+    if (idx == ANT_CAT_HRM) { antHR = 0; antHRMs = 0; antHrmDevId = 0; antHrmRssi = 0; antHrmMfgId = 0; antHrmPagesRx = 0; antHrmBatPct = -1; antHrmBatStatus = 0; antHrmBatV = 0.0f; antHrmHwVer = 0; antHrmSwVer = 0; antHrmModel = 0; s_hrmBeatInit = false; }
+    else if (idx == ANT_CAT_SPD) { antSpeed = 0.0f; antSpeedMs = 0; antSpdDevId = 0; antSpdRssi = 0; antSpdPagesRx = 0; antSpdBatPct = -1; antSpdBatStatus = 0; antSpdBatV = 0.0f; s_spdInit = false; }
+    else if (idx == ANT_CAT_CAD) { antCad = 0; antCadMs = 0; antCadDevId = 0; antCadRssi = 0; antCadPagesRx = 0; antCadBatPct = -1; antCadBatStatus = 0; antCadBatV = 0.0f; s_cadInit = false; }
+    else if (idx == ANT_CAT_PWR) { antPower = 0; antPowerMs = 0; antPowerDevId = 0; antPowerRssi = 0; antPowerPagesRx = 0; antPowerBatPct = -1; antPowerBatStatus = 0; antPowerBatV = 0.0f; }
 }
 
 bool antGetBoundTarget(int cat, AntBoundTarget* out) {

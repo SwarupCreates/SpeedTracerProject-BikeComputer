@@ -5466,7 +5466,9 @@ static void toggleRide(bool allowLive = false) {
       return;
     }
     if (allowLive) SystemLogs::instance().logActivityStart((uint8_t)sportMode);
-    distAccum=0; trackLen=0; ride.distanceKm=0;ride.elevationGainM=0;ride.elapsedSec=0;
+    distAccum=0; trackLen=0; ride.distanceKm=0;ride.elevationGainM=0;ride.elevationLossM=0;ride.elapsedSec=0;
+    s_rideElevSeaLevelPa = 0.0f; s_hasRideElevTrackAlt = false; s_elevInit = false; altHadValid = false;
+    s_altRef.freeze();
     ride.avgSpeedKmh=0;ride.maxSpeedKmh=0;ride.maxPowerW=0;
     resetMaxSpeedTracker();
     hrSum=powerSum=0;hrSamples=powerSamples=0;hrMax=0;lastLat=lastLon=0;distAnchorLat=distAnchorLon=0;

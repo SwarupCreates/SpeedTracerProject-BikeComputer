@@ -12,6 +12,8 @@
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <atomic>
+#include "altitude_reference.h"
 #include <SD_MMC.h>
 #include <math.h>
 #include <time.h>
@@ -48,51 +50,86 @@
 #define BLACK ST77XX_BLACK
 #define WHITE ST77XX_WHITE
 // ─── Data structures ─────────────────────────────────────────────────────────
+static speedtracer::AltitudeReference s_altRef;
 static float dynamicSeaLevelPa = 0.0f;
 static bool altCalibrated = false;
 static bool userAltCalibrated = false;
+static std::atomic<float> s_pendingWeatherMslPa{0.0f};
+static float s_lastSavedSeaPa = 0.0f;
+static uint32_t s_lastSavedSeaMs = 0;
+static float s_rideElevSeaLevelPa = 0.0f;
+static float s_rideElevTrackAltM = 0.0f;
+static bool  s_hasRideElevTrackAlt = false;
 static uint32_t pressureSampleMs = 0;
 static float lastPressurePa = 0.0f;
 static float lastBaroAltM = 0.0f;
 static bool  hasLastBaroAlt = false;
 
+static inline bool isWallClockValid(int64_t& outEpochSec) {
+  time_t t = time(nullptr);
+  if ((int64_t)t >= 1704067200LL) {
+    outEpochSec = (int64_t)t;
+    return true;
+  }
+  outEpochSec = 0;
+  return false;
+}
+
+static inline void syncLegacyAltitudeGlobals() {
+  dynamicSeaLevelPa = s_altRef.seaLevelPa();
+  altCalibrated = s_altRef.hasDisplayBaseline();
+  int64_t ep = 0;
+  bool epOk = isWallClockValid(ep);
+  userAltCalibrated = (s_altRef.source() == speedtracer::BaselineSource::MANUAL &&
+                       !s_altRef.isExpired(ep, epOk, millis()));
+}
+
+static void logBaselineChange(const speedtracer::BaselineChangeInfo& info) {
+  if (!info.sourceChanged && !info.snapped) return;
+  Serial.printf("ALT_REF: %s -> %s %.1f -> %.1f Pa (%s)\n",
+                speedtracer::baselineSourceName(info.prevSource),
+                speedtracer::baselineSourceName(info.newSource),
+                info.prevSeaLevelPa, info.newSeaLevelPa,
+                info.reason ? info.reason : "");
+}
+
 static void saveSeaLevelPressure(float seaLevelPa) {
-  static float lastSavedPa = 0.0f;
-  static uint32_t lastSaveMs = 0;
-  if (fabsf(seaLevelPa - lastSavedPa) >= 5.0f && (millis() - lastSaveMs > 300000UL || lastSaveMs == 0)) {
-    lastSavedPa = seaLevelPa;
-    lastSaveMs = millis();
+  if (!(seaLevelPa >= 87000.0f && seaLevelPa <= 112000.0f)) return;
+  if (fabsf(seaLevelPa - s_lastSavedSeaPa) >= 5.0f &&
+      (millis() - s_lastSavedSeaMs > 300000UL || s_lastSavedSeaMs == 0)) {
+    s_lastSavedSeaPa = seaLevelPa;
+    s_lastSavedSeaMs = millis();
     Preferences p;
     if (p.begin("cyclo", false)) {
       p.putFloat("seaLevelPa", seaLevelPa);
       p.putBool("altCal", altCalibrated);
       p.putBool("userAltCal", userAltCalibrated);
+      p.putUChar("seaSrc", static_cast<uint8_t>(s_altRef.source()));
+      p.putLong64("seaEpoch", s_altRef.hasValidEpoch() ? s_altRef.timestampEpochSec() : 0LL);
       p.end();
     }
   }
 }
 
 void updateSeaLevelBaseline(float seaLevelPa, bool forceSnap = false) {
+  (void)forceSnap;
   if (seaLevelPa >= 87000.0f && seaLevelPa <= 112000.0f) {
-    if (userAltCalibrated) {
-      // User manual calibration is active: do not overwrite with generic estimations
-      return;
+    int64_t ep = 0;
+    bool epOk = isWallClockValid(ep);
+    speedtracer::BaselineChangeInfo info;
+    if (s_altRef.updateFromWeather(seaLevelPa, ep, epOk, millis(), &info)) {
+      syncLegacyAltitudeGlobals();
+      logBaselineChange(info);
+      saveSeaLevelPressure(dynamicSeaLevelPa);
     }
-    if (forceSnap || !altCalibrated) {
-      dynamicSeaLevelPa = seaLevelPa;
-      altCalibrated = true;
-      Serial.printf("Altimeter baseline snap-calibrated: %.1f Pa\n", dynamicSeaLevelPa);
-    } else {
-      dynamicSeaLevelPa = (0.995f * dynamicSeaLevelPa) + (0.005f * seaLevelPa);
-    }
-    saveSeaLevelPressure(dynamicSeaLevelPa);
   }
 }
 
 void updateSeaLevelBaselineFromWeather(float pMslPa) {
-  if (pMslPa >= 87000.0f && pMslPa <= 112000.0f) {
-    // Manual QNH must stay independent of remote weather station updates.
-    if (!userAltCalibrated) updateSeaLevelBaseline(pMslPa, !altCalibrated);
+  // WeatherService queries Open-Meteo current.pressure_msl (mean-sea-level pressure), not station surface_pressure.
+  // Queue atomically from Core 0 worker; consumed on Core 1 in loop() so s_altRef & NVS stay single-owner.
+  if (isfinite(pMslPa) && pMslPa >= 87000.0f && pMslPa <= 112000.0f) {
+    s_pendingWeatherMslPa.store(pMslPa, std::memory_order_release);
   }
 }
 
@@ -988,16 +1025,25 @@ bool calibrateAltitudeTo(float targetAltM) {
       if (!isBaroAvailable || millis() - pressureSampleMs > 3500 ||
           !(lastPressurePa >= 30000 && lastPressurePa <= 125000) ||
           !(targetAltM >= -500 && targetAltM <= 9000)) return false;
-      float pSea = lastPressurePa / powf(1.0f - targetAltM / 44330.0f, 1.0f / 0.1903f);
-      if (!(pSea >= 87000 && pSea <= 112000)) return false;
+      int64_t ep = 0;
+      bool epOk = isWallClockValid(ep);
+      speedtracer::BaselineChangeInfo info;
+      if (!s_altRef.updateManualFromAltitude(targetAltM, lastPressurePa, ep, epOk, millis(), &info)) {
+        return false;
+      }
+      float pSea = s_altRef.seaLevelPa();
       Preferences p;
       if (!p.begin("cyclo", false)) return false;
       bool saved = p.putFloat("seaLevelPa", pSea) == sizeof(float) &&
-                   p.putBool("altCal", true) && p.putBool("userAltCal", true);
+                   p.putBool("altCal", true) && p.putBool("userAltCal", true) &&
+                   p.putUChar("seaSrc", static_cast<uint8_t>(speedtracer::BaselineSource::MANUAL)) == sizeof(uint8_t) &&
+                   p.putLong64("seaEpoch", epOk ? ep : 0LL) == sizeof(int64_t);
       p.end();
       if (!saved) return false;
-      dynamicSeaLevelPa = pSea;
-      altCalibrated = userAltCalibrated = true;
+      s_lastSavedSeaPa = pSea;
+      s_lastSavedSeaMs = millis();
+      syncLegacyAltitudeGlobals();
+      logBaselineChange(info);
       lastBaroAltM = targetAltM;
       hasLastBaroAlt = true;
       ride.altM = targetAltM;
@@ -1949,6 +1995,10 @@ static void resetActivityTelemetry() {
   s_gpsSettledNow = false;
   lastBaroAltM = 0.0f;
   hasLastBaroAlt = false;
+  s_rideElevSeaLevelPa = 0.0f;
+  s_rideElevTrackAltM = 0.0f;
+  s_hasRideElevTrackAlt = false;
+  s_altRef.unfreeze();
   s_filteredGpsSpeed = 0.0f;
   s_elevMin = 0.0f;
   s_elevMax = 0.0f;
@@ -3887,14 +3937,27 @@ void setup() {
   dynamicSeaLevelPa    = prefs.getFloat("seaLevelPa", 0.0f);
   altCalibrated        = prefs.getBool("altCal", false);
   userAltCalibrated    = prefs.getBool("userAltCal", false);
+  {
+    uint8_t savedSrc   = prefs.isKey("seaSrc") ? prefs.getUChar("seaSrc", 0) : 0;
+    int64_t savedEpoch = prefs.isKey("seaEpoch") ? prefs.getLong64("seaEpoch", 0LL) : 0LL;
+    int64_t nowEp = 0;
+    bool epValid = isWallClockValid(nowEp);
+    s_altRef.restoreFromNvs(dynamicSeaLevelPa, altCalibrated, userAltCalibrated,
+                            savedSrc, savedEpoch, nowEp, epValid, millis());
+    syncLegacyAltitudeGlobals();
+    if (s_altRef.hasDisplayBaseline()) {
+      s_lastSavedSeaPa = dynamicSeaLevelPa;
+      Serial.printf("Restored pressure baseline %.1f Pa (src=%s, calibrated=%d, stale=%d)\n",
+                    dynamicSeaLevelPa,
+                    speedtracer::baselineSourceName(s_altRef.source()),
+                    (int)altCalibrated,
+                    (int)s_altRef.isStale(nowEp, epValid, millis()));
+    }
+  }
   enduranceMode = prefs.getBool("endurance", false);
   bleEnabled    = prefs.getBool("bleEn", true);
   bool savedAntEn = prefs.getBool("antEn", true);
   antEnabled    = false; // Restored below unless last boot hit INT_WDT
-  if (dynamicSeaLevelPa >= 87000.0f && dynamicSeaLevelPa <= 112000.0f) {
-    Serial.printf("Restored pressure baseline %.1f Pa (calibrated=%d, manual=%d)\n",
-                  dynamicSeaLevelPa, (int)altCalibrated, (int)userAltCalibrated);
-  }
   prefs.end();
 
   AssistNowService::instance().begin();
@@ -4873,20 +4936,6 @@ void loop() {
       AssistNowService::instance().recordFixLocation(nLat, nLon, gps.altitude.isValid() ? (float)gps.altitude.meters() : 0.0f);
     }
 
-    // Auto-calibrate barometer sea level baseline ONLY when solid outdoor 3D GPS lock is acquired
-    // Protect user manual calibration from indoor GPS drift / multipath noise!
-    if (!userAltCalibrated && isBaroAvailable && lastPressurePa >= 30000.0f && lastPressurePa <= 125000.0f && ride.gpsFixed &&
-        gps.altitude.isValid() && gps.altitude.age() < 2000 && startSatellites() >= 8 &&
-        ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f))) {
-      float gpsAlt = (float)gps.altitude.meters();
-      if (gpsAlt >= 5.0f && gpsAlt < 9000.0f) {
-        float pTarget = lastPressurePa / powf(1.0f - (gpsAlt / 44330.0f), 5.255f);
-        if (pTarget >= 87000.0f && pTarget <= 112000.0f) {
-          updateSeaLevelBaseline(pTarget, !altCalibrated);
-        }
-      }
-    }
-
     if (rideStarted && !ridePaused && !autoPaused && gpsSettled) {
       static uint32_t lastDistCommitMs = 0;
 
@@ -5281,19 +5330,59 @@ void loop() {
       baroFailStreak = 0;
       lastPressurePa = currentPressure;
       pressureSampleMs = millis();
-      // GPS altitude drift calibration:
-      // If uncalibrated, snap immediately. Once calibrated, slowly pull towards solid outdoor GPS altitude (sats >= 8, vAcc <= 18m)
-      if (!userAltCalibrated && ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500 && startSatellites() >= 8 && ((gps.hdop.isValid() && gps.hdop.hdop() < 1.3f) || (geprcGps.lastPvt && geprcGps.pdop < 1.8f && geprcGps.hAccM <= 12.0f && geprcGps.vAccM <= 18.0f))) {
-        float gpsAlt = (float)gps.altitude.meters();
-        if (gpsAlt > 0.0f && gpsAlt < 9000.0f) {
-          float pTarget = currentPressure / powf(1.0f - (gpsAlt / 44330.0f), 5.255f);
-          if (pTarget >= 87000.0f && pTarget <= 112000.0f) {
-            updateSeaLevelBaseline(pTarget, !altCalibrated);
+
+      // Freeze baseline while recording (rideStarted && !ridePaused); unfreeze otherwise
+      if (rideStarted && !ridePaused) {
+        if (!s_altRef.isFrozen()) s_altRef.freeze();
+      } else if (s_altRef.isFrozen()) {
+        s_altRef.unfreeze();
+      }
+
+      // Expire manual/weather baselines on schedule and drain any weather update queued on Core 0
+      {
+        int64_t ep = 0;
+        bool epOk = isWallClockValid(ep);
+        speedtracer::BaselineChangeInfo expInfo;
+        if (s_altRef.expireIfNeeded(ep, epOk, pressureSampleMs, &expInfo)) {
+          syncLegacyAltitudeGlobals();
+          logBaselineChange(expInfo);
+        }
+        float pendingWeather = s_pendingWeatherMslPa.exchange(0.0f, std::memory_order_acquire);
+        if (pendingWeather >= 87000.0f && pendingWeather <= 112000.0f) {
+          speedtracer::BaselineChangeInfo wInfo;
+          if (s_altRef.updateFromWeather(pendingWeather, ep, epOk, pressureSampleMs, &wInfo)) {
+            syncLegacyAltitudeGlobals();
+            logBaselineChange(wInfo);
+            saveSeaLevelPressure(dynamicSeaLevelPa);
           }
         }
       }
+
+      // Single consolidated GPS altitude reference feed
+      if (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 2500) {
+        speedtracer::GpsBaselineSample gSamp;
+        gSamp.pressurePa = currentPressure;
+        gSamp.gpsAltM = (float)gps.altitude.meters();
+        gSamp.satellites = (int)startSatellites();
+        bool pvtFresh = geprcGps.lastPvt && (pressureSampleMs - geprcGps.lastPvt < 3000UL);
+        gSamp.hasPvtVAcc = pvtFresh && isfinite(geprcGps.vAccM) && geprcGps.vAccM > 0.0f && geprcGps.vAccM < 500.0f;
+        gSamp.vAccM = gSamp.hasPvtVAcc ? geprcGps.vAccM : NAN;
+        gSamp.hdop = (gps.hdop.isValid() && gps.hdop.age() < 3000) ? (float)gps.hdop.hdop() : 99.0f;
+        gSamp.pdop = pvtFresh ? geprcGps.pdop : 99.0f;
+        gSamp.epochValid = isWallClockValid(gSamp.epochSec);
+        gSamp.monoMs = pressureSampleMs;
+        speedtracer::BaselineChangeInfo gInfo;
+        if (s_altRef.pushGpsSample(gSamp, &gInfo)) {
+          syncLegacyAltitudeGlobals();
+          logBaselineChange(gInfo);
+          saveSeaLevelPressure(dynamicSeaLevelPa);
+        } else {
+          syncLegacyAltitudeGlobals();
+        }
+      }
+
       if (altCalibrated && dynamicSeaLevelPa >= 87000.0f) {
-        float rawBaroAlt = 44330.0f * (1.0f - powf(currentPressure / dynamicSeaLevelPa, 0.1903f));
+        float rawBaroAlt = speedtracer::altitudeFromPressure(currentPressure, dynamicSeaLevelPa);
         // Reject isolated spikes but reacquire after sustained displacement.
         static float candidate = NAN;
         static unsigned consistent = 0;
@@ -5307,6 +5396,20 @@ void loop() {
           lastBaroAltM = hasLastBaroAlt ? (0.80f * lastBaroAltM + 0.20f * rawBaroAlt) : rawBaroAlt;
           hasLastBaroAlt = true;
           ride.altM = lastBaroAltM;
+          if (rideStarted && !ridePaused && !autoPaused) {
+            s_altRef.markRideAltitudeRecorded();
+          }
+        }
+        // Maintain independent fixed-baseline pressure altitude for ride elevation gain/descent
+        if (rideStarted) {
+          if (s_rideElevSeaLevelPa < 87000.0f) {
+            s_rideElevSeaLevelPa = dynamicSeaLevelPa;
+          }
+          float rawElevAlt = speedtracer::altitudeFromPressure(currentPressure, s_rideElevSeaLevelPa);
+          if (isfinite(rawElevAlt)) {
+            s_rideElevTrackAltM = s_hasRideElevTrackAlt ? (0.80f * s_rideElevTrackAltM + 0.20f * rawElevAlt) : rawElevAlt;
+            s_hasRideElevTrackAlt = true;
+          }
         }
       } else if (ride.gpsFixed && gps.altitude.isValid() && gps.altitude.age() < 3000) {
         float rawAlt = (float)gps.altitude.meters();
@@ -5355,37 +5458,40 @@ void loop() {
     }
   }
 
-  // Symmetric 2.5m climb/descent hysteresis filter on ride.altM to eliminate noise accumulation
-  if (rideStarted && !ridePaused && !autoPaused && altitudeAvailable() && ride.altM > -100.0f) {
+  // Symmetric 2.5m climb/descent hysteresis filter using fixed ride-start barometric baseline when available
+  float elevSampleAltM = (isBaroAvailable && s_rideElevSeaLevelPa >= 87000.0f && s_hasRideElevTrackAlt)
+                           ? s_rideElevTrackAltM
+                           : ride.altM;
+  if (rideStarted && !ridePaused && !autoPaused && altitudeAvailable() && isfinite(elevSampleAltM) && elevSampleAltM > -100.0f) {
     altHadValid = true;
     if (!s_elevInit) {
-      s_elevMin = s_elevMax = s_descMin = s_descMax = ride.altM;
+      s_elevMin = s_elevMax = s_descMin = s_descMax = elevSampleAltM;
       s_elevInit = true;
     } else {
-      if (ride.altM < s_elevMin) {
-        s_elevMin = s_elevMax = ride.altM;
-      } else if (ride.altM > s_elevMax) {
-        if (ride.altM - s_elevMin >= 2.5f) {
-          ride.elevationGainM += (ride.altM - s_elevMin);
-          s_elevMin = s_elevMax = ride.altM;
+      if (elevSampleAltM < s_elevMin) {
+        s_elevMin = s_elevMax = elevSampleAltM;
+      } else if (elevSampleAltM > s_elevMax) {
+        if (elevSampleAltM - s_elevMin >= 2.5f) {
+          ride.elevationGainM += (elevSampleAltM - s_elevMin);
+          s_elevMin = s_elevMax = elevSampleAltM;
         } else {
-          s_elevMax = ride.altM;
+          s_elevMax = elevSampleAltM;
         }
-      } else if (s_elevMax - ride.altM >= 2.0f) {
-        s_elevMin = s_elevMax = ride.altM;
+      } else if (s_elevMax - elevSampleAltM >= 2.0f) {
+        s_elevMin = s_elevMax = elevSampleAltM;
       }
 
-      if (ride.altM > s_descMax) {
-        s_descMax = s_descMin = ride.altM;
-      } else if (ride.altM < s_descMin) {
-        if (s_descMax - ride.altM >= 2.5f) {
-          ride.elevationLossM += (s_descMax - ride.altM);
-          s_descMax = s_descMin = ride.altM;
+      if (elevSampleAltM > s_descMax) {
+        s_descMax = s_descMin = elevSampleAltM;
+      } else if (elevSampleAltM < s_descMin) {
+        if (s_descMax - elevSampleAltM >= 2.5f) {
+          ride.elevationLossM += (s_descMax - elevSampleAltM);
+          s_descMax = s_descMin = elevSampleAltM;
         } else {
-          s_descMin = ride.altM;
+          s_descMin = elevSampleAltM;
         }
-      } else if (ride.altM - s_descMin >= 2.0f) {
-        s_descMax = s_descMin = ride.altM;
+      } else if (elevSampleAltM - s_descMin >= 2.0f) {
+        s_descMax = s_descMin = elevSampleAltM;
       }
     }
   }

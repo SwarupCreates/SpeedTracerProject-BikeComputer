@@ -55,8 +55,10 @@ static volatile bool bleEnabled=true;
 static volatile bool bleUserWait=false;
 static volatile bool bleFastReconnectRequested=false;
 static std::atomic<bool> wifiAntPause{false};
+static std::atomic<bool> stravaAntPause{false};
 static std::atomic<bool> antRadioActive{false};
 static bool antDesiredOn=true;
+static inline bool antPausedForNet() { return wifiAntPause.load() || stravaAntPause.load(); }
 static std::atomic<bool> antAcquiring{false};
 static std::atomic<int> addProtocolCat{0};
 static uint8_t freshAntMask(){
@@ -536,12 +538,12 @@ static void recordDiscoveredBle(const NimBLEScanResults& results) {
 
 static bool antSearchRequested(){
  const int cat = sensScanCat;
- return cat >= 1 && cat <= 4 && antEnabled && !wifiAntPause &&
+ return cat >= 1 && cat <= 4 && antEnabled && !antPausedForNet() &&
         (sensCatBind[cat-1].proto == PROTO_NONE || addProtocolCat==cat) && getSensorCategoryPref(cat) == PROTO_ANT;
 }
 
 static void startAntCoexistScan(bool discovery = false){
- if(!antReady || wifiAntPause || !antEnabled)return;
+ if(!antReady || antPausedForNet() || !antEnabled)return;
  auto scan=NimBLEDevice::getScan();
  if(!scan || scan->isScanning())return;
  scan->setScanCallbacks(nullptr, true);
@@ -838,7 +840,7 @@ static void bleWorker(void*){
    saveSensBindings();
   }
 
-  if(!antEnabled || wifiAntPause) {
+  if(!antEnabled || antPausedForNet()) {
     if(antReady) { stopAnyBleScan(); antSensorsStop(); }
     antRadioActive = false;
   }
@@ -1055,7 +1057,7 @@ static void bleWorker(void*){
      }
      stopAnyBleScan();
      antRadioActive = true;
-     if (antEnabled && !wifiAntPause) {
+     if (antEnabled && !antPausedForNet()) {
       if (antDesiredOn && !antReady) antSensorsBegin();
       if (antReady) startAntCoexistScan();
      } else if (antReady) {
@@ -1065,7 +1067,7 @@ static void bleWorker(void*){
     }
    } else {
     // PROTO_ANT preferred: keep ANT+ discovery active continuously without BLE scan switching
-    if (antEnabled && !wifiAntPause) {
+    if (antEnabled && !antPausedForNet()) {
      if (curBleEn) {
       auto adv = NimBLEDevice::getAdvertising();
       if (adv && adv->isAdvertising()) adv->stop();
@@ -1115,10 +1117,14 @@ static void bleWorker(void*){
     if (!fast && adv && !adv->isAdvertising()) adv->start();
    }
    antRadioActive = true;
-   if(antEnabled && !pendingCmd && !wifiAntPause){
+   if(antEnabled && !pendingCmd && !antPausedForNet()){
     if(antDesiredOn && !antReady) antSensorsBegin();
     if(antReady) startAntCoexistScan(fastScan);
    }else if(antReady){
+    stopAnyBleScan();
+    antSensorsStop();
+   }
+   if (antPausedForNet() && antReady) {
     stopAnyBleScan();
     antSensorsStop();
    }

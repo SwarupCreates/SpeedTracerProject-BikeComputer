@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <esp_system.h>
+#include <rom/rtc.h>
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
 #include <esp_timer.h>
@@ -102,8 +103,59 @@ public:
       case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
       case ESP_RST_BROWNOUT:  return "BROWNOUT";
       case ESP_RST_SDIO:      return "SDIO";
-      default:                return "UNKNOWN";
+      default: {
+        // ESP-IDF 4.4 leaves USB/glitch reset codes as ESP_RST_UNKNOWN; query S3 ROM directly.
+        RESET_REASON rr = rtc_get_reset_reason(0);
+        switch (rr) {
+          case USB_UART_CHIP_RESET: return "USB_UART";
+          case USB_JTAG_CHIP_RESET: return "USB_JTAG";
+          case SUPER_WDT_RESET:     return "SUPER_WDT";
+          case GLITCH_RTC_RESET:    return "RTC_GLITCH";
+          case EFUSE_RESET:         return "EFUSE";
+          case POWER_GLITCH_RESET:  return "PWR_GLITCH";
+          default:                  return "UNKNOWN";
+        }
+      }
     }
+  }
+
+  struct CrashBreadcrumb {
+    uint32_t magic;
+    uint8_t homePage;
+    uint8_t screen;
+    uint8_t rideStarted;
+    uint8_t wifiMode;
+    uint8_t wifiConn;
+    uint8_t antReady;
+    uint8_t tlsTag;
+    uint8_t reserved;
+    uint16_t freeKb;
+    uint16_t maxIntKb;
+    uint32_t uptimeSec;
+  };
+  static constexpr uint32_t CRASH_CTX_MAGIC = 0xC4A54C71u;
+
+  static CrashBreadcrumb& crashCtx() {
+    RTC_NOINIT_ATTR static CrashBreadcrumb s_ctx;
+    return s_ctx;
+  }
+
+  static void recordCrashCtx(uint8_t homePage, uint8_t screen, bool rideStarted,
+                             uint8_t wifiMode, bool wifiConn, bool antReady,
+                             uint8_t tlsTag) {
+    CrashBreadcrumb& c = crashCtx();
+    c.magic = CRASH_CTX_MAGIC;
+    c.homePage = homePage;
+    c.screen = screen;
+    c.rideStarted = rideStarted ? 1 : 0;
+    c.wifiMode = wifiMode;
+    c.wifiConn = wifiConn ? 1 : 0;
+    c.antReady = antReady ? 1 : 0;
+    c.tlsTag = tlsTag;
+    c.reserved = 0;
+    c.freeKb = (uint16_t)min(65535UL, (unsigned long)(ESP.getFreeHeap() / 1024U));
+    c.maxIntKb = (uint16_t)min(65535UL, (unsigned long)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024U));
+    c.uptimeSec = millis() / 1000UL;
   }
 
   static const char* sportName(uint8_t sportMode) {
@@ -140,6 +192,21 @@ public:
     }
     snprintf(buf, sizeof(buf), "Boot: %s", resetReasonLabel(reason));
     appendEvent(LOG_BOOT, buf);
+    bool isCrash = (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+                    reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+                    reason == ESP_RST_BROWNOUT);
+    CrashBreadcrumb& c = crashCtx();
+    if (isCrash && c.magic == CRASH_CTX_MAGIC) {
+      static const char* tlsNames[] = {"none", "wx", "strava", "assist", "nav"};
+      const char* tn = (c.tlsTag < 5) ? tlsNames[c.tlsTag] : "?";
+      snprintf(buf, sizeof(buf), "Ctx pg=%u sc=%u rd=%u wf=%u/%u ant=%u tls=%s %u/%uK %lus",
+               (unsigned)c.homePage, (unsigned)c.screen, (unsigned)c.rideStarted,
+               (unsigned)c.wifiMode, (unsigned)c.wifiConn, (unsigned)c.antReady,
+               tn, (unsigned)c.maxIntKb, (unsigned)c.freeKb, (unsigned long)c.uptimeSec);
+      appendEvent(LOG_ALERT, buf);
+    }
+    memset(&c, 0, sizeof(c));
+    c.magic = CRASH_CTX_MAGIC;
     if (extraTrace.length() > 0) {
       appendEvent(LOG_ALERT, extraTrace.c_str());
     }

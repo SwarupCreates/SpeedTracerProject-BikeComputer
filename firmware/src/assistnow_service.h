@@ -509,6 +509,14 @@ private:
   }
 
   void runDownload() {
+    TlsSessionGuard tls(5000UL, 32768UL, 3);
+    if (!tls.locked()) {
+      Serial.println("AssistNow: TLS busy or low internal RAM, deferring download");
+      m_stagedSuccess = false;
+      m_stagedHttpCode = -3;
+      m_dlResultReady = true;
+      return;
+    }
     VerifiedClient client;
     client.setTimeout(15);
 

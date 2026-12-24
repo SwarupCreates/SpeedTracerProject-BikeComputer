@@ -144,7 +144,7 @@ public:
       return false;
     }
     size_t fSize = f.size();
-    if (fSize == 0 || fSize > 4UL * 1024UL * 1024UL) {
+    if (fSize == 0 || fSize > 1024UL * 1024UL) {
       f.close();
       m_uploadState = UP_FAILED;
       snprintf(m_statusMsg, sizeof(m_statusMsg), fSize == 0 ? "Empty FIT file" : "FIT too large");
@@ -152,12 +152,27 @@ public:
       return false;
     }
 
-    f.close();
-    // Bounded upload memory, even for multi-hour rides.
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(2048, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    // Read the entire .fit into PSRAM on Core 1 main loop so the upload task
+    // never accesses SD_MMC concurrently with loop() / SystemLogs.
+    uint8_t* buf = (uint8_t*)heap_caps_malloc(fSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) {
+      f.close();
       m_uploadState = UP_FAILED;
       snprintf(m_statusMsg, sizeof(m_statusMsg), "Upload buffer unavailable");
+      uiRevision++;
+      return false;
+    }
+    size_t totalRead = 0;
+    while (totalRead < fSize) {
+      int n = f.read(buf + totalRead, min((size_t)4096, fSize - totalRead));
+      if (n <= 0) break;
+      totalRead += (size_t)n;
+    }
+    f.close();
+    if (totalRead != fSize) {
+      heap_caps_free(buf);
+      m_uploadState = UP_FAILED;
+      snprintf(m_statusMsg, sizeof(m_statusMsg), "FIT read failed");
       uiRevision++;
       return false;
     }
@@ -257,12 +272,13 @@ public:
   }
 
   void printDebugStatus(Print& out) const {
-    out.printf("STRAVA_STATUS: cfg=%d cid='%s' secSet=%d refSet=%d tokSet=%d auto=%d state=%d prog=%u msg='%s' heap=%u maxAlloc=%u dns0=%s\n",
+    out.printf("STRAVA_STATUS: cfg=%d cid='%s' secSet=%d refSet=%d tokSet=%d auto=%d state=%d prog=%u msg='%s' heap=%u maxInt=%u dns0=%s\n",
                (int)hasAuthConfig(), m_clientId.c_str(),
                (int)(m_clientSecret.length() > 0), (int)(m_refreshToken.length() > 0),
                (int)(m_accessToken.length() > 0), (int)m_autoSync,
                (int)m_uploadState, (unsigned)m_progress, m_statusMsg,
-               (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
+               (unsigned)ESP.getFreeHeap(),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                WiFi.dnsIP(0).toString().c_str());
   }
 
@@ -309,13 +325,27 @@ private:
 
   static void uploadTaskEntry(void* param) {
     StravaSyncService* self = (StravaSyncService*)param;
-    self->runUpload();
+    // Pause esp32-ant hooks cleanly during TLS handshake + NVS token writes to prevent INT_WDT.
+    stravaAntPause = true;
+    uint32_t waitMs = millis();
+    while (antRadioActive && (millis() - waitMs < 1500UL)) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    {
+      TlsSessionGuard tls(15000UL, 30720UL, 2);
+      if (!tls.locked()) {
+        self->setFail("TLS busy or low RAM");
+      } else {
+        self->runUpload();
+      }
+    }
     if (self->m_taskTokenDirty) {
       self->m_accessToken = String(self->m_taskAccessTok);
       self->m_refreshToken = String(self->m_taskRefreshTok);
       self->m_expiresAt = self->m_taskExpiresAt;
       self->saveCredentials();
     }
+    stravaAntPause = false;
     if (self->m_uploadBuf) {
       heap_caps_free(self->m_uploadBuf);
       self->m_uploadBuf = nullptr;
@@ -496,13 +526,11 @@ private:
     }
 
     size_t sent = 0;
-    File input = SD_MMC.open(m_sourcePath, FILE_READ);
-    if (!input || input.size() != m_uploadLen) { client.stop(); return -3; }
+    if (!m_uploadBuf || m_uploadLen == 0) { client.stop(); return -3; }
     while (sent < m_uploadLen) {
       size_t chunk = min((size_t)2048, m_uploadLen - sent);
-      if (input.read(m_uploadBuf, chunk) != chunk) { client.stop(); return -3; }
       for (size_t pos = 0; pos < chunk;) {
-        size_t written = client.write(m_uploadBuf + pos, chunk - pos);
+        size_t written = client.write(m_uploadBuf + sent + pos, chunk - pos);
         if (!written) { client.stop(); return -3; }
         pos += written;
       }
@@ -511,7 +539,6 @@ private:
       vTaskDelay(pdMS_TO_TICKS(2));
     }
 
-    input.close();
     if (client.write((const uint8_t*)epilogue.c_str(), epilogue.length()) != epilogue.length()) {
       client.stop();
       return -4;

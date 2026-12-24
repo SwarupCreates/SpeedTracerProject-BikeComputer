@@ -575,6 +575,13 @@ public:
   }
 
   void executeFetch() {
+    TlsSessionGuard tls(2000UL, 32768UL, 1);
+    if (!tls.locked()) {
+      Serial.println("WeatherService: TLS busy or low internal RAM, using cache");
+      if (!m_data.valid) loadFromSdCache();
+      m_fetching = false;
+      return;
+    }
     float lat = m_pendingLat;
     float lon = m_pendingLon;
     // Default coordinate label only if both live geocoder services fail

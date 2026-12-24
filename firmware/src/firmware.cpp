@@ -1092,13 +1092,42 @@ HardwareSerial    gpsSerial(1);
 #include <WiFiClientSecure.h>
 extern const uint8_t speedTrustRoots[] asm("_binary_x509_crt_bundle_start");
 // Arduino 2.x shares a CA index. Initialize it once before launching workers.
+static SemaphoreHandle_t s_tlsMutex = nullptr;
+static std::atomic<uint8_t> s_activeTlsTag{0}; // 0=none, 1=weather, 2=strava, 3=assistnow, 4=navlink
+struct TlsSessionGuard {
+  bool m_held = false;
+  explicit TlsSessionGuard(uint32_t waitMs = 10000UL, size_t minIntBytes = 30720UL, uint8_t tag = 0) {
+    if (!s_tlsMutex) return;
+    if (xSemaphoreTake(s_tlsMutex, pdMS_TO_TICKS(waitMs)) != pdTRUE) {
+      Serial.printf("[TLS] Deferred tag=%u: another TLS session active\n", (unsigned)tag);
+      return;
+    }
+    size_t maxInt = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (maxInt < minIntBytes) {
+      Serial.printf("[TLS] Deferred tag=%u: maxInt=%u < %u\n", (unsigned)tag, (unsigned)maxInt, (unsigned)minIntBytes);
+      xSemaphoreGive(s_tlsMutex);
+      return;
+    }
+    s_activeTlsTag = tag;
+    m_held = true;
+  }
+  ~TlsSessionGuard() {
+    if (m_held) {
+      s_activeTlsTag = 0;
+      if (s_tlsMutex) xSemaphoreGive(s_tlsMutex);
+    }
+  }
+  bool locked() const { return m_held; }
+};
 class VerifiedClient : public WiFiClientSecure {
 public:
   VerifiedClient() { _use_ca_bundle = true; }
 };
 static char portalKey[13];
 static volatile uint32_t portalUntil = 0;
+static volatile bool softApRequested = false;
 static bool portalActive() { return portalUntil && int32_t(portalUntil - millis()) > 0; }
+static bool softApActive() { return softApRequested && portalActive(); }
 static void openPortal() { portalUntil = millis() + 180000UL; }
 class PortalServer : public WebServer {
 public:
@@ -3535,6 +3564,8 @@ static bool expandMapsShortLink(const String& startUrl, double& outLat, double& 
         curUrl = curUrl.substring(0, qm) + "/" + curUrl.substring(qm);
       }
     }
+    TlsSessionGuard tls(5000UL, 30720UL, 4);
+    if (!tls.locked()) { outHttpCode = -1; break; }
     VerifiedClient client;
     client.setTimeout(10);
     HTTPClient http;
@@ -4016,6 +4047,7 @@ void setup() {
     if (sdOk) recoverCheckpoints();
   }
 
+  if (!s_tlsMutex) s_tlsMutex = xSemaphoreCreateMutex();
   WiFiClientSecure roots;
   roots.setCACertBundle(speedTrustRoots);
   WiFi.mode(WIFI_STA);
@@ -4802,6 +4834,13 @@ void loop() {
     persistSystemTime();
   }
 
+  static uint32_t s_lastCrashCtxMs = 0;
+  if (millis() - s_lastCrashCtxMs >= 1000UL) {
+    s_lastCrashCtxMs = millis();
+    SystemLogs::recordCrashCtx((uint8_t)homePage, (uint8_t)currentScreen, rideStarted,
+                               (uint8_t)WiFi.getMode(), WiFi.status() == WL_CONNECTED,
+                               antReady, s_activeTlsTag.load());
+  }
   handleSerialTransfer();
 
   // Core 1 Sync with Core 0 Network Routing pipeline
@@ -4815,11 +4854,19 @@ void loop() {
     }
   }
   // Power-aware Wi-Fi control (keep SoftAP & background scans off during offline workouts and GPS cold start)
-  bool portalPage = (quickOpen && quickDetail == 6) ||
+  // Only bring up SoftAP (WIFI_AP_STA) on explicit portal / Mobile Hotspot QR screens.
+  // Keeping SoftAP off during StravaSync Direct Upload / FIT picker / Home Wi-Fi QR saves ~25 KB internal SRAM
+  // and avoids WIFI_AP_STA transitions colliding with esp32-ant (INT_WDT).
+  bool softApPage = (quickOpen && quickDetail == 6) ||
       (welcomeOpen && !screenBlanked && !screenLocked &&
-       ((homePage == HOME_SETTINGS && settingsPage == SET_PORTAL) || archiveShareOpen || homePage == HOME_STRAVSYNC));
+       ((homePage == HOME_SETTINGS && settingsPage == SET_PORTAL) ||
+        ((homePage == HOME_STRAVSYNC || archiveShareOpen) && archiveShareMode == 1 && !isPhoneHotspotConnected())));
+  bool portalPage = softApPage ||
+      (welcomeOpen && !screenBlanked && !screenLocked &&
+       ((homePage == HOME_STRAVSYNC || archiveShareOpen) && (archiveShareMode == 1 || archiveShareMode == 2)));
+  softApRequested = softApPage;
   if (portalPage && !screenLocked && !screenBlanked) openPortal();
-  if (portalUntil && !portalActive()) portalUntil = 0;
+  if (portalUntil && !portalActive()) { portalUntil = 0; softApRequested = false; }
   bool wifiUiOpen = (quickOpen && quickDetail == 1) || (welcomeOpen && !screenBlanked &&
       (homePage == HOME_WEATHER || homePage == HOME_GPS_ASSIST || homePage == HOME_STRAVSYNC || homePage == HOME_MAP_SEARCH));
   static uint32_t networkUseMs = 0;
@@ -4836,19 +4883,20 @@ void loop() {
   bool transfer = pendingFitSync.length() || AsyncNavRouting::instance().isFetchingRoute() ||
       WeatherService::instance().isFetching() || StravaSyncService::instance().isUploading() ||
       AssistNowService::instance().isDownloading();
+  bool bootWifiPending = !rideStarted && AsyncNavRouting::instance().isBootAutoConnectPending();
   bool idleTimeout = millis() - networkUseMs > 60000UL;
-  bool quiet = !transfer && !portalActive() && !wifiUiOpen &&
+  bool quiet = !transfer && !portalActive() && !wifiUiOpen && !bootWifiPending &&
                (idleTimeout || ((gpsWaiting || rideStarted || screenBlanked) && !networkUseMs));
   AsyncNavRouting::instance().setWorkoutQuietRadio(quiet);
 
   // Keep CPU at steady 240 MHz so I2C touch / LEDC backlight / UI wake transitions never glitch
-  uint32_t loopDelayMs = 4;
+  bool activeHeroAnim = (welcomeOpen && !quickOpen && homePage == HOME_SENSORS && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
+                         sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE && sensorsDetailPage == 0);
+  uint32_t loopDelayMs = 10;
   if (screenBlanked || (screenLocked && lockScreenMode == LOCK_HERO)) {
-    loopDelayMs = (screenBlanked && !rideStarted && digitalRead(4) != LOW) ? 32 : 10;
+    loopDelayMs = (screenBlanked && !rideStarted && digitalRead(4) != LOW) ? 32 : 12;
   } else if (touchScrolling || isScrollingActive() || gpsWaiting || gpsRadarInspector ||
-             countdownStart || countdownGoStart || (digitalRead(4) == LOW) ||
-             (welcomeOpen && !quickOpen && homePage == HOME_SENSORS && sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 &&
-              sensCatBind[sensorsGuideSubpage - 1].proto != PROTO_NONE && sensorsDetailPage == 0)) {
+             countdownStart || countdownGoStart || (digitalRead(4) == LOW) || activeHeroAnim) {
     loopDelayMs = 1;
   }
   delay(loopDelayMs);
@@ -5748,9 +5796,15 @@ void loop() {
   if (rideStarted && activityPath.length() && !activityFile) recordingError();
   // Event-driven display refresh (halted completely while screenBlanked so LCD SPI sleeps without halting processes)
   bool liveMap = rideStarted && !quickOpen && !welcomeOpen && !screenLocked && currentScreen == SCR_MAP;
-  // Leave CPU time for logging between expensive rotating vector redraws.
+  bool fastAnim = touchScrolling || isScrollingActive() || gpsWaiting || gpsRadarInspector ||
+                  countdownStart || countdownGoStart || StravaSyncService::instance().isUploading() ||
+                  (welcomeOpen && !quickOpen && (homePage == HOME_COMPASS || homePage == HOME_HEARTRATE ||
+                   (homePage == HOME_SENSORS && (sensScanPhase != SCAN_IDLE || bleIsWaiting() || sensorSliderDragging ||
+                    (sensorsGuideSubpage >= 1 && sensorsGuideSubpage <= 4 && sensorsDetailPage == 0)))));
+  // Leave CPU time for logging between expensive rotating vector redraws and idle screens.
   uint32_t frameMs = liveMap && !touchScrolling && !g_mapCache.hasPendingTiles ? 100 :
-                     (screenLocked && lockScreenMode == LOCK_HERO ? 200 : 16);
+                     (screenLocked && lockScreenMode == LOCK_HERO ? 200 :
+                      (fastAnim || g_mapCache.hasPendingTiles ? 16 : 50));
   if (!screenBlanked && millis() - lastDispMs >= frameMs) {
     lastDispMs = millis();
 
@@ -5810,10 +5864,6 @@ void loop() {
       antQuickScanMs = 0;
       uiRevision++;
     }
-    if (kbPressedKey >= 0 && (millis() - kbPressedMs >= 165UL)) {
-      kbPressedKey = -1;
-      uiRevision++;
-    }
     if (mapSaveToastMs > 0 && (millis() - mapSaveToastMs >= 2400UL)) {
       mapSaveToastMs = 0;
       mapSaveToastMsg = "";
@@ -5848,17 +5898,22 @@ void loop() {
       (blePowerReady ? 8 : 0) |
       ((blePhoneConnected() || bleCount() > 0) ? 16 : 0) |
       ((antReady && ((antHRMs && sensNow - antHRMs < 5000) || (antSpeedMs && sensNow - antSpeedMs < 5000) || (antCadMs && sensNow - antCadMs < 5000) || (antPowerMs && sensNow - antPowerMs < 5000))) ? 32 : 0);
+    bool showSpatial = (!welcomeOpen && currentScreen == SCR_MAP) ||
+                       (welcomeOpen && !quickOpen && (homePage == HOME_MAPS || homePage == HOME_COMPASS));
+    bool showAlt = (!welcomeOpen && (currentScreen == SCR_DASH || currentScreen == SCR_METRICS)) ||
+                   (welcomeOpen && !quickOpen && homePage == HOME_COMPASS) ||
+                   (screenLocked && lockScreenMode == LOCK_HERO && rideStarted);
     UIState curState = {
-      (uint32_t)(needFastUi ? (millis() / 16) : (arcAnimating ? (millis() / 30) : (g_mapCache.hasPendingTiles ? (millis() / 32) : 0))),
+      (uint32_t)(needFastUi ? (millis() / 32) : (arcAnimating ? (millis() / 30) : (g_mapCache.hasPendingTiles ? (millis() / 32) : 0))),
       (uint32_t)(needBlink ? (millis() / (tbtFlashing ? 200 : 500)) : 0),
       (uint32_t)(time(nullptr) / 60),
       uiRevision,
       ride.elapsedSec,
       ride.stepCount,
-      bleSpeedReady ? bleSpeed : ride.speedKmh, ride.distanceKm, ride.altM, nav.destLat, nav.destLon,
-      (int32_t)llround(preciseLat * 1e6), (int32_t)llround(preciseLon * 1e6),
-      (int32_t)llround(mapViewerLat * 1e6), (int32_t)llround(mapViewerLon * 1e6),
-      bleCadReady ? bleCad : ride.cadenceRpm, blePowerReady ? blePower : ride.powerW, cHeading, routeLen, trackLen,
+      bleSpeedReady ? bleSpeed : ride.speedKmh, ride.distanceKm, showAlt ? floorf(ride.altM + 0.5f) : 0.0f, nav.destLat, nav.destLon,
+      showSpatial ? (int32_t)llround(preciseLat * 1e6) : 0, showSpatial ? (int32_t)llround(preciseLon * 1e6) : 0,
+      showSpatial ? (int32_t)llround(mapViewerLat * 1e6) : 0, showSpatial ? (int32_t)llround(mapViewerLon * 1e6) : 0,
+      bleCadReady ? bleCad : ride.cadenceRpm, blePowerReady ? blePower : ride.powerW, showSpatial ? cHeading : 0, routeLen, trackLen,
       arcStep, promptSec, activeScroll,
       (uint16_t)(bleHRReady ? bleHR : 0),
       (uint16_t)(calorieSeconds > 0 ? lroundf(calorieEstimate) : 0),
@@ -5868,7 +5923,7 @@ void loop() {
       (uint8_t)WiFi.getMode(), (uint8_t)WiFi.status(), (uint8_t)ride.gpsFixed, (uint8_t)gpsDataReady, (uint8_t)startSatellites(),
       (uint8_t)autoPaused, (uint8_t)ridePaused, (uint8_t)(activityEndConfirm ? (activityShortDiscardConfirm ? 2 : 1) : 0),
       (uint8_t)batteryPercent, (uint8_t)batteryCharging,
-      (uint8_t)(batteryCharging ? ((millis() / 300) % 5) : 0),
+      (uint8_t)(batteryCharging ? ((millis() / 600) % 5) : 0),
       (uint8_t)screenLocked, (uint8_t)lockScreenMode, (uint8_t)lockMetric3, (uint8_t)screenBlanked, sensorMask,
       (uint8_t)AsyncNavRouting::instance().isNavigating(),
       AsyncNavRouting::instance().getCurrentTurnIndex(),

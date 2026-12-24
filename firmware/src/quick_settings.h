@@ -155,9 +155,9 @@ String browserPath="/", browserError, selectedFile;
 String browserNames[4];
 bool browserDirs[4];
 uint64_t browserSizes[4];
+int browserDirCounts[4];
 int browserPage=0, browserCount=0;
 bool browserMore=false;
-uint64_t browserTotal=0,browserUsed=0;
 
 // File Detail page state in MY FILES
 bool fileDetailOpen = false;
@@ -328,10 +328,8 @@ static String truncateHeading(String text, int maxChars = 16) {
 }
 static void loadBrowser(){
   browserCount=0;browserMore=false;browserError="";selectedFile="";
-  browserTotal=browserUsed=0;
+  for(int i=0;i<4;i++) browserDirCounts[i]=0;
   if(!sdOk){browserError="SD card unavailable";return;}
-  browserTotal=SD_MMC.totalBytes();browserUsed=SD_MMC.usedBytes();
-  if(!browserTotal){browserError="Card filesystem unreadable";return;}
   File dir=SD_MMC.open(browserPath,FILE_READ);
   if(!dir || !dir.isDirectory()){browserError="Folder unavailable";if(dir)dir.close();return;}
   bool isRoot = (browserPath == "/");
@@ -347,6 +345,13 @@ static void loadBrowser(){
     browserSizes[browserCount]=entry.size();browserCount++;entry.close();
   }
   dir.close();
+  // Cache subdirectory file counts once after closing parent handle (no SD I/O during draw).
+  for(int i=0;i<browserCount;i++){
+    if(browserDirs[i]){
+      String dirPath = (browserPath == "/" ? String("") : browserPath) + "/" + browserNames[i];
+      browserDirCounts[i] = countFilesInDir(dirPath);
+    }
+  }
 }
 static void openBrowser(String path){homePage=HOME_FILES;drawLoadingScreen("Loading Files...", "Please wait!", HOME_FILES);browserPath=path;browserPage=0;fileDetailOpen=false;fileDeleteConfirm=false;loadBrowser();uiRevision++;}
 
@@ -5596,11 +5601,9 @@ static void drawHomeSubpage(){
         String folderName = browserNames[i];
         if(folderName.length() > 16) folderName = truncateHeading(folderName, 16);
         label(62, y + 20, folderName, 2, folderAmber);
-        // Dynamic file count or size on right (amber, font size 3 centered at y+27)
+        // Cached file count or size on right (amber, font size 3 centered at y+27)
         if(browserDirs[i]){
-          String dirPath = String("/") + browserNames[i];
-          int c = countFilesInDir(dirPath);
-          String cStr = String(c);
+          String cStr = String(browserDirCounts[i]);
           int cw = textWidth(cStr, 3);
           label(216 - cw, y + 17, cStr, 3, folderAmber);
         } else {
@@ -5663,11 +5666,9 @@ static void drawHomeSubpage(){
         }
         label(62, y + 20, dispName, 2, textCol);
 
-        // Right: File Count (if folder) or File Size in uiMuted() (e.g. "50KB")
+        // Right: Cached File Count (if folder) or File Size in uiMuted() (e.g. "50KB")
         if(isDir){
-          String dirPath = (browserPath == "/" ? String("") : browserPath) + "/" + browserNames[i];
-          int c = countFilesInDir(dirPath);
-          String cStr = String(c);
+          String cStr = String(browserDirCounts[i]);
           int cw = textWidth(cStr, 3);
           label(216 - cw, y + 17, cStr, 3, folderAmber);
         } else {
@@ -5800,7 +5801,8 @@ static void toggleRide(bool allowLive = false) {
     ride.avgSpeedKmh=0;ride.maxSpeedKmh=0;ride.maxPowerW=0;
     resetMaxSpeedTracker();
     hrSum=powerSum=0;hrSamples=powerSamples=0;hrMax=0;lastLat=lastLon=0;distAnchorLat=distAnchorLon=0;
-    portalUntil = 0; // Keep web requests out of the ride loop.
+    softApRequested = false;
+  portalUntil = 0; // Keep web requests out of the ride loop.
     rideStarted = true;
     rideStartMs = millis();
     statsMs = rideStartMs;
@@ -6308,6 +6310,18 @@ bool drawLifecycleScreen() {
              (unsigned long)antHrmPagesRx, (int)bleBusy, bleFoundCount,
              (unsigned)uiRevision, (int)darkTheme);
     state = sbuf;
+  }
+  else if(welcomeOpen && !quickOpen && homePage == HOME_FILES) {
+    time_t now = time(nullptr);
+    struct tm l;
+    localtime_r(&now, &l);
+    char fbuf[128];
+    snprintf(fbuf, sizeof(fbuf), "files:%s:%d:%d:%d:%d:%u:%d:%d:%d:%d:%d:%d:%d",
+             browserPath.c_str(), browserPage, browserCount,
+             (int)fileDetailOpen, (int)fileDeleteConfirm, (unsigned)uiRevision,
+             (int)sdOk, (int)darkTheme, l.tm_hour, l.tm_min,
+             (int)batteryPercent, (int)batteryCharging, bleCount() + ((WiFi.status() == WL_CONNECTED) ? 100 : 0));
+    state = fbuf;
   }
   else if(welcomeOpen && !quickOpen) {
     char sbuf[72];

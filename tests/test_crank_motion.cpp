@@ -17,8 +17,12 @@ int main(){
     run(3,60);
     assert(std::fabs(c.rpm-60)<.1);
     run(1,0);
-    assert(c.rpm>8 && c.rpm<10);
-    run(3,0);
+    assert(c.rpm==0);
+    // Starting remains smooth (tau=0.36s); stopping decays briskly (tau=0.10s) without snapping instantly.
+    c.rpm=90;
+    c.advance(0,0.1f);
+    assert(c.rpm>25 && c.rpm<45);
+    c.advance(0,0.6f);
     assert(c.rpm==0);
     float stopped=c.angle;
     run(2,0);

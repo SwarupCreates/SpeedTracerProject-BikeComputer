@@ -58,7 +58,9 @@ static std::atomic<bool> wifiAntPause{false};
 static std::atomic<bool> stravaAntPause{false};
 static std::atomic<bool> antRadioActive{false};
 static bool antDesiredOn=true;
-static inline bool antPausedForNet() { return wifiAntPause.load() || stravaAntPause.load(); }
+static inline bool antPausedForNet() {
+  return wifiAntPause.load() || stravaAntPause.load() || (WiFi.getMode() != WIFI_OFF);
+}
 static std::atomic<bool> antAcquiring{false};
 static std::atomic<int> addProtocolCat{0};
 static uint8_t freshAntMask(){
@@ -536,10 +538,14 @@ static void recordDiscoveredBle(const NimBLEScanResults& results) {
  pruneStaleBleFound();
 }
 
-static bool antSearchRequested(){
+static bool antUiWantsScan(){
  const int cat = sensScanCat;
- return cat >= 1 && cat <= 4 && antEnabled && !antPausedForNet() &&
+ return cat >= 1 && cat <= 4 && antEnabled &&
         (sensCatBind[cat-1].proto == PROTO_NONE || addProtocolCat==cat) && getSensorCategoryPref(cat) == PROTO_ANT;
+}
+
+static bool antSearchRequested(){
+ return antUiWantsScan() && !antPausedForNet();
 }
 
 static void startAntCoexistScan(bool discovery = false){

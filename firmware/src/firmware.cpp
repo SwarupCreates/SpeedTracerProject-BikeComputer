@@ -4050,6 +4050,8 @@ void setup() {
   if (!s_tlsMutex) s_tlsMutex = xSemaphoreCreateMutex();
   WiFiClientSecure roots;
   roots.setCACertBundle(speedTrustRoots);
+  // Initialize lwIP / esp_netif / tcpip mbox in WIFI_STA before WiFi.setSleep() and server.begin();
+  // WiFi.mode(WIFI_OFF) runs right after server.begin() so esp32-ant gets a clean head start.
   WiFi.mode(WIFI_STA);
   snprintf(portalKey, sizeof(portalKey), "%08lX%04X", (unsigned long)esp_random(), unsigned(esp_random() & 65535));
   WiFi.setSleep(true);
@@ -4207,6 +4209,9 @@ void setup() {
     server.send(200, "text/plain", "Disconnected hotspot");
   });
   server.begin();
+  // Turn Wi-Fi OFF before starting BLE/ANT+ so esp32-ant never collides with WIFI_STA (INT_WDT).
+  // AsyncNavRouting brings WIFI_STA up after ANT+ head start or when Wi-Fi UI/transfer opens.
+  WiFi.mode(WIFI_OFF);
 
   // 8. Start Bluetooth LE AFTER Wi-Fi & Display are up and running!
   bleBegin();
@@ -4870,7 +4875,7 @@ void loop() {
   bool wifiUiOpen = (quickOpen && quickDetail == 1) || (welcomeOpen && !screenBlanked &&
       (homePage == HOME_WEATHER || homePage == HOME_GPS_ASSIST || homePage == HOME_STRAVSYNC || homePage == HOME_MAP_SEARCH));
   static uint32_t networkUseMs = 0;
-  if (wifiUiOpen || WiFi.status() == WL_CONNECTED) networkUseMs = millis();
+  if (wifiUiOpen || (!rideStarted && WiFi.status() == WL_CONNECTED)) networkUseMs = millis();
   if (pendingFitSync.length()) {
     if (rideStarted || millis() - syncRequestedMs > 60000UL) {
       SystemLogs::instance().logWarning("Sync deferred - retry in Strava");
@@ -4883,10 +4888,12 @@ void loop() {
   bool transfer = pendingFitSync.length() || AsyncNavRouting::instance().isFetchingRoute() ||
       WeatherService::instance().isFetching() || StravaSyncService::instance().isUploading() ||
       AssistNowService::instance().isDownloading();
-  bool bootWifiPending = !rideStarted && AsyncNavRouting::instance().isBootAutoConnectPending();
+  bool bootWifiPending = !rideStarted && !freshAntMask() && !antUiWantsScan() &&
+                         AsyncNavRouting::instance().isBootAutoConnectPending();
   bool idleTimeout = millis() - networkUseMs > 60000UL;
   bool quiet = !transfer && !portalActive() && !wifiUiOpen && !bootWifiPending &&
-               (idleTimeout || ((gpsWaiting || rideStarted || screenBlanked) && !networkUseMs));
+               (rideStarted || antUiWantsScan() || freshAntMask() || idleTimeout ||
+                ((gpsWaiting || screenBlanked) && !networkUseMs));
   AsyncNavRouting::instance().setWorkoutQuietRadio(quiet);
 
   // Keep CPU at steady 240 MHz so I2C touch / LEDC backlight / UI wake transitions never glitch

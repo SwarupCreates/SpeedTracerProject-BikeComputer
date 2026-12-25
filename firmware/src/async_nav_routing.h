@@ -341,8 +341,8 @@ public:
   }
 
   void setWorkoutQuietRadio(bool quiet) {
-    // An explicit Connect survives screen blanking, recording and temporary loss.
-    m_wantQuietRadio = quiet && !m_keepOnline && WiFi.status() != WL_CONNECTED;
+    // Explicit Connect stays alive while idle, but yields during ride/ANT+ scan so Wi-Fi and esp32-ant never collide.
+    m_wantQuietRadio = quiet && (!m_keepOnline || rideStarted || antUiWantsScan());
   }
 
   void requestTestInternet() {
@@ -1090,20 +1090,26 @@ private:
       }
     }
 
-    // Core 0 serialized Wi-Fi power transitions (eliminates SoftAP beacon & 15s scan draw during offline rides/GPS cold-start)
-    bool allowQuiet = m_wantQuietRadio && !m_keepOnline && WiFi.status() != WL_CONNECTED && !portalActive() &&
+    // Core 0 serialized Wi-Fi power transitions (mutual exclusion with esp32-ant eliminates INT_WDT)
+    bool forceWifiOff = m_wantQuietRadio && (rideStarted || antUiWantsScan() || freshAntMask());
+    bool allowQuiet = m_wantQuietRadio && (!m_keepOnline || forceWifiOff) && !portalActive() &&
+                      (forceWifiOff || WiFi.status() != WL_CONNECTED) &&
                       (m_netState != NET_CONNECTING) &&
                       (m_netState != NET_SCANNING) &&
                       (!m_isFetchingRoute);
-    if (allowQuiet && !m_radioQuietActive) {
-      if (pauseAntForWifi()) {
+    if (allowQuiet && (!m_radioQuietActive || WiFi.getMode() != WIFI_OFF)) {
+      if (WiFi.getMode() == WIFI_OFF) {
+        m_netState = NET_DISCONNECTED;
+        m_radioQuietActive = true;
+      } else if (pauseAntForWifi()) {
+        if (WiFi.status() == WL_CONNECTED) WiFi.disconnect(false, false);
         WiFi.mode(WIFI_OFF);
         m_netState = NET_DISCONNECTED;
         wifiAntPause = false;
         m_radioQuietActive = true;
-        Serial.println("AsyncNavRouting: Quiet radio mode ON (WiFi OFF for GPS/ride power saving)");
+        Serial.println("AsyncNavRouting: Quiet radio mode ON (WiFi OFF for ANT+/GPS/ride)");
       }
-    } else if (!m_wantQuietRadio && m_radioQuietActive) {
+    } else if ((!m_wantQuietRadio && !m_manualOff && m_radioQuietActive) || (softApActive() && m_radioQuietActive)) {
       restoreSoftApMode();
       Serial.println("AsyncNavRouting: Quiet radio mode OFF");
     }
@@ -1152,10 +1158,11 @@ private:
 
     // Auto-connect only to saved secured networks (suppressed in quiet workout/GPS cold-start mode)
     uint32_t now = millis();
+    bool bootWake = isBootAutoConnectPending() && !antAcquiring && !freshAntMask() && !rideStarted && !antUiWantsScan();
     bool canAutoConnect = !m_manualOff && (!m_wantQuietRadio) &&
-                          (!m_radioQuietActive) &&
+                          (!m_radioQuietActive || bootWake) &&
                           (!antAcquiring) &&
-                          (WiFi.getMode() != WIFI_OFF) &&
+                          (WiFi.getMode() != WIFI_OFF || bootWake) &&
                           (WiFi.status() != WL_CONNECTED) &&
                           (m_netState != NET_CONNECTING) &&
                           (m_netState != NET_SCANNING) &&
@@ -1276,8 +1283,9 @@ private:
     pauseAntForWifi();
     resetHandshake();
     WiFi.disconnect(false, true);
-    wifi_mode_t wantMode = softApActive() ? WIFI_AP_STA : WIFI_STA;
+    wifi_mode_t wantMode = softApActive() ? WIFI_AP_STA : (m_manualOff ? WIFI_OFF : WIFI_STA);
     if (WiFi.getMode() != wantMode) WiFi.mode(wantMode);
+    m_radioQuietActive = (wantMode == WIFI_OFF);
     m_netState = NET_DISCONNECTED;
     wifiAntPause = false;
     snprintf(m_statusMsg, sizeof(m_statusMsg), "Hotspot disconnected");
@@ -1299,6 +1307,7 @@ private:
       }
       vTaskDelay(pdMS_TO_TICKS(50));
     }
+    m_radioQuietActive = false;
 
     int n = WiFi.scanNetworks(false, true, false, maxMsPerChan);
     // Never drop an authenticated connection just because a refresh failed.

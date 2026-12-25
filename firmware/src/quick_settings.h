@@ -37,7 +37,7 @@ bool gpsRadarInspector=false;
 int gpsScroll=0;
 int settingsScroll=0;
 // Home subpages stay independent of dashboard navigation and touch calibration.
-enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS, HOME_WEATHER, HOME_GPS_ASSIST, HOME_STRAVSYNC, HOME_HEARTRATE };
+enum HomePage { HOME_MAIN, HOME_APPS, HOME_FILES, HOME_ACTIVITY, HOME_RIDES, HOME_ROUTES, HOME_SETTINGS, HOME_ACTIVITY_SETTINGS, HOME_COMPASS, HOME_MAPS, HOME_MAP_SEARCH, HOME_SENSORS, HOME_WEATHER, HOME_GPS_ASSIST, HOME_STRAVSYNC, HOME_HEARTRATE, HOME_STITCHER };
 HomePage homePage=HOME_MAIN;
 bool homeHeroClock = false;
 static int homeSliderOffset = 0;
@@ -78,11 +78,11 @@ const int ASSIST_FORM_MAX_SCROLL = 270;
 const int ASSIST_GUIDE_MAX_SCROLL = 260;
 
 static inline int getAppsMaxScroll() {
-  if (appsLayoutMode == 1) return 520;       // List (12 apps)
-  if (appsLayoutMode == 2) return 100;       // Honeycomb (12 apps)
-  return 128;                                // 3-col Grid (12 apps, 4 rows)
+  if (appsLayoutMode == 1) return 584;       // List (13 apps)
+  if (appsLayoutMode == 2) return 162;       // Honeycomb (13 apps)
+  return 224;                                // 3-col Grid (13 apps, 5 rows)
 }
-static constexpr int16_t kHoneyPos[12][2] = {
+static constexpr int16_t kHoneyPos[13][2] = {
   {  84,  94 }, // Row 0 (2): Maps
   { 156,  94 }, //            Sensors
   {  48, 156 }, // Row 1 (3): Compass
@@ -94,7 +94,8 @@ static constexpr int16_t kHoneyPos[12][2] = {
   { 120, 280 }, //            My Files
   { 192, 280 }, //            GPS Assist
   {  84, 342 }, // Row 4 (2): StravaSync
-  { 156, 342 }  //            HeartRate
+  { 156, 342 }, //            HeartRate
+  { 120, 404 }  // Row 5 (1): Stitcher
 };
 static int appsPage = 0;
 static double mapViewerLat = 0.0;
@@ -168,6 +169,7 @@ String fileDetailDate = "";
 bool fileDetailIsFit = false;
 bool fileDetailIsGpx = false;
 bool fileDeleteConfirm = false;
+static void drawStitchIcon(int x, int y, int sz, uint16_t col);
 static void getAppLoadingMeta(HomePage page, CustomIcon &icon, uint16_t &color) {
   switch (page) {
     case HOME_MAPS:
@@ -196,6 +198,8 @@ static void getAppLoadingMeta(HomePage page, CustomIcon &icon, uint16_t &color) 
       icon = CustomIcon::stravaIcon; color = 0xFA80; break;
     case HOME_HEARTRATE:
       icon = CustomIcon::msHeartIcon; color = 0xE800; break;
+    case HOME_STITCHER:
+      icon = CustomIcon::stitchIcon; color = 0xE320; break;
     default:
       icon = CustomIcon::activitiesIconLarge; color = 0xFA61; break;
   }
@@ -217,7 +221,9 @@ static void drawLoadingScreen(const char* title = "Loading asset ...", const cha
   display.fillCircle(cx, cy, circleR, appColor);
 
   // White app icon in the center of the circular container
-  if (appIcon == CustomIcon::stravaIcon) {
+  if (p == HOME_STITCHER) {
+    drawStitchIcon(cx - 18, cy - 18, 36, 0xFFFF);
+  } else if (appIcon == CustomIcon::stravaIcon) {
     drawCustomIcon(display, cx - 13, cy - 19, 0xFFFF, appIcon, 26, 38);
   } else {
     drawCustomIcon(display, cx - 18, cy - 18, 0xFFFF, appIcon, 36, 36);
@@ -900,6 +906,8 @@ static CustomIcon sportLargeIconFor(uint8_t s) {
   if (s == SPORT_RUN)  return CustomIcon::runIconLarge;
   return CustomIcon::bikeIconLarge;
 }
+#include "stitcher_service.h"
+#include "stitcher_ui.h"
 static int getArchiveMaxScroll() {
   int slash = librarySelection.lastIndexOf('/');
   String fn = (slash >= 0) ? librarySelection.substring(slash + 1) : librarySelection;
@@ -1773,6 +1781,7 @@ static bool globalHasNext(){
   if(homePage==HOME_GPS_ASSIST) return (assistView == ASSIST_VIEW_KEYBOARD);
   if(homePage==HOME_SETTINGS && settingsPage == SET_STRAVA_AUTH_KB) return true;
   if(homePage==HOME_STRAVSYNC) return false;
+  if(homePage==HOME_STITCHER) return stitcherHasNext();
   if(homePage==HOME_APPS) return false;
   if(isLibrary()){
     if(archiveShareOpen) return false;
@@ -1798,6 +1807,10 @@ static void globalNext(){
   if(homePage == HOME_WEATHER) {
     weatherSubpage = (weatherSubpage == 0) ? 1 : 0;
     uiRevision++;
+    return;
+  }
+  if(homePage == HOME_STITCHER) {
+    stitcherNext();
     return;
   }
   if(homePage == HOME_SENSORS) {
@@ -2097,6 +2110,10 @@ static void globalBack(){
     else if(homePage == HOME_HEARTRATE) {
       homePage = HOME_APPS;
       uiRevision++;
+      return;
+    }
+    else if(homePage == HOME_STITCHER) {
+      stitcherBack();
       return;
     }
     else if(homePage == HOME_MAP_SEARCH) {
@@ -5450,9 +5467,10 @@ static void drawHomeSubpage(){
       {"My Files", CustomIcon::folderIconLarge, 0x0CA1},         // Teal (#0D9488)
       {"GPS Assist", CustomIcon::satelliteIconLarge, 0x05EB},    // Emerald (#05BD5B)
       {"StravaSync", CustomIcon::stravaIcon, 0xFA80},            // Strava Orange (#FC5200)
-      {"HeartRate", CustomIcon::msHeartIcon, 0xE800}             // Heart Red (#EE0000)
+      {"HeartRate", CustomIcon::msHeartIcon, 0xE800},            // Heart Red (#EE0000)
+      {"Stitcher", CustomIcon::stitchIcon, 0xE320}               // Burnt Orange (#E06400)
     };
-    const int kNumApps = 12;
+    const int kNumApps = 13;
     if (appsLayoutMode == 2) {
       // HONEYCOMB VIEW: Staggered 2-3-2-3-1 hexagonal cluster
 
@@ -5474,7 +5492,9 @@ static void drawHomeSubpage(){
         if (cy + btnR < 26 || cy - btnR > 290) continue;
 
         display.fillCircle(cx, cy, btnR, kApps[i].color);
-        if (kApps[i].icon == CustomIcon::stravaIcon) {
+        if (i == 12) {
+          drawStitchIcon(cx - 14, cy - 14, 28, 0xFFFF);
+        } else if (kApps[i].icon == CustomIcon::stravaIcon) {
           drawCustomIcon(display, cx - 10, cy - 15, 0xFFFF, kApps[i].icon);
         } else {
           drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
@@ -5495,7 +5515,9 @@ static void drawHomeSubpage(){
         // Circular colored app button on the left (R = 24, diameter 48)
         int btnCy = cardY + rowH / 2;
         display.fillCircle(btnCx, btnCy, btnR, kApps[i].color);
-        if (kApps[i].icon == CustomIcon::stravaIcon) {
+        if (i == 12) {
+          drawStitchIcon(btnCx - 16, btnCy - 16, 32, 0xFFFF);
+        } else if (kApps[i].icon == CustomIcon::stravaIcon) {
           drawCustomIcon(display, btnCx - 11, btnCy - 16, 0xFFFF, kApps[i].icon, 22, 32);
         } else {
           drawCustomIcon(display, btnCx - 16, btnCy - 16, 0xFFFF, kApps[i].icon, 32, 32);
@@ -5519,7 +5541,9 @@ static void drawHomeSubpage(){
         if (cy + R + 34 < 26 || cy - R > 290) continue;
 
         display.fillCircle(cx, cy, R, kApps[i].color);
-        if (kApps[i].icon == CustomIcon::stravaIcon) {
+        if (i == 12) {
+          drawStitchIcon(cx - 14, cy - 14, 28, 0xFFFF);
+        } else if (kApps[i].icon == CustomIcon::stravaIcon) {
           drawCustomIcon(display, cx - 10, cy - 15, 0xFFFF, kApps[i].icon);
         } else {
           drawCustomIcon(display, cx - 14, cy - 14, 0xFFFF, kApps[i].icon, 28, 28);
@@ -5567,6 +5591,8 @@ static void drawHomeSubpage(){
     drawStravSyncScreens();
   }else if(homePage==HOME_HEARTRATE){
     drawHeartRateApp();
+  }else if(homePage==HOME_STITCHER){
+    drawStitcherApp();
   }else{
     if(fileDetailOpen){
       drawFileDetail();
@@ -6309,6 +6335,14 @@ bool drawLifecycleScreen() {
              (unsigned long)(millis() / 28UL), antHR, bleHR,
              (unsigned long)antHrmPagesRx, (int)bleBusy, bleFoundCount,
              (unsigned)uiRevision, (int)darkTheme);
+    state = sbuf;
+  }
+  else if(welcomeOpen && !quickOpen && homePage == HOME_STITCHER) {
+    char sbuf[96];
+    int toastOn = (stitchToast.length() && millis() - stitchToastMs < 1800UL) ? 1 : 0;
+    snprintf(sbuf, sizeof(sbuf), "stitch:%d:%d:%d:%d:%d:%u:%d:%d",
+             (int)stitchPage, stitchSelectedCount(), stitchListScroll, stitchMetricsScroll,
+             stitchItemCount, (unsigned)uiRevision, toastOn, (int)darkTheme);
     state = sbuf;
   }
   else if(welcomeOpen && !quickOpen && homePage == HOME_FILES) {
@@ -7514,11 +7548,16 @@ static void quickTap(int x, int y) {
       tapHeartRateApp(x, y);
       return;
     }
+    if (homePage == HOME_STITCHER) {
+      if (y < 28 || y >= 290) return;
+      tapStitcherApp(x, y);
+      return;
+    }
     if(homePage==HOME_APPS){
       if(y < 26 || y >= 290) return;
       int hitApp = -1;
       if (appsLayoutMode == 2) {
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 13; i++) {
           int cx = kHoneyPos[i][0];
           int cy = kHoneyPos[i][1] - appsScroll;
           int dx = x - cx;
@@ -7531,7 +7570,7 @@ static void quickTap(int x, int y) {
       } else if (appsListView) {
         const int rowH = 56;
         const int rowPitch = 64;
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 13; i++) {
           int cardY = 34 + i * rowPitch - appsScroll;
           if (x >= 10 && x <= 235 && y >= cardY && y <= cardY + rowH) {
             hitApp = i;
@@ -7539,7 +7578,7 @@ static void quickTap(int x, int y) {
           }
         }
       } else {
-        for(int i = 0; i < 12; i++){
+        for(int i = 0; i < 13; i++){
           int col = i % 3;
           int row = i / 3;
           int cx = (col == 0) ? 44 : ((col == 1) ? 120 : 196);
@@ -7639,6 +7678,13 @@ static void quickTap(int x, int y) {
         else if(hitApp == 11){ // HeartRate
           homePage = HOME_HEARTRATE;
           drawLoadingScreen("HeartRate...", "Please wait!", HOME_HEARTRATE);
+          uiRevision++;
+        }
+        else if(hitApp == 12){ // Stitcher
+          homePage = HOME_STITCHER;
+          stitchPage = STITCH_PAGE_SELECT;
+          drawLoadingScreen("Loading Stitcher...", "Please wait!", HOME_STITCHER);
+          stitchLoadActivities();
           uiRevision++;
         }
         return;
@@ -7964,6 +8010,13 @@ static void serviceKineticScroll() {
       int next = constrain((int)roundf(stravaFilesScroll + scrollVelocity), 0, stravaFilesMaxScroll);
       if (next == stravaFilesScroll || next == 0 || next == stravaFilesMaxScroll) scrollVelocity = 0.0f;
       stravaFilesScroll = next;
+    } else if (welcomeOpen && !quickOpen && homePage == HOME_STITCHER &&
+               (stitchPage == STITCH_PAGE_SELECT || stitchPage == STITCH_PAGE_METRICS)) {
+      int &sc = (stitchPage == STITCH_PAGE_SELECT) ? stitchListScroll : stitchMetricsScroll;
+      int maxS = stitchCurrentMaxScroll();
+      int next = constrain((int)roundf(sc + scrollVelocity), 0, maxS);
+      if (next == sc || next == 0 || next == maxS) scrollVelocity = 0.0f;
+      sc = next;
     } else if (welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD) {
       int maxS = (assistView == ASSIST_VIEW_GUIDE) ? ASSIST_GUIDE_MAX_SCROLL : ASSIST_FORM_MAX_SCROLL;
       int &sc = (assistView == ASSIST_VIEW_GUIDE) ? assistGuideScroll : assistScroll;
@@ -8408,6 +8461,21 @@ static void pollQuickTouch() {
         lastTouchYMs = now;
         int offset = constrain(startScroll + startY - y, 0, stravaFilesMaxScroll);
         if (offset != stravaFilesScroll) { stravaFilesScroll = offset; uiRevision++; }
+      } else if(welcomeOpen && !quickOpen && homePage == HOME_STITCHER &&
+                (stitchPage == STITCH_PAGE_SELECT || stitchPage == STITCH_PAGE_METRICS)){
+        uint32_t now = millis();
+        if (lastTouchYMs > 0 && now > lastTouchYMs) {
+          uint32_t dt = now - lastTouchYMs;
+          if (dt <= 60) {
+            float v = (float)(lastTouchY - y) / (float)dt * 16.0f;
+            scrollVelocity = 0.45f * scrollVelocity + 0.55f * v;
+          }
+        }
+        lastTouchY = y;
+        lastTouchYMs = now;
+        int &sc = (stitchPage == STITCH_PAGE_SELECT) ? stitchListScroll : stitchMetricsScroll;
+        int offset = constrain(startScroll + startY - y, 0, stitchCurrentMaxScroll());
+        if (offset != sc) { sc = offset; uiRevision++; }
       } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD){
         uint32_t now = millis();
         if (lastTouchYMs > 0 && now > lastTouchYMs) {
@@ -8558,6 +8626,11 @@ static void pollQuickTouch() {
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_STRAVSYNC && archiveShareMode == 5 && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;startScroll=stravaFilesScroll;
+      sliderGesture=false;
+    } else if(welcomeOpen && !quickOpen && homePage == HOME_STITCHER &&
+              (stitchPage == STITCH_PAGE_SELECT || stitchPage == STITCH_PAGE_METRICS) && y >= 58 && y < 290){
+      rootGesture=true;moved=false;startX=endX=x;startY=endY=y;
+      startScroll = (stitchPage == STITCH_PAGE_SELECT) ? stitchListScroll : stitchMetricsScroll;
       sliderGesture=false;
     } else if(welcomeOpen && !quickOpen && homePage == HOME_GPS_ASSIST && assistView != ASSIST_VIEW_KEYBOARD && y >= 28 && y < 290){
       rootGesture=true;moved=false;startX=endX=x;startY=endY=y;

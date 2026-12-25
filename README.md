@@ -43,20 +43,21 @@ SpeedTracer is running on real outdoor hardware in daily field testing (validate
   * Built-in **GPS Assist** app with on-screen keyboard to provision your own u-blox Thingstream ZTP token / chipcode (no hardcoded tokens), auto-sync 1/3/7/14-day `/assistnow.ubx` predictive orbits, download quota tracking, and an on-device `"See How To"` setup guide.
   * Adaptive GPS polling intervals (`200ms` active ride/map/nav, `1000ms` paused, `2000ms` idle UI, `5000ms` screen blanked), UBX `double`-precision coordinates with `hAcc` / `sAcc` / `pDOP` quality gates, post-dropout coherence settling, triangle detour rejection, and automatic `<trkseg>` breaks across indoor dead zones.
 * **Dual-Core Wireless Sensors (Core 0 Radios)**:
-  * **ANT+ TDMA (`esp32-ant`)**: Native Core 0 ANT+ receiver with strict per-category NVS bindings (`HRM`, `Speed`, `Cadence`, `Power` on dedicated channels `0..3`) plus a CRC-verified multi-device discovery channel (`ANT_SCAN_CH`), keeping Speed+Cadence combo channels isolated to bound categories.
+  * **ANT+ TDMA (`esp32-ant`)**: Native Core 0 ANT+ receiver with strict per-category NVS bindings (`HRM`, `Speed`, `Cadence`, `Power` on dedicated channels `0..3`) plus a CRC-verified multi-device discovery channel (`ANT_SCAN_CH`), keeping Speed+Cadence combo channels isolated to bound categories. Strict Wi-Fi ↔ ANT+ mutual exclusion keeps `WiFi` OFF during rides and ANT+ scans (preventing `INT_WDT` coexist resets) while preserving the 4 s ANT+ boot head start and clean `WIFI_STA` handoff afterward.
   * **BLE (`NimBLE-Arduino`)**: Up to 4 concurrent BLE sensor slots (`0x180D` HRM including Apple Watch **HeartBLE**/**HeartCast**, `0x1816` CSC, `0x1818` Power) + Apple Current Time Service (`0x1805`). Active BLE scans/connects cleanly pause ANT+ and resume ANT+ coexistence immediately afterward, with `~2s` boot auto-reconnect and background BLE RPA recovery for rotating Apple Watch addresses.
   * **Unified Sensors App, Live Arrays & Quick Settings**:
-    * Promoted `Sensors` (`CustomIcon::msDiagnosticsIcon`) in `All Apps` featuring alternating 6s BLE / 6s ANT+ auto-discovery, 48s real-time telemetry graphs, **HR Zone (Z1–Z5)** color-coded HRM cards, and `DISCONNECT` unpair controls.
+    * Promoted `Sensors` (`CustomIcon::msDiagnosticsIcon`) in `All Apps` featuring alternating 6s BLE / 6s ANT+ auto-discovery, 48s real-time telemetry graphs, animated crank/heart hero screens (responsive `0.10s` stop damping on coasting), **HR Zone (Z1–Z5)** color-coded HRM cards, and `DISCONNECT` unpair controls.
     * Full-width **4-Sensor Array Cards** in both the **Homepage hero** (with live BPM/KMH/RPM/W values or `--` disabled states) and the **top Quick Settings shortcut pill**, paired with system-level **Bluetooth** and **ANT+** ON/OFF toggles displaying connected sensor counts.
 * **Weather, Compass / Level & Utility Apps**:
-  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Sensors`, `Compass`, `Weather`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`, `StravaSync`, `HeartRate`).
+  * **All Apps** launcher with **Grid**, **List**, and **Honeycomb** layouts (`Maps`, `Sensors`, `Compass`, `Weather`, `My Activities`, `Past Routes`, `Settings`, `Activity Settings`, `My Files`, `GPS Assist`, `StravaSync`, `HeartRate`, `Stitcher`).
   * **Weather App**: Open-Meteo current conditions + 7-day forecast with locality geocoding, **Erik Flowers Weather Icons**, and offline SD cache (`/weather.json`).
   * **Compass & Level Mode**: Smooth spring-damped compass rose + live pitch/roll digital level bubble.
   * **Icon System**: Custom anti-aliased LVGL alpha masks built from **Erik Flowers Weather Icons** (`icons/weather/`) and **Google Material Symbols Rounded** (`icons/material/`).
 * **FIT / GPX / CSV Recording & StravaSync**:
   * Streams binary Garmin **FIT 1.0** files alongside **GPX 1.1**, 1 Hz **CSV**, and `.summary.json` into `/activities/` on MicroSD with real-time HR, Speed, Cadence, Power, Step Count, Elevation, Grade, and Calories.
   * **StravaSync App**: Direct HTTPS Strava API v3 upload with automatic OAuth2 `refresh_token` renewal, optional Auto-Sync on save, manual `.fit` upload picker, and Wi-Fi / Hotspot QR code companion links.
-  * **Past Routes & Saved Activities** viewer with square mini-maps, zoomable route inspection, HR/Speed/Power charts, total step counts (`K` formatting for walks), and Strava sync controls.
+  * **Past Routes & Saved Activities** viewer with square mini-maps, zoomable route inspection, HR/Speed/Power/Cadence charts, total step counts (`K` formatting for walks), and Strava sync controls.
+  * **Activity Stitcher App**: Auto-detects closely timed same-sport activities (`<= 2 h` gap) with a one-tap **Suggested Stitch** prompt, multi-select checkbox list, color-coded pure route preview (no basemap layer, top-left vertical distance legend), stitched HR/Cadence/Speed/Power/Altitude graphs with split markers, and **Save as new** or **Stitch & delete** modes. Uses 4 KB PSRAM-buffered single-pass CSV/FIT/GPX streaming, `<trkseg>` gap breaks, per-segment FIT `lap` messages, symmetric `2.5 m / 2.0 m` elevation hysteresis, and full FIT header/body CRC-16 verification.
   * **Web Companion Portal** (`CycloComp` AP at `192.168.4.1` or local Wi-Fi IP): Export `.fit`/`.gpx`/`.csv` activities, decode Google Maps short/full links directly into device Turn-by-Turn Nav, configure Strava OAuth & AssistNow tokens, manage BLE sensors, and view live telemetry.
 
 ---
@@ -117,7 +118,10 @@ SpeedTracerProject/
 │   │   ├── rtc_clock.h           # PCF85063A RTC UTC sync & SNTP manager
 │   │   ├── activity_fit.h        # Garmin FIT 1.0 binary activity writer
 │   │   ├── activity_archive.h    # GPX 1.1, CSV & summary archive writers
-│   │   └── custom_icon_masks.h   # 175 anti-aliased Weather Icons & Material Symbols masks
+│   │   ├── stitcher_core.h       # Pure C++ stitcher: auto-suggest, FIT codec/CRC, hysteresis
+│   │   ├── stitcher_service.h    # 4 KB PSRAM-buffered FIT/GPX/CSV/summary stitch backend
+│   │   ├── stitcher_ui.h         # On-device Stitcher app (select, route preview, graphs, save)
+│   │   └── custom_icon_masks.h   # 176 anti-aliased Weather Icons & Material Symbols masks
 │   ├── bin/                      # Standalone esptool flash scripts & offsets
 │   └── platformio.ini            # PlatformIO build & library dependencies
 ├── icons/
